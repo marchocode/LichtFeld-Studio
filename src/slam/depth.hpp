@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
+#include <algorithm>
 #include <array>
 #include <core/native_fs.hpp>
 #include <cstdint>
@@ -34,15 +35,28 @@ namespace lfs::slam {
     inline constexpr double kDepthFusionRebuildMinIntervalSeconds = 2.0;
     inline constexpr double kDepthFusionPoseVoxelBound = 2.0;
     inline constexpr double kDepthStatusPublishIntervalSeconds = 0.1;
-    inline constexpr double kDepthSparseHoldoutEpsilon = 1e-6;
-    inline constexpr double kDepthMinLogMedianImprovement = 0.02;
-    inline constexpr double kDepthScaleBound = 0.15;
+    inline constexpr double kDepthScaleGraphBound = 0.20;
+    inline constexpr double kDepthScaleGraphMinLogMedianImprovement = 0.015;
+    inline constexpr double kDepthRevisitGapSeconds = 3.5;
+    inline constexpr size_t kDepthRigSparseMinTotal = 4;
+    inline constexpr size_t kDepthRigSparseMinPeers = 3;
+    inline constexpr double kDepthRigSparsePeerWindowSeconds = 12.0;
+    inline constexpr float kDepthFarFieldMinMask = 0.68f;
+    inline constexpr float kDepthFarFieldNeighbor1MinMask = 0.55f;
+    inline constexpr float kDepthFarFieldNeighbor2MinMask = 0.35f;
     inline constexpr size_t kDepthProvenanceMetadataCapBytes = 200000;
     inline constexpr float kDepthFrontendInformationMin = 1e-4f;
     inline constexpr float kDepthFrontendInformationMax = 16.f;
     inline constexpr int kDepthScaleFitIrlsIterations = 4;
     inline constexpr float kDepthScaleLogCauchyWidth = 0.12f;
     inline constexpr float kDepthPermissiveHoldoutMedianLimit = 0.25f;
+
+    // Require both relative and absolute stability on independent anchors.
+    // A small noise floor avoids dividing by a perfect fit.
+    inline bool preservesSparseHoldout(double med, double new_med, double p90, double new_p90) {
+        return new_med <= med + std::min(0.012, 0.20 * std::max(med, 0.005)) &&
+               new_p90 <= p90 + std::min(0.020, 0.10 * std::max(p90, 0.010));
+    }
 
     struct DepthScaleFit {
         bool valid = false;
@@ -133,7 +147,7 @@ namespace lfs::slam {
 
     struct DepthStepRequest {
         uint64_t map_version = 0; // 0 = derive a pose/loop proxy; prefer an explicit map lock version
-        int depth_tokens = core::nn::models::kMogeProductionTokens;
+        int depth_tokens = core::nn::models::kDa3ProductionTokens;
         size_t max_new_inferences = kDepthMaxInferencesPerStep;
         size_t working_neighborhood = kDepthWorkingNeighborhood;
         bool drain = false;
@@ -188,7 +202,7 @@ namespace lfs::slam {
         size_t sparse_support = 0;
         double max_relative_scale_change = 0;
         bool scales_positive_finite = false;
-        bool scales_within_15pct = false;
+        bool scales_within_bound = false;
         std::vector<DepthSparseHoldout> per_view_sparse;
     };
 
@@ -227,7 +241,7 @@ namespace lfs::slam {
         DepthProvenanceClassStats loop;
         DepthProvenanceClassStats local_geometry;
         std::string residual_weighting =
-            "uncalibrated_frontend_mean_w2_x_moge_mask_not_covariance";
+            "uncalibrated_frontend_mean_w2_x_depth_mask_not_covariance";
     };
 
     struct DepthViewDiagnostics {
@@ -377,7 +391,7 @@ namespace lfs::slam {
         bool fusion_fatal = false;
         DepthMemoryAccounting memory;
         std::string residual_weighting =
-            "uncalibrated_frontend_mean_w2_x_moge_mask_not_covariance";
+            "uncalibrated_frontend_mean_w2_x_depth_mask_not_covariance";
         DepthProvenanceStats provenance;
         std::vector<uint32_t> working_view_ids;
         std::vector<DepthSurfaceView> surface_views; // Actual current cloud contributions, including retained clouds.
@@ -417,5 +431,5 @@ namespace lfs::slam {
 
     void addDepthDetail(Snapshot& state, const std::filesystem::path& weights,
                         std::stop_token stop, const std::function<void()>& publish,
-                        int depth_tokens = core::nn::models::kMogeProductionTokens);
+                        int depth_tokens = core::nn::models::kDa3ProductionTokens);
 } // namespace lfs::slam

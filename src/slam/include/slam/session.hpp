@@ -4,16 +4,20 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
-#include <core/nn/models/moge_default.hpp>
+#include <core/nn/models/anycalib_default.hpp>
+#include <core/nn/models/da3_default.hpp>
 #include <core/tensor.hpp>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <io/capture_range.hpp>
+#include <io/loader.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <slam/capture_mask.hpp>
 #include <slam/covisibility.hpp>
 #include <slam/gravity_alignment.hpp>
 #include <slam/recording.hpp>
@@ -33,13 +37,55 @@ namespace lfs::slam {
                                                     On };
     SurfaceConsolidationMode surfaceConsolidationModeFromString(std::string_view value);
     const char* surfaceConsolidationModeName(SurfaceConsolidationMode value);
+
+    enum class SlamPhase : uint8_t {
+        Idle = 0,
+        Opening = 1,
+        Initializing = 2,
+        Tracking = 3,
+        LoopClosure = 4,
+        Refining = 5,
+        Colorizing = 6,
+        Finished = 7,
+        Stopped = 8,
+        Error = 9,
+    };
+    inline const char* slamPhaseName(const SlamPhase phase) noexcept {
+        switch (phase) {
+        case SlamPhase::Idle:
+            return "idle";
+        case SlamPhase::Opening:
+            return "opening";
+        case SlamPhase::Initializing:
+            return "initializing";
+        case SlamPhase::Tracking:
+            return "tracking";
+        case SlamPhase::LoopClosure:
+            return "loop_closure";
+        case SlamPhase::Refining:
+            return "refining";
+        case SlamPhase::Colorizing:
+            return "colorizing";
+        case SlamPhase::Finished:
+            return "finished";
+        case SlamPhase::Stopped:
+            return "stopped";
+        case SlamPhase::Error:
+            return "error";
+        }
+        return "idle";
+    }
+
     struct Options {
         std::filesystem::path video;
+        std::vector<std::filesystem::path> videos; // Optional explicit multi-video list (N >= 1); falls back to `video` when empty.
         std::filesystem::path calibration;
-        std::filesystem::path camera_image_directory;               // Persistent GUI camera images; empty for headless tracking.
-        std::filesystem::path depth_weights;                        // MoGe-3 .lfw weights for monocular and dual-fisheye rig depth.
-        int depth_tokens = core::nn::models::kMogeProductionTokens; // Requested MoGe patch-token budget.
-        std::string decoder = "auto";                               // auto, software, nvdec; fallback is reported.
+        std::filesystem::path work_directory;                      // Optional per-run directory for Capture working files.
+        std::filesystem::path camera_image_directory;              // Persistent GUI camera images; empty for headless tracking.
+        std::filesystem::path depth_weights;                       // DA3METRIC-LARGE .lfw weights for monocular and dual-fisheye rig depth.
+        std::filesystem::path calib_weights;                       // AnyCalib .lfw weights for uncalibrated startup camera intrinsics.
+        int depth_tokens = core::nn::models::kDa3ProductionTokens; // Requested DA3 patch-token budget.
+        std::string decoder = "auto";                              // auto, software, nvdec; fallback is reported.
         CameraVendor camera_vendor = CameraVendor::Auto;
         std::string color_matrix = "legacy"; // legacy swscale default, bt601, bt709.
         int processing_width = 1920;
@@ -58,24 +104,33 @@ namespace lfs::slam {
         int sift_filter_max_extrema = 4000;
         bool sift_pipeline_overlap = true;                 // Decode/preprocess/detect on separate CUDA streams and PopSift jobs.
         bool tracker_cpu_affinity = false;                 // Pin the decoder/SIFT worker so mapping/tracking cores stay free.
-        DepthMethod depth_method = DepthMethod::Automatic; // Resolves to Learned (MoGe-3) whenever !no_dense.
+        DepthMethod depth_method = DepthMethod::Automatic; // Resolves to Learned (DA3METRIC-LARGE) whenever !no_dense.
         bool learned_depth_refinement = true;              // Image-supported local refinement of learned depth, agreement gated.
         int learned_depth_refinement_sources = 5;
         bool learned_depth_refinement_diverse = true;
         bool learned_depth_refinement_pyramid = true;
         std::string surface_policy = "balanced";
         SurfaceConsolidationMode surface_consolidation = SurfaceConsolidationMode::On;
-        double final_sparse_ba_budget_seconds = 30; // Bounded EOF sparse GBA; 0 disables.
+        double final_sparse_ba_budget_seconds = 85; // Bounded EOF sparse GBA; 0 disables.
         std::string depth_calibration = "scale";    // affine: z' = a*z+b. scale: z' = a*z, b = 0.
         std::string depth_view_gate = "permissive"; // strict, median (no p90), or permissive.
         double bulk_publish_interval = 0.2;
-        double sparse_publish_interval = 0.1; // Minimum wall seconds between sparse viewport snapshots; zero publishes every pair.
-        double rig_display_interval_s = 0.5;  // Periodic rig display sample interval.
-        int rig_face_size = 512;              // Rectified cubemap face extent for dual-fisheye depth & export.
-        size_t maximum_frames = 0;            // Optional frame limit; zero means the entire source.
-        double start_timestamp = 0;           // Original source time; zero starts at the beginning.
+        double sparse_publish_interval = 0.1;                 // Minimum wall seconds between sparse viewport snapshots; zero publishes every pair.
+        int parallel_submap_workers = 0;                      // 0=auto (parallel for offline multi-video), 1=sequential, 2..4=parallel submap workers.
+        bool auto_order_clips = true;                         // Fast multi-video pre-scan (timestamps/GPS/PlaceDB) to order overlapping clips.
+        double rig_display_interval_s = 0.5;                  // Periodic rig display sample interval.
+        int rig_face_size = 512;                              // Rectified cubemap face extent for dual-fisheye depth & export.
+        size_t maximum_frames = 0;                            // Optional frame limit; zero means the entire source.
+        double start_timestamp = 0;                           // Original source time; zero starts at the beginning.
+        io::CaptureRange range;                               // Shared time trim, excluded spans, and density rule.
+        std::shared_ptr<const CaptureMaskSpec> capture_masks; // Optional unified valid-pixel masks used in tracking, BA, colorization & export.
+        bool auto_dynamic_mask = false;                       // Optional pre-tracking & pre-depth dynamic-object and operator/tripod masking (off by default).
+        std::filesystem::path trajectory_output_dir;          // Optional directory for TUM trajectory exports (trajectory.txt / trajectory_floorplan.txt).
+        std::filesystem::path floorplan_path;                 // Optional 2D architectural floorplan PNG for metric localization.
+        double floorplan_resolution = 0.01;                   // Meters per floorplan pixel.
         // Thread-safe notification only; scene mutations remain on the GUI thread.
         std::function<void()> on_update;
+        bool ordered_offline_reconstruction = false; // Iteration-limited BA and final-map depth admission for offline mono.
 
         void resolveDepthDefaults() {
             if (depth_method == DepthMethod::None)
@@ -87,7 +142,7 @@ namespace lfs::slam {
             if (depth_method == DepthMethod::Automatic)
                 depth_method = DepthMethod::Learned;
             if (depth_weights.empty())
-                depth_weights = core::nn::models::defaultMogeWeightsPath();
+                depth_weights = core::nn::models::defaultDa3WeightsPath();
         }
     };
 
@@ -193,7 +248,14 @@ namespace lfs::slam {
         std::filesystem::path depth_fusion_image_path;
         std::filesystem::path source_image_path; // Original native file on disk for image sequences.
         std::filesystem::path source_mask_path;  // Original native mask file on disk for image sequences.
+        uint32_t source_video_index = 0;         // Clip index for multi-video captures.
+        uint64_t source_frame_index = 0;         // Global CaptureSource frame index (used for CaptureMaskSpec lookup).
+        std::filesystem::path source_video_path; // Per-sample native video path for multi-video captures.
+        double source_local_timestamp = -1.0;    // Per-clip local presentation timestamp (seconds; < 0 if unset).
+        int source_display_rotation = -1;        // >= 0 overrides Snapshot::display_rotation for heterogeneous clips.
+        int source_image_width = 0, source_image_height = 0;
         int64_t source_pts = std::numeric_limits<int64_t>::min();
+        float sharpness = -1.0f; // Precomputed COMBINED sharpness score (< 0 = unset).
         int video_stream_index = -1;
         int image_width = 0, image_height = 0;
         unsigned lens_index = 0;
@@ -212,7 +274,7 @@ namespace lfs::slam {
         core::Tensor depth_valid_mask; // Optional immutable CPU uint8 [H,W], zero outside the physical lens domain.
         core::Tensor depth_anchors;    // Consistent live observations in this camera's optical frame.
         core::Tensor image_rgb;        // Immutable small RGB image; captured once, no decoder seek.
-        // Immutable CPU HWC uint8 source image for boundary-driven MoGe
+        // Immutable CPU HWC uint8 source image for boundary-driven depth inference
         // layouts. All stable faces of one physical exposure share this
         // tensor handle; rectified face views use image_rgb.
         core::Tensor physical_rgb;
@@ -248,6 +310,15 @@ namespace lfs::slam {
         glm::dmat3 rotation{1};
         glm::dvec3 center{0};
         bool starts_segment = false;
+        uint32_t source_video_index = 0;
+        double source_local_timestamp = -1.0;
+        int64_t source_pts = std::numeric_limits<int64_t>::min();
+        int source_image_width = 0;
+        int source_image_height = 0;
+        int source_display_rotation = -1;
+        float sharpness = -1.0f;
+        std::filesystem::path source_image_path;
+        std::filesystem::path source_mask_path;
     };
 
     // Persistent ordered rows. Writers copy only search paths; readers can
@@ -413,14 +484,20 @@ namespace lfs::slam {
         uint64_t depth_completed_ns = 0;
         double depth_source_timestamp = 0, depth_work_source_timestamp = 0;
         bool running = false, paused = false;
+        SlamPhase phase = SlamPhase::Idle;
         double startup_progress = 0.0;
         std::string state = "Idle", message, error, calibration_source;
         std::string orientation_status = "No orientation samples";
         bool centered_principal_point = false;
         size_t frames = 0, tracked_frames = 0, lost_frames = 0, features = 0, inliers = 0, keyframes = 0, map_points = 0;
+        size_t masked_keypoints_rejected = 0;
+        size_t masked_keypoints_in_mask = 0;
         size_t orientation_samples = 0, orientation_predictions = 0;
         size_t acceleration_predictions = 0;
         double timestamp = 0, duration = 0, rmse = 0, processing_ms = 0;
+        double progress_start_time = 0.0, progress_end_time = -1.0;
+        double lidar_rmse_m = 0;
+        double reprojection_median_px = 0;
         double feature_ms = 0, tracking_ms = 0, publish_ms = 0;
         double decode_ms = 0, conversion_ms = 0, map_lock_wait_ms = 0, jpeg_ms = 0;
         double jpeg_ms_median = 0, jpeg_ms_mean = 0, jpeg_ms_p95 = 0;
@@ -460,7 +537,11 @@ namespace lfs::slam {
         std::array<double, 4> radial_distortion{};
         std::array<double, 2> tangential_distortion{};
         core::Tensor points, colors;                            // Immutable CPU float32 [N,3] world points and RGB.
+        core::Tensor point_normals;                             // Optional CPU float32 [N,3] outward unit normals for sparse landmarks.
+        core::Tensor point_track_lengths;                       // Optional CPU int32 [N] observation counts for sparse landmarks.
+        core::Tensor point_parallax_deg;                        // Optional CPU float32 [N] max triangulation parallax (deg) for sparse landmarks.
         core::Tensor depth_points, depth_colors, depth_normals; // Inferred surface samples, separate from tracking landmarks.
+        core::Tensor visual_points, visual_colors;              // BA-refined far-field visual landmarks (Zone-B sidecar).
         size_t depth_point_count = 0, depth_views = 0, depth_total = 0, depth_accepted = 0;
         bool fusion_rebuilt = false;
         double fusion_rebuild_seconds = 0;
@@ -494,19 +575,33 @@ namespace lfs::slam {
         size_t depth_memory_cached_views = 0, depth_memory_evicted_views = 0;
         double depth_seconds = 0;
         std::string depth_message, depth_error;
-        std::vector<CameraSample> cameras;       // Optimized keyframes plus the live camera.
-        std::vector<CameraSample> depth_cameras; // Calibrated perspective samples of a rig; raw lens cameras stay above.
+        std::vector<CameraSample> cameras;             // Optimized keyframes plus the live camera.
+        std::vector<CameraSample> depth_cameras;       // Calibrated perspective samples of a rig; raw lens cameras stay above.
+        std::vector<CameraSample> tracked_rig_cameras; // Per-sensor BA-refined tracked instants for multi-camera rig export.
         int image_width = 0, image_height = 0;
+        int display_rotation = 0; // Clockwise from sensor pixels to presentation.
         int source_image_width = 0, source_image_height = 0;
         std::filesystem::path source_video_path;
+        std::vector<std::filesystem::path> source_video_paths;
+        size_t active_video_index = 0;
+        size_t video_count = 1;
         std::string source_color_matrix = "legacy";
         double fx = 0, fy = 0, cx = 0, cy = 0;
         core::Tensor preview; // Immutable CPU uint8 HWC RGB, owned by this snapshot.
         core::Tensor preview_right;
+        core::Tensor preview_ref;       // Clean Reference KF frame for hold-R blink (left / mono).
+        core::Tensor preview_ref_right; // Clean Reference KF frame for hold-R blink (right lens).
+        uint64_t preview_revision_left = 0;
+        uint64_t preview_revision_right = 0;
+        uint64_t preview_ref_revision_left = 0;
+        uint64_t preview_ref_revision_right = 0;
         unsigned lens_count = 1;
         std::array<int64_t, 2> source_pts{};
         int64_t pair_skew_ns = 0;
-        std::array<size_t, 2> lens_inliers{};
+        std::vector<size_t> lens_inliers{0, 0};
+        std::vector<size_t> lens_features{0, 0};
+        // Verified loop closures as (from_time_s, to_time_s).
+        std::vector<std::pair<double, double>> loop_arcs;
         std::vector<CameraSample> trajectory;            // Tracked camera history.
         std::vector<ObservationLink> observation_links;  // Auxiliary provenance, captured before fusion.
         std::vector<uint32_t> depth_admission_keyframes; // Monocular sequential endpoints, independent of the bounded row log.
@@ -532,6 +627,15 @@ namespace lfs::slam {
                 sample.rotation = pose.rotation;
                 sample.center = pose.center;
                 sample.starts_segment = pose.starts_segment;
+                sample.source_video_index = pose.source_video_index;
+                sample.source_local_timestamp = pose.source_local_timestamp;
+                sample.source_pts = pose.source_pts;
+                sample.source_image_width = pose.source_image_width;
+                sample.source_image_height = pose.source_image_height;
+                sample.source_display_rotation = pose.source_display_rotation;
+                sample.sharpness = pose.sharpness;
+                sample.source_image_path = pose.source_image_path;
+                sample.source_mask_path = pose.source_mask_path;
                 result.push_back(std::move(sample));
             }
             result.insert(result.end(), trajectory.begin(), trajectory.end());
@@ -546,6 +650,41 @@ namespace lfs::slam {
                                 const std::vector<uint64_t>& removed_pairs);
     void patchCovisibility(Snapshot& state, std::vector<CovisibilityKeyframe> changed,
                            const std::vector<uint64_t>& removed_pairs);
+
+    enum class DatasetExportPhase { Preparing,
+                                    Images,
+                                    Masks,
+                                    Undistort,
+                                    Writing };
+    using DatasetExportProgress = std::function<void(DatasetExportPhase, size_t, size_t)>;
+
+    struct DatasetExportOptions {
+        bool binary = true;
+        bool undistort = false;
+        DatasetExportProgress progress;
+    };
+
+    struct DatasetFrameSelectionOptions {
+        bool enabled = false;               // False preserves all keyframes (backward-compatible default).
+        bool sharp_only = true;             // Drop frames below min_sharpness_ratio * median_sharpness.
+        float min_sharpness_ratio = 0.80f;  // Relative sharpness floor (0.0..1.5; default 0.80).
+        bool spatial_select = true;         // Sharpness-prioritized spatial-angular overlap selection.
+        float max_overlap_pct = 70.0f;      // Spatial-angular overlap cutoff (0..100%; lower = sparser/more distinct).
+        size_t target_max_frames = 0;       // Target image count (0 = Auto: ~default_export_fps for video, capped at 300).
+        float default_export_fps = 6.0f;    // Default sharp-frame video extraction rate (~240 frames on a 40s clip) when target_max_frames == 0.
+        bool use_tracked_trajectory = true; // Select post-hoc across all BA-resolved tracked frames when available.
+    };
+
+    struct DatasetFrameProposal {
+        std::vector<uint32_t> selected_camera_ids; // Chronologically ordered selected CameraSample::id values.
+        size_t total_keyframes = 0;                // Total candidate frames (or rig pairs for multi-lens rigs).
+        size_t proposed_keyframes = 0;             // Surviving proposed frames (or rig pairs).
+        size_t blurry_rejected = 0;                // Rejected by sharp_only threshold.
+        size_t spatial_rejected = 0;               // Rejected by spatial-angular overlap / target budget.
+        float median_sharpness = 0.0f;             // Median optical Laplacian sharpness score across all candidates.
+        size_t auto_target_frames = 0;             // Computed Auto target count for video captures (0 if non-video).
+        size_t total_tracked_frames = 0;           // Total tracked frames in the candidate pool.
+    };
 
     class Session {
     public:
@@ -564,7 +703,29 @@ namespace lfs::slam {
         void recordViewportConsumption(size_t frame, size_t batch_size = 1, uint64_t publish_started_ns = 0,
                                        uint64_t sparse_finished_ns = 0, uint64_t surface_finished_ns = 0) const;
         void recordSurfaceConsumption(uint64_t depth_revision) const;
-        void exportColmap(const std::filesystem::path& output_dir, size_t max_points = 4000000) const;
+        [[nodiscard]] DatasetFrameProposal proposeDatasetKeyframes(
+            const DatasetFrameSelectionOptions& options) const;
+        // Returns the eligible dataset candidate camera pool matching proposeDatasetKeyframes().
+        [[nodiscard]] std::vector<CameraSample> datasetCandidateCameras(
+            bool use_tracked_trajectory = true) const;
+        void exportColmap(const std::filesystem::path& output_dir,
+                          size_t max_points = 4000000,
+                          const DatasetFrameSelectionOptions& frame_selection = {},
+                          const DatasetExportOptions& options = {}) const;
+
+        struct InMemoryDatasetResult {
+            io::LoadResult load_result;
+            size_t camera_count = 0;
+            size_t point_count = 0;
+            size_t mask_count = 0;
+            std::filesystem::path staging_root;
+        };
+        // Zero-copy in-memory SLAM -> 3DGS handoff payload bypassing disk COLMAP .bin/.ply round-trip.
+        // max_points == 0 uses geometry/confidence-aware pruning without an artificial flat point cap.
+        [[nodiscard]] InMemoryDatasetResult buildInMemoryDataset(
+            const std::filesystem::path& image_cache_dir = {},
+            size_t max_points = 0,
+            const DatasetFrameSelectionOptions& frame_selection = {}) const;
         uint64_t poseRevision() const;
         std::vector<CovisibilityKeyframe> covisibility() const;
         CovisibilityChanges covisibilityChanges(uint64_t since_revision = 0) const;

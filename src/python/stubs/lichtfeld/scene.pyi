@@ -117,6 +117,14 @@ class SplatData:
         Copy selected SH-rest rows and bands to owned canonical Float32 CPU storage. Rows must be a rank-1 CPU Int32 or Int64 tensor; call at a model read boundary.
         """
 
+    @property
+    def has_temporal_frame_rate(self) -> bool:
+        """Whether the temporal asset already defines a frame rate"""
+
+    @property
+    def is_temporal(self) -> bool:
+        """Whether this splat uses per-Gaussian temporal motion"""
+
 class ExternalPreviewUpdate:
     @property
     def ready(self) -> bool:
@@ -601,6 +609,14 @@ class Scene:
     @property
     def render_generation(self) -> int:
         """Scene content revision, excluding Gaussian selection changes"""
+
+    @property
+    def camera_list_generation(self) -> int:
+        """Camera node list revision"""
+
+    @property
+    def camera_training_generation(self) -> int:
+        """Camera training selection revision"""
 
     def add_group(self, name: str, parent: int = -1) -> int:
         """Add an empty group node, returns node ID"""

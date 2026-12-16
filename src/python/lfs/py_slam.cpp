@@ -1,20 +1,88 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "py_slam.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "py_slam_playback.hpp"
 #include "py_slam_scene.hpp"
 #include "py_tensor.hpp"
 #include "python/python_runtime.hpp"
+#include "slam/calibration.hpp"
+#include "visualizer/core/parameter_manager.hpp"
+#include "visualizer/scene/scene_manager.hpp"
+#include <chrono>
 #include <cmath>
+#include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
 #include <core/slam_capture_path.hpp>
 #include <core/user_paths.hpp>
 #include <core/uuid.hpp>
+#include <io/capture_range.hpp>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
+#include <slam/capture_mask.hpp>
 #include <slam/session.hpp>
 
 namespace lfs::python {
     namespace {
+        uint64_t slamSceneEpoch() {
+            const auto* scene = get_application_scene();
+            return scene ? scene->replacementEpoch() : 0;
+        }
+
+        std::filesystem::path validateSlamWorkDirectory(const std::string& value) {
+            const auto root = core::utf8_to_path(value);
+            std::error_code error;
+            if (!root.is_absolute() || !core::native_fs::is_directory(root, error))
+                throw std::runtime_error(LOCF("capture.err_slam_work_directory", value));
+            return root;
+        }
+
+        struct PreparedSlamHandoff {
+            std::optional<slam::Session::InMemoryDatasetResult> dataset;
+            std::filesystem::path owned_cache;
+            bool handed_to_scene = false;
+
+            ~PreparedSlamHandoff() {
+                dataset.reset();
+                if (!handed_to_scene && !owned_cache.empty()) {
+                    std::error_code error;
+                    core::native_fs::remove_all(owned_cache, error);
+                }
+            }
+        };
+
+        nb::dict applySlamHandoff(slam::Session::InMemoryDatasetResult built, bool* storage_adopted = nullptr) {
+            auto* sm = get_scene_manager();
+            if (!sm)
+                throw std::runtime_error("No active SceneManager available for in-memory SLAM handoff");
+            core::param::TrainingParameters train_params;
+            if (auto* pm = get_parameter_manager()) {
+                auto& active = pm->getActiveParams();
+                if (built.mask_count > 0 && active.mask_mode == core::param::MaskMode::None) {
+                    active.mask_mode = core::param::MaskMode::Ignore;
+                }
+                train_params.optimization = active;
+            } else if (built.mask_count > 0) {
+                train_params.optimization.mask_mode = core::param::MaskMode::Ignore;
+            }
+            train_params.dataset.data_path = built.staging_root;
+            train_params.dataset.min_track_length = 0;
+            if (auto applied = sm->applyLoadedDataset(
+                    built.staging_root, train_params, std::move(built.load_result), storage_adopted);
+                !applied) {
+                throw std::runtime_error(applied.error());
+            }
+            nb::dict out;
+            out["cameras"] = built.camera_count;
+            out["points"] = built.point_count;
+            out["masks"] = built.mask_count;
+            out["staging_root"] = core::path_to_utf8(built.staging_root);
+            out["in_memory"] = true;
+            return out;
+        }
+
         nb::list covisibilityToPython(const std::vector<slam::CovisibilityKeyframe>& rows) {
             nb::list result;
             for (const auto& row : rows) {
@@ -67,10 +135,51 @@ namespace lfs::python {
             }
             return result;
         }
+
+        slam::DatasetFrameSelectionOptions parseFrameSelection(const std::optional<nb::dict>& obj) {
+            slam::DatasetFrameSelectionOptions opts;
+            if (!obj)
+                return opts;
+            const auto& d = *obj;
+            opts.enabled = d.contains("enabled") ? nb::cast<bool>(d["enabled"]) : true;
+            if (d.contains("sharp_only"))
+                opts.sharp_only = nb::cast<bool>(d["sharp_only"]);
+            if (d.contains("min_sharpness_ratio"))
+                opts.min_sharpness_ratio = nb::cast<float>(d["min_sharpness_ratio"]);
+            if (d.contains("spatial_select"))
+                opts.spatial_select = nb::cast<bool>(d["spatial_select"]);
+            if (d.contains("max_overlap_pct"))
+                opts.max_overlap_pct = nb::cast<float>(d["max_overlap_pct"]);
+            if (d.contains("target_max_frames"))
+                opts.target_max_frames = nb::cast<size_t>(d["target_max_frames"]);
+            if (d.contains("default_export_fps"))
+                opts.default_export_fps = nb::cast<float>(d["default_export_fps"]);
+            if (d.contains("use_tracked_trajectory"))
+                opts.use_tracked_trajectory = nb::cast<bool>(d["use_tracked_trajectory"]);
+            return opts;
+        }
     } // namespace
 
     void register_slam(nb::module_& module) {
-        module.attr("MOGE_PRODUCTION_TOKENS") = lfs::core::nn::models::kMogeProductionTokens;
+        module.def("_scene_epoch", &slamSceneEpoch);
+        module.def("_resolve_rig_calibration", [](const std::string& path, const std::vector<std::string>& paths) {
+            std::vector<std::filesystem::path> videos;
+            videos.reserve(paths.size());
+            for (const auto& video : paths)
+                videos.push_back(core::utf8_to_path(video));
+            bool positional = false;
+            const auto rig = slam::resolveMultiCameraRigCalibration(core::utf8_to_path(path), videos, &positional);
+            nb::dict result;
+            if (rig) {
+                nb::list names;
+                for (const auto& sensor : rig->sensors)
+                    names.append(nb::str(sensor.name.c_str()));
+                result["cameras"] = names;
+                result["positional"] = positional;
+            }
+            return result; }, nb::arg("path"), nb::arg("videos"));
+        module.def("_validate_work_directory", [](const std::string& path) { (void)validateSlamWorkDirectory(path); }, nb::arg("path"));
+        module.attr("DEPTH_PRODUCTION_TOKENS") = lfs::core::nn::models::kDa3ProductionTokens;
         module.def(
             "inspect_recording",
             [](const std::string& video, const std::string& vendor) {
@@ -86,20 +195,85 @@ namespace lfs::python {
             "Read embedded vendor calibration and sensor metadata without decoding video.");
 
         module.def(
+            "inspect_recording",
+            [](const std::vector<std::string>& videos, const std::string& vendor) {
+                std::vector<std::filesystem::path> paths;
+                paths.reserve(videos.size());
+                for (const auto& v : videos)
+                    paths.push_back(core::utf8_to_path(v));
+                std::string report;
+                {
+                    nb::gil_scoped_release release;
+                    report = slam::inspectMultiVideoMetadata(paths, slam::cameraVendorFromString(vendor));
+                }
+                return nb::module_::import_("json").attr("loads")(report);
+            },
+            nb::arg("videos"), nb::arg("vendor") = "auto",
+            "Read combined calibration and metadata across multiple videos without decoding video.");
+
+        module.def(
+            "discover_video_files",
+            [](const std::string& path) -> std::vector<std::string> {
+                std::vector<std::filesystem::path> discovered;
+                {
+                    nb::gil_scoped_release release;
+                    discovered = core::discover_slam_video_files(core::utf8_to_path(path));
+                }
+                std::vector<std::string> out;
+                out.reserve(discovered.size());
+                for (const auto& p : discovered)
+                    out.push_back(core::path_to_utf8(p));
+                return out;
+            },
+            nb::arg("path"),
+            "Discover naturally ordered SLAM video files from a file or folder (including camera/clip subdirectories).");
+
+        module.def(
             "resolve_capture_path",
             [](const std::string& path) -> std::string {
                 const auto resolved = core::resolve_slam_capture_path(core::utf8_to_path(path));
                 return resolved ? core::path_to_utf8(*resolved) : std::string{};
             },
             nb::arg("path"),
-            "Resolve a SLAM capture file or folder (.mp4, .insv, .osv, .mcap, Tersus folder, or image sequence) without matching training datasets.");
+            "Resolve a SLAM capture file or folder (.mp4, .insv, .osv, .mcap, Tersus folder, multi-video folder, or image sequence) without matching training datasets.");
+
+        module.def(
+            "classify_capture_drop",
+            [](const std::vector<std::string>& paths) {
+                std::vector<std::filesystem::path> fs_paths;
+                fs_paths.reserve(paths.size());
+                for (const auto& p : paths)
+                    fs_paths.push_back(core::utf8_to_path(p));
+                core::DroppedSlamCaptureBundle bundle;
+                {
+                    nb::gil_scoped_release release;
+                    bundle = core::classify_slam_capture_drop(fs_paths);
+                }
+                auto to_list = [](const std::vector<std::filesystem::path>& items) {
+                    nb::list out;
+                    for (const auto& item : items)
+                        out.append(core::path_to_utf8(item));
+                    return out;
+                };
+                nb::dict d;
+                d["videos"] = to_list(bundle.videos);
+                d["mcap"] = to_list(bundle.mcap_paths);
+                d["image_sequences"] = to_list(bundle.image_sequence_dirs);
+                d["calibration"] = bundle.calibration_json.empty() ? std::string{} : core::path_to_utf8(bundle.calibration_json);
+                d["masks"] = to_list(bundle.mask_paths);
+                d["unhandled"] = to_list(bundle.unhandled);
+                d["is_clean_slam_drop"] = bundle.is_clean_slam_drop();
+                return d;
+            },
+            nb::arg("paths"),
+            "Classify a mixed drag-and-drop list into SLAM videos, MCAPs, image sequences, calibration JSON, and masks.");
 
         nb::class_<slam::Session>(module, "Session")
             .def(nb::init<>())
             .def(
                 "start",
                 [](slam::Session& session,
-                   const std::string& video,
+                   const nb::object& video,
                    const std::string& calibration,
                    int width,
                    double fps,
@@ -134,16 +308,64 @@ namespace lfs::python {
                    const std::string& depth_view_gate,
                    int depth_tokens,
                    const std::string& surface_consolidation,
-                   int rig_face_size) {
+                   int rig_face_size,
+                   std::optional<io::CaptureRange> capture_range,
+                   std::shared_ptr<slam::CaptureMaskSpec> capture_masks,
+                   const std::vector<std::string>& videos,
+                   double bulk_publish_interval,
+                   int parallel_submap_workers,
+                   bool auto_order_clips,
+                   bool auto_dynamic_mask,
+                   const std::string& work_directory) {
                     if (!std::isfinite(final_sparse_ba_budget_seconds) || final_sparse_ba_budget_seconds < 0)
                         throw std::invalid_argument(
                             "final_sparse_ba_budget_seconds must be finite and nonnegative (0 disables final sparse BA)");
                     if (!std::isfinite(final_drain_budget_seconds) || final_drain_budget_seconds < 0)
                         throw std::invalid_argument(
                             "final_drain_budget_seconds must be finite and nonnegative (0 is unbounded)");
+                    if (!std::isfinite(bulk_publish_interval) || bulk_publish_interval < 0)
+                        throw std::invalid_argument(
+                            "bulk_publish_interval must be finite and nonnegative");
+                    if (parallel_submap_workers < 0 || parallel_submap_workers > 4)
+                        throw std::invalid_argument(
+                            "parallel_submap_workers must be between 0 (auto) and 4");
 
                     slam::Options options;
-                    options.video = core::utf8_to_path(video);
+                    if (!videos.empty()) {
+                        options.videos.reserve(videos.size());
+                        for (const auto& v : videos) {
+                            if (!v.empty())
+                                options.videos.push_back(core::utf8_to_path(v));
+                        }
+                    }
+                    if (nb::isinstance<nb::str>(video)) {
+                        options.video = core::utf8_to_path(nb::cast<std::string>(video));
+                    } else if (nb::hasattr(video, "__fspath__")) {
+                        options.video = core::utf8_to_path(nb::cast<std::string>(video.attr("__fspath__")()));
+                    } else if (!video.is_none()) {
+                        std::vector<std::string> seq;
+                        if (nb::isinstance<nb::list>(video) || nb::isinstance<nb::tuple>(video)) {
+                            for (const auto& item : video) {
+                                if (nb::isinstance<nb::str>(item))
+                                    seq.push_back(nb::cast<std::string>(item));
+                                else if (nb::hasattr(item, "__fspath__"))
+                                    seq.push_back(nb::cast<std::string>(item.attr("__fspath__")()));
+                                else
+                                    throw nb::type_error("video sequence elements must be path strings or os.PathLike");
+                            }
+                        } else {
+                            throw nb::type_error("video must be a path string, os.PathLike, or sequence of paths");
+                        }
+                        if (options.videos.empty()) {
+                            options.videos.reserve(seq.size());
+                            for (const auto& v : seq) {
+                                if (!v.empty())
+                                    options.videos.push_back(core::utf8_to_path(v));
+                            }
+                        }
+                    }
+                    if (!options.videos.empty())
+                        options.video = options.videos.front();
                     options.calibration = core::utf8_to_path(calibration);
                     options.camera_vendor = slam::cameraVendorFromString(camera_vendor);
                     options.start_timestamp = start_time;
@@ -178,14 +400,30 @@ namespace lfs::python {
                     options.depth_view_gate = depth_view_gate;
                     options.depth_tokens = depth_tokens;
                     options.rig_face_size = rig_face_size;
+                    options.bulk_publish_interval = bulk_publish_interval;
+                    options.parallel_submap_workers = parallel_submap_workers;
+                    options.auto_order_clips = auto_order_clips;
+                    options.auto_dynamic_mask = auto_dynamic_mask;
+                    if (capture_range)
+                        options.range = *capture_range;
+                    options.capture_masks = std::move(capture_masks);
                     options.on_update = [] { request_redraw(); };
 
-                    const auto paths = core::UserPaths::resolve();
-                    if (!paths)
-                        throw std::runtime_error("Cannot resolve camera image storage");
-                    options.camera_image_directory = paths->dataDir() / "slam" / core::generate_uuid_v4().to_string();
+                    const auto run_id = core::generate_uuid_v4().to_string();
+                    if (work_directory.empty()) {
+                        const auto paths = core::UserPaths::resolve();
+                        if (!paths)
+                            throw std::runtime_error("Cannot resolve camera image storage");
+                        options.camera_image_directory = paths->dataDir() / "slam" / run_id;
+                    } else {
+                        const auto root = validateSlamWorkDirectory(work_directory);
+                        // Capture discovery skips dot-prefixed directories. The chosen root
+                        // may itself contain the source image sequence.
+                        options.work_directory = root / (".lfs-slam-" + run_id);
+                        options.camera_image_directory = options.work_directory / "images";
+                    }
                     if (depth_detail && !no_dense)
-                        options.depth_weights = lfs::core::nn::models::defaultMogeWeightsPath();
+                        options.depth_weights = lfs::core::nn::models::defaultDa3WeightsPath();
 
                     nb::gil_scoped_release release;
                     session.start(options);
@@ -223,9 +461,17 @@ namespace lfs::python {
                 nb::arg("gravity_leveling") = true,
                 nb::arg("depth_calibration") = "scale",
                 nb::arg("depth_view_gate") = "permissive",
-                nb::arg("depth_tokens") = lfs::core::nn::models::kMogeProductionTokens,
+                nb::arg("depth_tokens") = lfs::core::nn::models::kDa3ProductionTokens,
                 nb::arg("surface_consolidation") = "on",
-                nb::arg("rig_face_size") = 512)
+                nb::arg("rig_face_size") = 512,
+                nb::arg("capture_range") = std::nullopt,
+                nb::arg("capture_masks") = nullptr,
+                nb::arg("videos") = std::vector<std::string>{},
+                nb::arg("bulk_publish_interval") = 0.2,
+                nb::arg("parallel_submap_workers") = 0,
+                nb::arg("auto_order_clips") = true,
+                nb::arg("auto_dynamic_mask") = false,
+                nb::arg("work_directory") = "")
             .def("gravity_alignment", [](const slam::Session& session) {
                 const auto snapshot = session.snapshot();
                 const auto& g = snapshot->gravity_alignment;
@@ -247,13 +493,92 @@ namespace lfs::python {
             })
             .def("pause", &slam::Session::pause, nb::arg("paused"))
             .def("stop", &slam::Session::stop, nb::call_guard<nb::gil_scoped_release>())
-            .def("export_colmap", [](const slam::Session& session, const std::string& output_dir, size_t max_points) {
-                    const auto path = core::utf8_to_path(output_dir);
+            .def("propose_keyframes", [](const slam::Session& session, const bool sharp_only, const float min_sharpness_ratio, const bool spatial_select, const float max_overlap_pct, const size_t target_max_frames, const float default_export_fps, const bool use_tracked_trajectory) {
+                    slam::DatasetFrameSelectionOptions opts;
+                    opts.enabled = true;
+                    opts.sharp_only = sharp_only;
+                    opts.min_sharpness_ratio = min_sharpness_ratio;
+                    opts.spatial_select = spatial_select;
+                    opts.max_overlap_pct = max_overlap_pct;
+                    opts.target_max_frames = target_max_frames;
+                    opts.default_export_fps = default_export_fps;
+                    opts.use_tracked_trajectory = use_tracked_trajectory;
+                    slam::DatasetFrameProposal proposal;
                     {
                         nb::gil_scoped_release release;
-                        session.exportColmap(path, max_points);
+                        proposal = session.proposeDatasetKeyframes(opts);
                     }
-                    return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), "Export tracked keyframes, images, and point cloud as a COLMAP binary dataset.")
+                    nb::dict out;
+                    out["total_keyframes"] = proposal.total_keyframes;
+                    out["proposed_keyframes"] = proposal.proposed_keyframes;
+                    out["blurry_rejected"] = proposal.blurry_rejected;
+                    out["spatial_rejected"] = proposal.spatial_rejected;
+                    out["median_sharpness"] = proposal.median_sharpness;
+                    out["auto_target_frames"] = proposal.auto_target_frames;
+                    out["total_tracked_frames"] = proposal.total_tracked_frames;
+                    nb::list ids;
+                    for (const uint32_t id : proposal.selected_camera_ids)
+                        ids.append(id);
+                    out["selected_camera_ids"] = std::move(ids);
+                    return out; }, nb::arg("sharp_only") = true, nb::arg("min_sharpness_ratio") = 0.80f, nb::arg("spatial_select") = true, nb::arg("max_overlap_pct") = 70.0f, nb::arg("target_max_frames") = size_t(0), nb::arg("default_export_fps") = 6.0f, nb::arg("use_tracked_trajectory") = true, "Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation (defaults to ~6 fps Auto target, capped at 300).")
+            .def("export_colmap", [](const slam::Session& session, const std::string& output_dir, size_t max_points, const std::optional<nb::dict>& frame_selection, const bool binary, const bool undistort, const std::optional<nb::callable>& progress) {
+                    const auto path = core::utf8_to_path(output_dir);
+                    const auto sel = parseFrameSelection(frame_selection);
+                    slam::DatasetExportOptions options{.binary = binary, .undistort = undistort};
+                    if (progress) {
+                        options.progress = [&, last_phase = std::optional<slam::DatasetExportPhase>{},
+                                            last_update = std::chrono::steady_clock::time_point{}](
+                                               slam::DatasetExportPhase phase, size_t done, size_t total) mutable {
+                            const auto now = std::chrono::steady_clock::now();
+                            if (phase == last_phase && done != total &&
+                                now - last_update < std::chrono::milliseconds(100))
+                                return;
+                            last_phase = phase;
+                            last_update = now;
+                            nb::gil_scoped_acquire acquire;
+                            (*progress)(static_cast<int>(phase), done, total);
+                        };
+                    }
+                    {
+                        nb::gil_scoped_release release;
+                        session.exportColmap(path, max_points, sel, options);
+                    }
+                    return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), nb::arg("frame_selection") = nb::none(), nb::kw_only(), nb::arg("binary") = true, nb::arg("undistort") = false, nb::arg("progress") = nb::none(), "Export a COLMAP dataset with optional image and mask undistortion and progress(phase, completed, total). Phases: 0 preparation, 1 images, 2 masks, 3 undistortion, 4 sparse model.")
+            .def("handoff_to_scene", [](const slam::Session& session, const std::string& image_cache_dir, const size_t max_points, const std::optional<nb::dict>& frame_selection) {
+                    const auto cache_path = image_cache_dir.empty()
+                                                ? std::filesystem::path{}
+                                                : core::utf8_to_path(image_cache_dir);
+                    const auto sel = parseFrameSelection(frame_selection);
+                    slam::Session::InMemoryDatasetResult built;
+                    {
+                        nb::gil_scoped_release release;
+                        built = session.buildInMemoryDataset(cache_path, max_points, sel);
+                    }
+                    return applySlamHandoff(std::move(built)); }, nb::arg("image_cache_dir") = "", nb::arg("max_points") = size_t(0), nb::arg("frame_selection") = nb::none(), "Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip.")
+            .def("_prepare_handoff", [](const slam::Session& session, const std::optional<nb::dict>& frame_selection, uint64_t scene_generation) {
+                    const auto selection = parseFrameSelection(frame_selection);
+                    auto prepared = std::make_shared<PreparedSlamHandoff>();
+                    {
+                        nb::gil_scoped_release release;
+                        auto cache = core::native_fs::temp_directory_path() /
+                                     ("lichtfeld_slam_handoff_" + core::generate_uuid_v4().to_string());
+                        if (!core::native_fs::create_directory(cache))
+                            throw std::runtime_error("Could not reserve the SLAM handoff cache");
+                        prepared->owned_cache = std::move(cache);
+                        prepared->dataset.emplace(session.buildInMemoryDataset(prepared->owned_cache, 0, selection));
+                    }
+                    return nb::cpp_function([prepared, scene_generation]() -> nb::object {
+                        if (slamSceneEpoch() != scene_generation)
+                            return nb::none();
+                        if (!prepared->dataset)
+                            throw std::runtime_error("SLAM handoff already consumed");
+                        auto built = std::move(*prepared->dataset);
+                        prepared->dataset.reset();
+                        auto* storage_adopted = built.staging_root == prepared->owned_cache
+                                                    ? &prepared->handed_to_scene
+                                                    : nullptr;
+                        return applySlamHandoff(std::move(built), storage_adopted);
+                    }); }, nb::arg("frame_selection"), nb::arg("scene_generation"))
             .def("trajectory", [](const slam::Session& session) {
                     nb::list result;
                     for (const auto& camera : session.snapshot()->trajectorySamples()) {
@@ -277,11 +602,31 @@ namespace lfs::python {
                     result["sample_revision"] = s->keyframe_samples ? s->keyframe_samples->revision : 0;
                     result["covisibility_revision"] = s->covisibility_revision;
                     result["lens_count"] = s->lens_count;
+                    result["video_count"] = s->video_count;
+                    result["active_video_index"] = s->active_video_index;
+                    {
+                        nb::list vpaths;
+                        for (const auto& vp : s->source_video_paths)
+                            vpaths.append(core::path_to_utf8(vp));
+                        result["source_video_paths"] = std::move(vpaths);
+                    }
                     result["pair_skew_ns"] = s->pair_skew_ns;
                     result["source_pts"] = nb::make_tuple(s->source_pts[0], s->source_pts[1]);
-                    result["lens_inliers"] = nb::make_tuple(s->lens_inliers[0], s->lens_inliers[1]);
+                    nb::list inliers_list;
+                    for (const size_t cnt : s->lens_inliers)
+                        inliers_list.append(cnt);
+                    result["lens_inliers"] = nb::tuple(inliers_list);
+                    nb::list features_list;
+                    for (const size_t cnt : s->lens_features)
+                        features_list.append(cnt);
+                    result["lens_features"] = nb::tuple(features_list);
+                    nb::list arcs_list;
+                    for (const auto& [t_from, t_to] : s->loop_arcs)
+                        arcs_list.append(nb::make_tuple(t_from, t_to));
+                    result["loop_arcs"] = std::move(arcs_list);
                     result["running"] = s->running;
                     result["paused"] = s->paused;
+                    result["phase"] = std::string(slam::slamPhaseName(s->phase));
                     result["startup_progress"] = s->startup_progress;
                     result["state"] = s->state;
                     result["message"] = s->message;
@@ -295,6 +640,8 @@ namespace lfs::python {
                     result["inliers"] = s->inliers;
                     result["keyframes"] = s->keyframes;
                     result["map_points"] = s->map_points;
+                    result["masked_keypoints_rejected"] = s->masked_keypoints_rejected;
+                    result["masked_keypoints_in_mask"] = s->masked_keypoints_in_mask;
                     result["orientation_status"] = s->orientation_status;
                     result["orientation_samples"] = s->orientation_samples;
                     result["orientation_predictions"] = s->orientation_predictions;
@@ -302,6 +649,8 @@ namespace lfs::python {
                     result["timestamp"] = s->timestamp;
                     result["duration"] = s->duration;
                     result["rmse"] = s->rmse;
+                    result["lidar_rmse_m"] = s->lidar_rmse_m;
+                    result["reprojection_median_px"] = s->reprojection_median_px;
                     result["processing_ms"] = s->processing_ms;
                     result["image_rmse"] = s->image_rmse;
                     result["feature_ms"] = s->feature_ms;
@@ -369,6 +718,17 @@ namespace lfs::python {
                     result["depth_seconds"] = s->depth_seconds;
                     result["depth_updates"] = s->depth_updates;
                     result["depth_pending_views"] = s->depth_pending_views;
+                    result["surface_consolidation_seconds"] = s->surface_consolidation_seconds;
+                    result["surface_consolidation_peak_extra_bytes"] = s->surface_consolidation_peak_extra_bytes;
+                    result["surface_consolidation_minor_mode_removed"] = s->surface_consolidation_minor_mode_removed;
+                    result["surface_consolidation_free_space_removed"] = s->surface_consolidation_free_space_removed;
+                    result["surface_carving_seconds"] = s->surface_carving_seconds;
+                    result["surface_carving_peak_extra_bytes"] = s->surface_carving_peak_extra_bytes;
+                    result["surface_carving_see_through_removed"] = s->surface_carving_see_through_removed;
+                    result["surface_carving_tube_removed"] = s->surface_carving_tube_removed;
+                    result["surface_carving_tube_radius"] = s->surface_carving_tube_radius;
+                    result["surface_carving_clearance"] = s->surface_carving_clearance;
+                    result["surface_carving_height"] = s->surface_carving_height;
                     result["learned_depth_refinement_attempts"] = s->learned_depth_refinement_attempts;
                     result["learned_depth_refinement_skipped"] = s->learned_depth_refinement_skipped;
                     result["depth_revision"] = s->depth_revision;
@@ -383,6 +743,12 @@ namespace lfs::python {
                     result["stale_depth_results"] = s->stale_depth_results;
                     result["preview"] = s->preview.is_valid() ? nb::cast(PyTensor(s->preview)) : nb::none();
                     result["preview_right"] = s->preview_right.is_valid() ? nb::cast(PyTensor(s->preview_right)) : nb::none();
+                    result["preview_ref"] = s->preview_ref.is_valid() ? nb::cast(PyTensor(s->preview_ref)) : nb::none();
+                    result["preview_ref_right"] = s->preview_ref_right.is_valid() ? nb::cast(PyTensor(s->preview_ref_right)) : nb::none();
+                    result["preview_revision_left"] = s->preview_revision_left;
+                    result["preview_revision_right"] = s->preview_revision_right;
+                    result["preview_ref_revision_left"] = s->preview_ref_revision_left;
+                    result["preview_ref_revision_right"] = s->preview_ref_revision_right;
                     return result; }, nb::arg("since") = uint64_t(-1))
             .def("covisibility", [](const slam::Session& session) {
                     std::vector<slam::CovisibilityKeyframe> rows;

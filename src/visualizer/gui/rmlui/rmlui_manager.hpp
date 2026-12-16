@@ -164,6 +164,7 @@ namespace lfs::vis::gui {
 
         void activateTheme(const std::string& theme_id);
         void setPreviewMemoryProvider(PreviewMemoryProvider provider);
+        void setPreviewCameraUndistortResolver(PreviewCameraUndistortResolver resolver);
 
         RenderInterface_VK* getVulkanRenderInterface() const { return vulkan_render_interface_; }
         [[nodiscard]] LFS_VIS_API RenderInterface_VK* getVulkanRenderInterface(Rml::Context* context) const;
@@ -327,6 +328,8 @@ namespace lfs::vis::gui {
         LFS_VIS_API bool registerInput(Rml::Context* context, const PanelInputState& input,
                                        std::function<void(const PanelInputState&)> handler, bool exclusive,
                                        std::function<bool(float, float)> pointer_blocker, InputInterceptor interceptor);
+        [[nodiscard]] Rml::Context* pointerDragOwner(SDL_Window* window) const;
+
         enum class PointerPressState { None,
                                        Accepted,
                                        Blocked };
@@ -336,6 +339,7 @@ namespace lfs::vis::gui {
             std::function<bool(float, float)> pointer_blocker;
             InputInterceptor interceptor;
             PointerPressState pointer_presses[3] = {};
+            Rml::ObserverPtr<Rml::Element> pointer_drag_targets[3];
             Rml::ObserverPtr<Rml::Element> pointer_documents[3];
             Rml::ObserverPtr<Rml::Element> drag_element;
             std::vector<SDL_Scancode> shortcuts;
@@ -386,6 +390,7 @@ namespace lfs::vis::gui {
         std::unique_ptr<Rml::RenderInterface> owned_render_interface_;
         RenderInterface_VK* vulkan_render_interface_ = nullptr;
         PreviewMemoryProvider preview_memory_provider_;
+        PreviewCameraUndistortResolver preview_camera_undistort_resolver_;
         std::unique_ptr<RmlTextInputHandler> text_input_handler_;
         std::vector<std::vector<std::byte>> font_blobs_;
         bool cjk_fonts_loaded_ = false;

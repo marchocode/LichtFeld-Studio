@@ -708,7 +708,10 @@ lfs_add_windows_version_resource(lfs_py "LichtFeld Studio Python module")
 
 # The binary only carries code for these architectures; the app refuses to start on anything
 # lower instead of dying inside the first kernel launch (#1540).
-target_compile_definitions(${PROJECT_NAME} PRIVATE LFS_MIN_SM=${LFS_RUNTIME_MIN_SM})
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+    LFS_MIN_SM=${LFS_RUNTIME_MIN_SM}
+    $<$<BOOL:${BUILD_CUDA_PTX_ONLY}>:LFS_BUILD_CUDA_PTX_ONLY=1>
+)
 
 foreach(_lfs_git_version_consumer IN ITEMS
         ${PROJECT_NAME}
@@ -1283,7 +1286,7 @@ if(BUILD_TESTS OR BUILD_UNICODE_TEST_ONLY OR BUILD_FORMAT_TESTS OR BUILD_LOCALIZ
     enable_testing()
     add_subdirectory(tests)
     if(BUILD_UNICODE_TEST_ONLY)
-        message(STATUS "Unicode path test enabled. Build with 'ninja unicode_path_test' and run with 'ctest -R UnicodePathTest'")
+        message(STATUS "Unicode path test enabled. Build with 'ninja unicode_path_test' and run with 'ctest -R unicode_path_test'")
     elseif(BUILD_LOCALIZATION_TESTS AND NOT BUILD_TESTS)
         message(STATUS "Headless localization tests enabled. Build with 'ninja test_localization_contracts' and run with 'ctest -R LocalizationContracts'")
     elseif(BUILD_PANEL_LAYOUT_TESTS AND NOT BUILD_TESTS)
@@ -1379,8 +1382,10 @@ install(TARGETS lfs_mcp
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(FILES "${CMAKE_SOURCE_DIR}/LICENSE" "${CMAKE_SOURCE_DIR}/LICENSE-EXCEPTION.txt" DESTINATION ".")
-install(DIRECTORY "${CMAKE_SOURCE_DIR}/external/moge/"
-        DESTINATION "${CMAKE_INSTALL_DATADIR}/LichtFeld-Studio/licenses/moge")
+install(DIRECTORY "${CMAKE_SOURCE_DIR}/external/da3/"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/LichtFeld-Studio/licenses/da3")
+install(DIRECTORY "${CMAKE_SOURCE_DIR}/external/anycalib/"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/LichtFeld-Studio/licenses/anycalib")
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/resources/licenses/"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/LichtFeld-Studio/licenses")
 

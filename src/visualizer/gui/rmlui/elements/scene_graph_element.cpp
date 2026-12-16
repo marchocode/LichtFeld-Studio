@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "gui/rmlui/elements/scene_graph_element.hpp"
+#include "core/camera_views.hpp"
 #include "core/error.hpp"
 #include "core/native_fs.hpp"
 #include "gui/camera_thumbnail_policy.hpp"
@@ -17,6 +18,7 @@
 #include "core/number_format.hpp"
 #include "core/path_utils.hpp"
 #include "core/provenance.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/splat_data_transform.hpp"
 #include "core/tensor.hpp"
 #include "gui/async_task_manager.hpp"
@@ -95,12 +97,99 @@ namespace lfs::vis::gui {
         [[nodiscard]] std::string formatCameraGroupLabel(
             const std::string& name,
             const core::Scene::CameraTrainingCounts counts) {
+            if (counts.total_views > counts.total) {
+                if (counts.enabled == counts.total) {
+                    return std::format("{}  ({} views \u00b7 {} frames)",
+                                       name,
+                                       lfs::core::format_count(counts.total_views),
+                                       lfs::core::format_count(counts.total));
+                }
+                return std::format("{}  ({} / {} views \u00b7 {} / {} frames)",
+                                   name,
+                                   lfs::core::format_count(counts.enabled_views),
+                                   lfs::core::format_count(counts.total_views),
+                                   lfs::core::format_count(counts.enabled),
+                                   lfs::core::format_count(counts.total));
+            }
             if (counts.enabled == counts.total)
                 return std::format("{}  ({})", name, lfs::core::format_count(counts.total));
             return std::format("{}  ({} / {})",
                                name,
                                lfs::core::format_count(counts.enabled),
                                lfs::core::format_count(counts.total));
+        }
+
+        constexpr int kMaxVirtualCameraViewsPerNode = 16;
+
+        [[nodiscard]] core::NodeId makeVirtualCameraViewId(const core::NodeId parent_id, const int view_index) {
+            return -2 - (parent_id * kMaxVirtualCameraViewsPerNode + view_index);
+        }
+
+        struct CameraViewLabelLensSignature {
+            core::CameraModelType model = core::CameraModelType::PINHOLE;
+            int width = 0;
+            int height = 0;
+            float fx = 0.0f;
+            float fy = 0.0f;
+            float cx = 0.0f;
+            float cy = 0.0f;
+            std::vector<float> radial;
+            std::vector<float> tangential;
+            bool operator==(const CameraViewLabelLensSignature&) const = default;
+        };
+
+        [[nodiscard]] const std::vector<std::string>& cachedCameraViewLabels(
+            const core::Camera& cam,
+            std::vector<std::pair<CameraViewLabelLensSignature, std::vector<std::string>>>& cache) {
+            static const std::vector<std::string> kEmpty;
+            const auto model = cam.camera_model_type();
+            if (model != core::CameraModelType::EQUIRECTANGULAR &&
+                model != core::CameraModelType::FISHEYE &&
+                model != core::CameraModelType::THIN_PRISM_FISHEYE) {
+                return kEmpty;
+            }
+            auto copy_vec = [](const core::Tensor& t) {
+                if (!t.is_valid() || t.numel() == 0)
+                    return std::vector<float>{};
+                const auto host = t.cpu().contiguous();
+                return std::vector<float>(host.ptr<float>(), host.ptr<float>() + host.numel());
+            };
+            CameraViewLabelLensSignature sig{};
+            if (cam.is_undistort_precomputed()) {
+                const auto& p = cam.undistort_params();
+                sig.model = p.model_type;
+                sig.width = p.src_width;
+                sig.height = p.src_height;
+                sig.fx = p.src_fx;
+                sig.fy = p.src_fy;
+                sig.cx = p.src_cx;
+                sig.cy = p.src_cy;
+                sig.radial.assign(p.distortion, p.distortion + std::clamp(p.num_distortion, 0, 12));
+            } else {
+                sig.model = model;
+                sig.width = cam.camera_width();
+                sig.height = cam.camera_height();
+                sig.fx = cam.focal_x();
+                sig.fy = cam.focal_y();
+                sig.cx = cam.center_x();
+                sig.cy = cam.center_y();
+                sig.radial = copy_vec(cam.radial_distortion());
+                sig.tangential = copy_vec(cam.tangential_distortion());
+            }
+            for (const auto& [cached_sig, labels] : cache) {
+                if (cached_sig == sig)
+                    return labels;
+            }
+            std::vector<std::string> labels;
+            const auto plan = core::plan_camera_views_default(cam);
+            if (plan.size() > 1) {
+                labels.reserve(plan.size());
+                for (const auto& view : plan) {
+                    labels.push_back(core::camera_view_display_label(view.suffix));
+                }
+            }
+            cache.emplace_back(std::move(sig), std::move(labels));
+            return cache.back().second;
         }
 
         [[nodiscard]] std::string lowerCopy(std::string value) {
@@ -129,27 +218,6 @@ namespace lfs::vis::gui {
                                colorChannel(color[1]),
                                colorChannel(color[2]),
                                colorChannel(alpha));
-        }
-
-        [[nodiscard]] lfs::io::Result<std::filesystem::path> colmapSparseSourcePath(
-            const lfs::vis::SceneManager& scene_manager) {
-            const auto dataset_path = scene_manager.getDatasetPath();
-            if (dataset_path.empty()) {
-                return lfs::io::make_error(lfs::io::ErrorCode::PATH_NOT_FOUND,
-                                           "COLMAP export requires a source dataset path",
-                                           dataset_path);
-            }
-
-            return lfs::io::find_colmap_sparse_model_path(dataset_path);
-        }
-
-        [[nodiscard]] std::string_view colmapExportExtension(const std::filesystem::path& source_path) {
-            std::error_code ec;
-            const bool has_binary_cameras = lfs::core::native_fs::exists(source_path / "cameras.bin", ec);
-            ec.clear();
-            const bool has_binary_images = lfs::core::native_fs::exists(source_path / "images.bin", ec);
-            const bool has_binary_metadata = has_binary_cameras && has_binary_images;
-            return has_binary_metadata ? "bin" : "txt";
         }
 
         [[nodiscard]] bool colmapSparseDataExists(const std::filesystem::path& output_path) {
@@ -290,13 +358,13 @@ namespace lfs::vis::gui {
             return "";
         }
 
-        [[nodiscard]] const char* typeIconSprite(const core::NodeType type) {
+        [[nodiscard]] const char* typeIconSprite(const core::NodeType type, const bool temporal = false) {
             switch (type) {
-            case core::NodeType::SPLAT: return "icon-splat";
+            case core::NodeType::SPLAT: return temporal ? "icon-splat-temporal" : "icon-splat";
             case core::NodeType::POINTCLOUD: return "icon-pointcloud";
             case core::NodeType::GROUP: return "icon-group";
             case core::NodeType::PLY_SEQUENCE: return "icon-group";
-            case core::NodeType::DATASET: return "icon-dataset";
+            case core::NodeType::DATASET: return temporal ? "icon-dataset-temporal" : "icon-dataset";
             case core::NodeType::CAMERA:
             case core::NodeType::CAMERA_GROUP: return "icon-camera";
             case core::NodeType::CROPBOX:
@@ -583,6 +651,19 @@ namespace lfs::vis::gui {
     void SceneGraphElement::OnResize() { dom_dirty_ = true; }
 
     void SceneGraphElement::OnUpdate() {
+        if (const auto* gui = services().guiOrNull()) {
+            const auto& transport = gui->sequencerUI();
+            const auto revision = transport.sourceTransportRevision();
+            const bool playing = transport.controller().isPlaying() ||
+                                 transport.controller().state() == PlaybackState::SCRUBBING;
+            const bool export_locked = gui->isViewportExportLocked();
+            if (transport_revision_ != revision || sequence_playing_ != playing || transport_export_locked_ != export_locked) {
+                transport_revision_ = revision;
+                sequence_playing_ = playing;
+                transport_export_locked_ = export_locked;
+                markStateDirty();
+            }
+        }
         external_context_ = nullptr;
         if (auto* window = services().windowOrNull()) {
             external_context_ = &window->nativeFileDragContext();
@@ -1049,6 +1130,11 @@ namespace lfs::vis::gui {
             mixed_mark->SetClass("training-mixed-mark", true);
             slot.training_mixed_mark = training_slot_el->AppendChild(std::move(mixed_mark));
 
+            auto transport_icon = doc->CreateElement("img");
+            transport_icon->SetClass("row-icon", true);
+            transport_icon->SetAttribute("data-action", "toggle-source-playback");
+            slot.transport_icon = actions_el->AppendChild(std::move(transport_icon));
+
             auto visibility_slot = doc->CreateElement("span");
             visibility_slot->SetClass("row-action-slot", true);
             auto* visibility_slot_el = actions_el->AppendChild(std::move(visibility_slot));
@@ -1074,6 +1160,7 @@ namespace lfs::vis::gui {
 
     void SceneGraphElement::clear() {
         node_snapshots_.clear();
+        virtual_camera_views_.clear();
         root_ids_.clear();
         flat_rows_.clear();
         flat_index_by_id_.clear();
@@ -1177,6 +1264,19 @@ namespace lfs::vis::gui {
                 ids.insert(id);
             return ids;
         }();
+        const std::unordered_set<core::NodeId> previous_virtual_camera_ids = [&] {
+            std::unordered_set<core::NodeId> ids;
+            for (const auto& [id, snap] : node_snapshots_) {
+                if (!snap.camera_view_labels.empty())
+                    ids.insert(id);
+            }
+            return ids;
+        }();
+
+        const bool undistort_active =
+            services().paramsOrNull() ? services().paramsOrNull()->getActiveParams().undistort : false;
+        last_undistort_active_ = undistort_active;
+        std::vector<std::pair<CameraViewLabelLensSignature, std::vector<std::string>>> view_label_cache;
 
         const auto nodes = scene.getNodes();
         const auto active_gaussian_counts = scene.getActiveGaussianCountsByNode();
@@ -1190,12 +1290,26 @@ namespace lfs::vis::gui {
             snapshot.parent_id = node->parent_id;
             snapshot.children = node->children;
             snapshot.type = node->type;
+            snapshot.temporal_dataset = node->type == core::NodeType::DATASET &&
+                                        std::ranges::any_of(node->children, [&](const auto group_id) {
+                                            const auto* group = scene.getNodeById(group_id);
+                                            return group && group->type == core::NodeType::CAMERA_GROUP &&
+                                                   std::ranges::any_of(group->children, [&](const auto camera_id) {
+                                                       const auto* camera = scene.getNodeById(camera_id);
+                                                       return camera && camera->camera && camera->camera->capture_seconds().has_value();
+                                                   });
+                                        });
             snapshot.name = node->name;
+            snapshot.temporal_splat = node->type == core::NodeType::SPLAT && node->model && node->model->has_temporal_motion();
+            snapshot.temporal_observation = node->camera && node->camera->capture_seconds().has_value();
             snapshot.visible = static_cast<bool>(node->visible);
             snapshot.locked = static_cast<bool>(node->locked);
-            snapshot.has_children = !node->children.empty();
             snapshot.training_enabled = node->training_enabled;
             snapshot.camera_uid = node->camera_uid;
+            if (undistort_active && node->type == core::NodeType::CAMERA && node->camera) {
+                snapshot.camera_view_labels = cachedCameraViewLabels(*node->camera, view_label_cache);
+            }
+            snapshot.has_children = !node->children.empty() || !snapshot.camera_view_labels.empty();
             snapshot.has_mask = node->type == core::NodeType::CAMERA &&
                                 (!node->mask_path.empty() ||
                                  (node->camera && node->camera->has_in_memory_mask()));
@@ -1227,7 +1341,7 @@ namespace lfs::vis::gui {
                 break;
             }
             case core::NodeType::CAMERA_GROUP: {
-                const auto counts = scene.getCameraTrainingCounts(node->id);
+                const auto counts = scene.getCameraTrainingCounts(node->id, undistort_active);
                 snapshot.label = formatCameraGroupLabel(
                     node->name,
                     counts);
@@ -1297,28 +1411,37 @@ namespace lfs::vis::gui {
         }
 
         for (auto& [id, snapshot] : snapshots) {
-            const bool read_only = scene.getNodeById(id)->isExternalPreview();
+            const auto* live_node = scene.getNodeById(id);
+            const bool is_sky_handle = live_node && core::is_skybox_handle(*live_node);
+            const bool read_only = live_node && live_node->isExternalPreview();
             const auto parent_it = snapshots.find(snapshot.parent_id);
             const bool parent_is_dataset =
                 parent_it != snapshots.end() && parent_it->second.type == core::NodeType::DATASET;
-            snapshot.draggable = canDrag(snapshot.type, parent_is_dataset, snapshot.locked) ||
-                                 snapshot.type == core::NodeType::SPLAT || snapshot.type == core::NodeType::GROUP;
-            snapshot.can_delete = isDeletable(snapshot.type, parent_is_dataset);
+            snapshot.temporal_camera_group = snapshot.type == core::NodeType::CAMERA_GROUP &&
+                                             parent_it != snapshots.end() && parent_it->second.temporal_dataset;
+            snapshot.draggable = !is_sky_handle &&
+                                 (canDrag(snapshot.type, parent_is_dataset, snapshot.locked) ||
+                                  snapshot.type == core::NodeType::SPLAT || snapshot.type == core::NodeType::GROUP);
+            snapshot.can_delete = !is_sky_handle &&
+                                  ((!read_only && snapshot.temporal_camera_group) ||
+                                   (!snapshot.temporal_observation && isDeletable(snapshot.type, parent_is_dataset)));
             snapshot.delete_enabled = snapshot.can_delete &&
                                       !snapshot.locked &&
                                       !delete_blocked_ids.contains(id);
-            snapshot.can_rename = isRenamable(snapshot.type, parent_is_dataset);
+            snapshot.can_rename = !is_sky_handle && isRenamable(snapshot.type, parent_is_dataset);
             snapshot.rename_enabled = snapshot.can_rename && !read_only;
             snapshot.can_toggle_training =
-                !read_only && (snapshot.type == core::NodeType::CAMERA ||
-                               snapshot.type == core::NodeType::CAMERA_GROUP);
-            snapshot.camera_frustum_container = !read_only && ((snapshot.type == core::NodeType::GROUP &&
-                                                                std::ranges::any_of(snapshot.children, [&](const core::NodeId child_id) {
-                                                                    const auto child_it = snapshots.find(child_id);
-                                                                    return child_it != snapshots.end() &&
-                                                                           child_it->second.type == core::NodeType::CAMERA_GROUP;
-                                                                })) ||
-                                                               (snapshot.type == core::NodeType::CAMERA_GROUP && (parent_it == snapshots.end() || parent_it->second.type != core::NodeType::GROUP)));
+                !read_only && !snapshot.temporal_observation &&
+                (snapshot.type == core::NodeType::CAMERA || snapshot.type == core::NodeType::CAMERA_GROUP);
+            if (!read_only && snapshot.type == core::NodeType::CAMERA_GROUP) {
+                snapshot.camera_frustum_container = !snapshot.temporal_camera_group &&
+                                                    (parent_it == snapshots.end() || parent_it->second.type != core::NodeType::GROUP);
+            } else if (!read_only && snapshot.type == core::NodeType::GROUP) {
+                snapshot.camera_frustum_container = std::ranges::any_of(snapshot.children, [&](const core::NodeId child_id) {
+                    const auto child_it = snapshots.find(child_id);
+                    return child_it != snapshots.end() && child_it->second.type == core::NodeType::CAMERA_GROUP;
+                });
+            }
             if (snapshot.camera_frustum_container) {
                 if (const auto* rendering = services().renderingOrNull())
                     snapshot.visible = rendering->getSettings().show_camera_frustums;
@@ -1326,15 +1449,28 @@ namespace lfs::vis::gui {
             if (!apply_session_collapse &&
                 !previous_ids.contains(id) &&
                 snapshot.type == core::NodeType::CAMERA_GROUP &&
-                static_cast<int>(snapshot.children.size()) >= kAutoCollapseCameraGroupThreshold) {
+                (snapshot.temporal_camera_group ||
+                 static_cast<int>(snapshot.children.size()) >= kAutoCollapseCameraGroupThreshold)) {
+                collapsed_ids_.insert(id);
+            }
+            if (!apply_session_collapse &&
+                !snapshot.camera_view_labels.empty() &&
+                !previous_virtual_camera_ids.contains(id)) {
                 collapsed_ids_.insert(id);
             }
         }
     }
 
+    const SceneGraphElement::VirtualCameraView* SceneGraphElement::findVirtualCameraView(
+        const core::NodeId id) const {
+        const auto it = virtual_camera_views_.find(id);
+        return it == virtual_camera_views_.end() ? nullptr : &it->second;
+    }
+
     void SceneGraphElement::appendSnapshotRows(const core::NodeId node_id,
                                                const int depth,
                                                std::vector<FlatRow>& rows,
+                                               std::unordered_map<core::NodeId, VirtualCameraView>& virtual_views,
                                                const std::string& filter_text_lower) const {
         const auto it = node_snapshots_.find(node_id);
         if (it == node_snapshots_.end())
@@ -1344,7 +1480,7 @@ namespace lfs::vis::gui {
 
         std::vector<FlatRow> child_rows;
         for (const core::NodeId child_id : snapshot.children)
-            appendSnapshotRows(child_id, depth + 1, child_rows, filter_text_lower);
+            appendSnapshotRows(child_id, depth + 1, child_rows, virtual_views, filter_text_lower);
 
         if (!filter_text_lower.empty() &&
             lowerCopy(snapshot.name).find(filter_text_lower) == std::string::npos) {
@@ -1352,13 +1488,16 @@ namespace lfs::vis::gui {
             return;
         }
 
+        const bool is_collapsed = collapsed_ids_.contains(snapshot.id);
         rows.push_back(FlatRow{
             .id = snapshot.id,
             .type = snapshot.type,
+            .temporal_dataset = snapshot.temporal_dataset,
+            .temporal_splat = snapshot.temporal_splat,
             .depth = depth,
             .visible = snapshot.visible,
             .has_children = snapshot.has_children,
-            .collapsed = collapsed_ids_.contains(snapshot.id),
+            .collapsed = is_collapsed,
             .draggable = snapshot.draggable,
             .training_enabled = snapshot.training_enabled,
             .training_mixed = snapshot.training_mixed,
@@ -1378,8 +1517,49 @@ namespace lfs::vis::gui {
             .camera_loss_icon_color = snapshot.camera_loss_icon_color,
             .roi_volume = snapshot.roi_volume,
         });
-        if (snapshot.has_children && !collapsed_ids_.contains(snapshot.id))
+        if (snapshot.has_children && !is_collapsed) {
             rows.insert(rows.end(), child_rows.begin(), child_rows.end());
+            if (!snapshot.camera_view_labels.empty()) {
+                const std::string sub_padding = formatDp((selection_markers_visible_ ? 17 : 4) + (depth + 1) * 16);
+                for (size_t i = 0; i < snapshot.camera_view_labels.size(); ++i) {
+                    const int view_idx = static_cast<int>(i);
+                    const core::NodeId vid = makeVirtualCameraViewId(snapshot.id, view_idx);
+                    const std::string& view_label = snapshot.camera_view_labels[i];
+                    virtual_views.emplace(vid, VirtualCameraView{
+                                                   .id = vid,
+                                                   .parent_id = snapshot.id,
+                                                   .camera_uid = snapshot.camera_uid,
+                                                   .view_index = view_idx,
+                                                   .label = view_label,
+                                               });
+                    rows.push_back(FlatRow{
+                        .id = vid,
+                        .type = core::NodeType::CAMERA,
+                        .depth = depth + 1,
+                        .visible = snapshot.visible,
+                        .has_children = false,
+                        .collapsed = false,
+                        .draggable = false,
+                        .training_enabled = snapshot.training_enabled,
+                        .can_toggle_training = false,
+                        .name = view_label,
+                        .label = view_label,
+                        .node_id_text = std::to_string(vid),
+                        .encoded_label = encode(view_label),
+                        .padding_left_dp = sub_padding,
+                        .has_mask = false,
+                        .can_delete = false,
+                        .delete_enabled = false,
+                        .can_rename = false,
+                        .rename_enabled = false,
+                        .is_virtual_camera_view = true,
+                        .parent_camera_id = snapshot.id,
+                        .camera_uid = snapshot.camera_uid,
+                        .camera_view_index = view_idx,
+                    });
+                }
+            }
+        }
     }
 
     void SceneGraphElement::rebuildIndex() {
@@ -1405,6 +1585,7 @@ namespace lfs::vis::gui {
         scene_has_nodes_ = !root_ids_.empty();
 
         if (!scene_has_nodes_) {
+            virtual_camera_views_.clear();
             flat_rows_.clear();
             flat_index_by_id_.clear();
             row_top_dp_cache_.clear();
@@ -1412,10 +1593,12 @@ namespace lfs::vis::gui {
         }
 
         std::vector<FlatRow> rows;
+        std::unordered_map<core::NodeId, VirtualCameraView> virtual_views;
         const std::string filter_text_lower = lowerCopy(filter_text_);
         for (const core::NodeId root_id : root_ids_)
-            appendSnapshotRows(root_id, 0, rows, filter_text_lower);
+            appendSnapshotRows(root_id, 0, rows, virtual_views, filter_text_lower);
 
+        virtual_camera_views_ = std::move(virtual_views);
         flat_rows_ = std::move(rows);
         rebuildIndex();
         row_top_dp_cache_.resize(flat_rows_.size());
@@ -1423,17 +1606,20 @@ namespace lfs::vis::gui {
             row_top_dp_cache_[i] = formatDp(static_cast<int>(i) * kRowHeightDpInt);
         tree_rebuild_needed_ = false;
 
-        std::erase_if(selected_ids_, [this](const core::NodeId id) {
-            return !node_snapshots_.contains(id);
+        const auto has_row_id = [this](const core::NodeId id) {
+            return node_snapshots_.contains(id) || virtual_camera_views_.contains(id);
+        };
+        std::erase_if(selected_ids_, [&](const core::NodeId id) {
+            return !has_row_id(id);
         });
-        if (click_anchor_id_ != core::NULL_NODE && !node_snapshots_.contains(click_anchor_id_))
+        if (click_anchor_id_ != core::NULL_NODE && !has_row_id(click_anchor_id_))
             click_anchor_id_ = core::NULL_NODE;
         if (rename_node_id_ != core::NULL_NODE && !node_snapshots_.contains(rename_node_id_)) {
             rename_node_id_ = core::NULL_NODE;
             rename_buffer_.clear();
             rename_conflict_modal_pending_ = false;
         }
-        if (context_menu_node_id_ != core::NULL_NODE && !node_snapshots_.contains(context_menu_node_id_))
+        if (context_menu_node_id_ != core::NULL_NODE && !has_row_id(context_menu_node_id_))
             context_menu_node_id_ = core::NULL_NODE;
         if (drag_source_id_ != core::NULL_NODE && !node_snapshots_.contains(drag_source_id_))
             drag_source_id_ = core::NULL_NODE;
@@ -1592,6 +1778,9 @@ namespace lfs::vis::gui {
         const bool invert_masks =
             services().paramsOrNull() ? services().paramsOrNull()->getActiveParams().invert_masks
                                       : false;
+        const bool undistort_active =
+            services().paramsOrNull() ? services().paramsOrNull()->getActiveParams().undistort
+                                      : false;
 
         bool changed = false;
         const float dp_ratio = currentDpRatio(this);
@@ -1602,6 +1791,13 @@ namespace lfs::vis::gui {
 
         if (invert_masks != invert_masks_) {
             invert_masks_ = invert_masks;
+            markStateDirty();
+            changed = true;
+        }
+
+        if (undistort_active != last_undistort_active_) {
+            last_undistort_active_ = undistort_active;
+            tree_rebuild_needed_ = true;
             markStateDirty();
             changed = true;
         }
@@ -1714,6 +1910,48 @@ namespace lfs::vis::gui {
     }
 
     void SceneGraphElement::bindRow(RowSlot& slot, const FlatRow& row, const size_t absolute_index) {
+        if (row.is_virtual_camera_view) {
+            setCachedProperty(slot.root, "display", "block");
+            setCachedAttribute(slot.root, "data-node-id", row.node_id_text);
+            if (absolute_index < row_top_dp_cache_.size())
+                setCachedProperty(slot.root, "top", row_top_dp_cache_[absolute_index]);
+            else
+                setCachedProperty(slot.root, "top",
+                                  formatDp(static_cast<int>(absolute_index) * kRowHeightDpInt));
+            setCachedProperty(slot.root, "padding-left", row.padding_left_dp);
+            setCachedProperty(slot.root, "drag", "none");
+            setCachedClass(slot.root, "even", absolute_index % 2 == 0);
+            setCachedClass(slot.root, "odd", absolute_index % 2 == 1);
+            setCachedClass(slot.root, "selected", selected_ids_.contains(row.id));
+            setCachedClass(slot.root, "selection-partial", false);
+            setCachedClass(slot.root, "keyboard-cursor", keyboard_cursor_id_ == row.id);
+            setCachedClass(slot.root, "drop-target", false);
+            setCachedClass(slot.root, "dragging", false);
+            setCachedClass(slot.root, "just-moved", false);
+            setCachedProperty(slot.transport_icon, "display", "none");
+            setCachedProperty(slot.vis_icon, "display", "none");
+            setCachedProperty(slot.selection_checkbox, "display", "none");
+            setCachedProperty(slot.delete_icon, "display", "none");
+            setCachedProperty(slot.training_toggle_icon, "display", "none");
+            setCachedProperty(slot.training_mixed_mark, "display", "none");
+            setCachedTypeClass(slot.type_icon, typeClass(core::NodeType::CAMERA));
+            setCachedTypeClass(slot.unicode_icon, typeClass(core::NodeType::CAMERA));
+            setCachedAttribute(slot.type_icon, "sprite", "icon-camera");
+            setCachedOptionalProperty(slot.type_icon, "image-color", std::nullopt);
+            setCachedProperty(slot.type_icon, "display", "inline");
+            setCachedProperty(slot.unicode_icon, "display", "none");
+            setCachedProperty(slot.mask_icon, "display", "none");
+            setCachedProperty(slot.expand_toggle, "display", "none");
+            setCachedProperty(slot.leaf_spacer, "display", "inline");
+            setCachedProperty(slot.rename_input, "display", "none");
+            setCachedProperty(slot.node_name, "display", "block");
+            setCachedClass(slot.node_name, "training-disabled", !row.training_enabled);
+            setCachedInnerRml(slot.node_name, row.encoded_label);
+            slot.bound_id = row.id;
+            slot.visible = true;
+            return;
+        }
+
         const auto snapshot_it = node_snapshots_.find(row.id);
         if (snapshot_it == node_snapshots_.end()) {
             hideRow(slot);
@@ -1741,7 +1979,21 @@ namespace lfs::vis::gui {
                        std::ranges::find(drag_node_ids_, row.id) != drag_node_ids_.end());
         setCachedClass(slot.root, "just-moved", just_moved_ids_.contains(row.id));
 
+        std::optional<PlySourceTransport> transport;
+        const auto* gui = services().guiOrNull();
+        if (gui && (snapshot.type == core::NodeType::PLY_SEQUENCE || snapshot.type == core::NodeType::SPLAT)) {
+            const auto* manager = services().sceneOrNull();
+            if (const auto* node = manager ? manager->getScene().getNodeById(row.id) : nullptr)
+                transport = gui->sequencerUI().plySourceTransport(node->uuid);
+        }
+        setCachedProperty(slot.transport_icon, "display", transport ? "inline" : "none");
+        if (transport) {
+            setCachedAttribute(slot.transport_icon, "data-node-id", row.node_id_text);
+            setCachedAttribute(slot.transport_icon, "src", transport->playing ? "../icon/sequencer/pause.png" : "../icon/sequencer/play.png");
+            setCachedAttribute(slot.transport_icon, "data-tooltip", transport->playing ? "tooltip.seq_pause" : "tooltip.seq_play");
+        }
         setCachedAttribute(slot.vis_icon, "data-node-id", row.node_id_text);
+        setCachedProperty(slot.vis_icon, "display", snapshot.temporal_observation ? "none" : "inline");
         setCachedAttribute(slot.vis_icon, "sprite", row.visible ? "icon-visible" : "icon-hidden");
         setCachedClass(slot.vis_icon, "icon-vis-on", row.visible);
         setCachedClass(slot.vis_icon, "icon-vis-off", !row.visible);
@@ -1775,7 +2027,7 @@ namespace lfs::vis::gui {
         setCachedClass(slot.training_toggle_icon, "training-mixed", row.training_mixed);
         setCachedProperty(slot.training_mixed_mark, "display", row.training_mixed ? "block" : "none");
 
-        const std::string_view icon_sprite = typeIconSprite(row.type);
+        const std::string_view icon_sprite = typeIconSprite(row.type, row.temporal_dataset || row.temporal_splat);
         const std::string_view unicode = unicodeIcon(row.type);
         setCachedTypeClass(slot.type_icon, typeClass(row.type));
         setCachedTypeClass(slot.unicode_icon, typeClass(row.type));
@@ -1816,7 +2068,8 @@ namespace lfs::vis::gui {
         setCachedProperty(slot.rename_input, "display", renaming ? "inline" : "none");
         setCachedProperty(slot.node_name, "display", renaming ? "none" : "block");
         setCachedClass(slot.node_name, "training-disabled",
-                       row.type == core::NodeType::CAMERA && !row.training_enabled);
+                       !row.training_enabled && (row.type == core::NodeType::CAMERA ||
+                                                 (snapshot.temporal_camera_group && !row.training_mixed)));
         setCachedInnerRml(slot.node_name, row.encoded_label);
         if (renaming) {
             if (rename_buffer_.empty())
@@ -2097,7 +2350,10 @@ namespace lfs::vis::gui {
         if (!node)
             return;
 
-        if (action == "toggle-select") {
+        if (action == "toggle-source-playback") {
+            if (auto* gui = services().guiOrNull())
+                (void)gui->sequencerUI().applyPlySourceTransport(node->uuid, {.toggle = true});
+        } else if (action == "toggle-select") {
             toggleCheckboxSelection(node_id);
         } else if (action == "toggle-vis") {
             if (const auto snapshot_it = node_snapshots_.find(node_id);
@@ -2286,7 +2542,23 @@ namespace lfs::vis::gui {
     void SceneGraphElement::handlePrimaryClick(const core::NodeId node_id) {
         auto* scene_manager = services().sceneOrNull();
         auto* scene = scene_manager ? &scene_manager->getScene() : nullptr;
-        if (!scene || !node_snapshots_.contains(node_id))
+        if (!scene)
+            return;
+        if (const auto* view = findVirtualCameraView(node_id)) {
+            keyboard_cursor_id_ = node_id;
+            selected_ids_.clear();
+            selected_ids_.insert(node_id);
+            click_anchor_id_ = node_id;
+            scene_manager->selectNode(view->parent_id);
+            last_selection_generation_ = scene_manager->selectionState().generation();
+            if (camera_preview_navigation_active_ &&
+                PanelRegistry::instance().is_panel_enabled("lfs.image_preview")) {
+                cmd::OpenCameraPreview{.cam_id = view->camera_uid, .view_index = view->view_index}.emit();
+            }
+            markStateDirty();
+            return;
+        }
+        if (!node_snapshots_.contains(node_id))
             return;
 
         const bool ctrl = ctrlDown();
@@ -2338,7 +2610,21 @@ namespace lfs::vis::gui {
                                                  const float mouse_x,
                                                  const float mouse_y) {
         auto* scene_manager = services().sceneOrNull();
-        if (!scene_manager || !node_snapshots_.contains(node_id))
+        if (!scene_manager)
+            return;
+        if (const auto* view = findVirtualCameraView(node_id)) {
+            focusTree();
+            selected_ids_.clear();
+            selected_ids_.insert(node_id);
+            click_anchor_id_ = node_id;
+            keyboard_cursor_id_ = node_id;
+            scene_manager->selectNode(view->parent_id);
+            last_selection_generation_ = scene_manager->selectionState().generation();
+            markStateDirty();
+            showContextMenu(node_id, mouse_x, mouse_y);
+            return;
+        }
+        if (!node_snapshots_.contains(node_id))
             return;
 
         focusTree();
@@ -2357,6 +2643,12 @@ namespace lfs::vis::gui {
         const auto* scene = scene_manager ? &scene_manager->getScene() : nullptr;
         if (!scene)
             return false;
+
+        if (const auto* view = findVirtualCameraView(node_id)) {
+            camera_preview_navigation_active_ = true;
+            cmd::OpenCameraPreview{.cam_id = view->camera_uid, .view_index = view->view_index}.emit();
+            return true;
+        }
 
         const auto* node = scene->getNodeById(node_id);
         if (!node)
@@ -2437,6 +2729,24 @@ namespace lfs::vis::gui {
 
         const core::NodeId current = selectionCursor();
         const core::NodeId target = flat_rows_[target_index].id;
+
+        if (const auto* view = findVirtualCameraView(target)) {
+            scene_manager->selectNode(view->parent_id);
+            last_selection_generation_ = scene_manager->selectionState().generation();
+            selected_ids_.clear();
+            selected_ids_.insert(target);
+            click_anchor_id_ = target;
+            keyboard_cursor_id_ = target;
+            if (camera_preview_navigation_active_ &&
+                PanelRegistry::instance().is_panel_enabled("lfs.image_preview")) {
+                cmd::OpenCameraPreview{.cam_id = view->camera_uid, .view_index = view->view_index}.emit();
+            } else {
+                camera_preview_navigation_active_ = false;
+            }
+            scrollNodeIntoView(target);
+            markStateDirty();
+            return true;
+        }
 
         if (extend) {
             const core::NodeId anchor = click_anchor_id_ != core::NULL_NODE
@@ -2816,7 +3126,8 @@ namespace lfs::vis::gui {
         const auto it = node_snapshots_.find(node_id);
         if (it == node_snapshots_.end())
             return;
-        setCachedAttribute(drag_ghost_icon_, "sprite", std::string(typeIconSprite(it->second.type)));
+        setCachedAttribute(drag_ghost_icon_, "sprite",
+                           typeIconSprite(it->second.type, it->second.temporal_dataset || it->second.temporal_splat));
         setCachedInnerRml(drag_ghost_name_, encode(it->second.name));
         setCachedProperty(drag_ghost_badge_, "display", drag_node_ids_.size() > 1 ? "inline" : "none");
         setCachedInnerRml(drag_ghost_badge_, drag_node_ids_.size() > 1
@@ -2972,7 +3283,7 @@ namespace lfs::vis::gui {
         bool update_frustums = false;
         for (const core::NodeId id : selected_ids_) {
             const auto snapshot_it = node_snapshots_.find(id);
-            if (snapshot_it == node_snapshots_.end())
+            if (snapshot_it == node_snapshots_.end() || snapshot_it->second.temporal_observation)
                 continue;
             if (snapshot_it->second.camera_frustum_container) {
                 update_frustums = true;
@@ -3163,7 +3474,7 @@ namespace lfs::vis::gui {
             return;
         for (const core::NodeId child_id : group->children) {
             const auto* child = scene->getNodeById(child_id);
-            if (child && child->type == core::NodeType::CAMERA)
+            if (child && child->type == core::NodeType::CAMERA && child->training_enabled != enabled)
                 scene->setCameraTrainingEnabled(child_id, enabled);
         }
     }
@@ -3180,11 +3491,7 @@ namespace lfs::vis::gui {
             if (node->type == core::NodeType::CAMERA) {
                 scene->setCameraTrainingEnabled(id, enabled);
             } else if (node->type == core::NodeType::CAMERA_GROUP) {
-                for (const core::NodeId child_id : node->children) {
-                    const auto* child = scene->getNodeById(child_id);
-                    if (child && child->type == core::NodeType::CAMERA)
-                        scene->setCameraTrainingEnabled(child_id, enabled);
-                }
+                toggleChildrenTraining(id, enabled);
             }
         }
     }
@@ -3199,13 +3506,33 @@ namespace lfs::vis::gui {
             return;
 
         std::vector<ContextMenuItem> items;
+        if (const auto* view = findVirtualCameraView(node_id)) {
+            const auto* parent = scene->getNodeById(view->parent_id);
+            items.push_back(makeAction(
+                tr(string_keys::Scene::GO_TO_CAMERA_VIEW),
+                prefixedAction(std::format("go_to_camera:{}:{}", view->camera_uid, view->view_index))));
+            if (parent && !parent->image_path.empty()) {
+                items.push_back(makeAction(
+                    tr(string_keys::Scene::GO_TO_IMAGE),
+                    prefixedAction(std::format("go_to_image:{}:{}", view->camera_uid, view->view_index))));
+            }
+            items.push_back(makeAction(
+                tr(string_keys::Scene::OPEN_IN_GT_COMPARE),
+                prefixedAction(std::format("open_in_gt_compare:{}:{}", view->camera_uid, view->view_index))));
+            context_menu_node_id_ = node_id;
+            gui->globalContextMenu().request(std::move(items),
+                                             panel_screen_x_ + mouse_x,
+                                             panel_screen_y_ + mouse_y);
+            return;
+        }
+
         const auto* node = scene->getNodeById(node_id);
         if (!node)
             return;
 
         const auto has_camera_target = [scene](const core::SceneNode& target) {
             if (target.type == core::NodeType::CAMERA)
-                return true;
+                return target.camera && !target.camera->capture_seconds();
             return target.type == core::NodeType::CAMERA_GROUP &&
                    std::ranges::any_of(target.children, [scene](const core::NodeId id) {
                        const auto* child = scene->getNodeById(id);
@@ -3290,11 +3617,13 @@ namespace lfs::vis::gui {
                         tr(string_keys::Scene::SHOW_IN_FILE_MANAGER),
                         prefixedAction(std::format("show_in_file_manager:{}", node_id))));
                 }
-                items.push_back(makeAction(
-                    node->training_enabled ? tr(string_keys::Scene::DISABLE_FOR_TRAINING)
-                                           : tr(string_keys::Scene::ENABLE_FOR_TRAINING),
-                    prefixedAction(std::format("{}:{}", node->training_enabled ? "disable_train" : "enable_train", node_id)),
-                    true));
+                if (has_camera_target(*node)) {
+                    items.push_back(makeAction(
+                        node->training_enabled ? tr(string_keys::Scene::DISABLE_FOR_TRAINING)
+                                               : tr(string_keys::Scene::ENABLE_FOR_TRAINING),
+                        prefixedAction(std::format("{}:{}", node->training_enabled ? "disable_train" : "enable_train", node_id)),
+                        true));
+                }
                 break;
             case core::NodeType::KEYFRAME:
                 if (node->keyframe) {
@@ -3363,7 +3692,7 @@ namespace lfs::vis::gui {
                 }
                 break;
             case core::NodeType::DATASET:
-                if (colmapSparseSourcePath(*scene_manager)) {
+                if (scene_manager->getColmapExportSource() && !scene->getAllCamerasCached()->empty()) {
                     items.push_back(makeAction(
                         tr("export.format.colmap_sparse") + "...",
                         prefixedAction("export_colmap")));
@@ -3568,16 +3897,19 @@ namespace lfs::vis::gui {
             return;
         }
         if (kind == "go_to_camera" && parts.size() >= 2) {
-            cmd::GoToCamView{.cam_id = std::stoi(parts[1])}.emit();
+            const int view_index = parts.size() >= 3 ? std::stoi(parts[2]) : cmd::kDefaultCameraViewIndex;
+            cmd::GoToCamView{.cam_id = std::stoi(parts[1]), .view_index = view_index}.emit();
             if (auto* const viewer = lfs::python::get_visualizer()) {
                 viewer->projectMarkSessionChapterCommitted("VIEW");
             }
             Blur();
         } else if (kind == "go_to_image" && parts.size() >= 2) {
-            cmd::OpenCameraPreview{.cam_id = std::stoi(parts[1])}.emit();
+            const int view_index = parts.size() >= 3 ? std::stoi(parts[2]) : cmd::kDefaultCameraViewIndex;
+            cmd::OpenCameraPreview{.cam_id = std::stoi(parts[1]), .view_index = view_index}.emit();
         } else if (kind == "open_in_gt_compare" && parts.size() >= 2) {
             const int cam_uid = std::stoi(parts[1]);
-            cmd::GoToCamView{.cam_id = cam_uid}.emit();
+            const int view_index = parts.size() >= 3 ? std::stoi(parts[2]) : cmd::kDefaultCameraViewIndex;
+            cmd::GoToCamView{.cam_id = cam_uid, .view_index = view_index}.emit();
             if (auto* const viewer = lfs::python::get_visualizer()) {
                 viewer->projectMarkSessionChapterCommitted("VIEW");
             }
@@ -3691,15 +4023,16 @@ namespace lfs::vis::gui {
             if (!gui)
                 return;
 
-            auto path_result = colmapSparseSourcePath(*scene_manager);
-            if (!path_result) {
-                const std::string error = path_result.error().format();
+            const auto source = scene_manager->getColmapExportSource();
+            if (!source || scene_manager->getScene().getAllCamerasCached()->empty()) {
+                const std::string error = source ? LOC(lichtfeld::Strings::Runtime::COLMAP_REQUIRES_CAMERAS)
+                                                 : LOC(lichtfeld::Strings::Runtime::COLMAP_REQUIRES_SOURCE_PATH);
                 LOG_ERROR("COLMAP export failed: {}", error);
                 state::ExportFailed{.error = error}.emit();
                 return;
             }
 
-            const auto selected_path = PickColmapSparseFolderDialog(*path_result);
+            const auto selected_path = PickColmapSparseFolderDialog(source->from_scene ? std::filesystem::path{} : source->folder);
             if (selected_path.empty()) {
                 return;
             }
@@ -3718,7 +4051,7 @@ namespace lfs::vis::gui {
 
             const std::string export_button = LOC("export.overwrite");
             const std::string written_files =
-                LOCF("export_dialog.colmap_writes_sparse", colmapExportExtension(*path_result));
+                LOCF("export_dialog.colmap_writes_sparse", source->binary ? "bin" : "txt");
             lfs::core::ModalRequest request;
             request.title = LOC(lichtfeld::Strings::Window::EXPORT);
             request.style = lfs::core::ModalStyle::Warning;

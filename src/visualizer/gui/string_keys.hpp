@@ -87,6 +87,7 @@ namespace lichtfeld::Strings {
             inline constexpr const char* IMAGES = "training.dataset.images";
             inline constexpr const char* RESIZE_FACTOR = "training.dataset.resize_factor";
             inline constexpr const char* MAX_WIDTH = "training.dataset.max_width";
+            inline constexpr const char* DATALOADER_SEED = "training.dataset.dataloader_seed";
             inline constexpr const char* CPU_CACHE = "training.dataset.cpu_cache";
             inline constexpr const char* OUTPUT = "training.dataset.output";
         } // namespace Dataset
@@ -180,6 +181,7 @@ namespace lichtfeld::Strings {
             inline constexpr const char* EXTENT = "training.tooltip.extent";
             inline constexpr const char* RESIZE_FACTOR = "training.tooltip.resize_factor";
             inline constexpr const char* MAX_WIDTH = "training.tooltip.max_width";
+            inline constexpr const char* DATALOADER_SEED = "training.tooltip.dataloader_seed";
             inline constexpr const char* CPU_CACHE = "training.tooltip.cpu_cache";
             inline constexpr const char* SAVE_STEPS = "training.tooltip.save_steps";
             inline constexpr const char* LR_POSITION = "training.tooltip.lr_position";
@@ -350,6 +352,7 @@ namespace lichtfeld::Strings {
         inline constexpr const char* PRIMARY_VIEW = "status_bar.primary_view";
         inline constexpr const char* SECONDARY_VIEW = "status_bar.secondary_view";
         inline constexpr const char* GPU = "status_bar.gpu";
+        inline constexpr const char* GPU_PREPARATION = "status_bar.gpu_preparation";
         inline constexpr const char* STRATEGY_DEFAULT = "status_bar.strategy_default";
         inline constexpr const char* EXPORT_CANCELLED = "status_bar.export_cancelled";
     } // namespace StatusBar

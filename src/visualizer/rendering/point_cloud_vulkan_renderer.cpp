@@ -2023,7 +2023,7 @@ namespace lfs::vis {
             return {};
         }
 
-        std::expected<void, std::string> ensureIndirectBuffers(const std::size_t chunk_count) {
+        void ensureIndirectBuffers(const std::size_t chunk_count) {
             const VkDeviceSize cmd_bytes =
                 std::max<VkDeviceSize>(chunk_count * sizeof(VkDrawIndirectCommand), kPlaceholderSize);
             constexpr VkBufferUsageFlags kCmdUsage =
@@ -2031,22 +2031,21 @@ namespace lfs::vis {
             if (cache.indirect_fast.buffer == VK_NULL_HANDLE || cache.indirect_fast.size < cmd_bytes) {
                 if (!createDeviceBuffer(allocator, cmd_bytes, kCmdUsage, cache.indirect_fast,
                                         "vulkan.point_cloud.buffer", "indirect_fast")) {
-                    return std::unexpected<std::string>("Failed to allocate fast indirect draw buffer");
+                    throw std::runtime_error("Failed to allocate fast indirect draw buffer");
                 }
             }
             if (cache.indirect_disk.buffer == VK_NULL_HANDLE || cache.indirect_disk.size < cmd_bytes) {
                 if (!createDeviceBuffer(allocator, cmd_bytes, kCmdUsage, cache.indirect_disk,
                                         "vulkan.point_cloud.buffer", "indirect_disk")) {
-                    return std::unexpected<std::string>("Failed to allocate disk indirect draw buffer");
+                    throw std::runtime_error("Failed to allocate disk indirect draw buffer");
                 }
             }
             if (cache.indirect_counts.buffer == VK_NULL_HANDLE) {
                 if (!createDeviceBuffer(allocator, kPlaceholderSize, kCmdUsage, cache.indirect_counts,
                                         "vulkan.point_cloud.buffer", "indirect_counts")) {
-                    return std::unexpected<std::string>("Failed to allocate indirect draw-count buffer");
+                    throw std::runtime_error("Failed to allocate indirect draw-count buffer");
                 }
             }
-            return {};
         }
 
         // Attempts GPU Morton spatial chunking for large point clouds.
@@ -2065,6 +2064,24 @@ namespace lfs::vis {
             const std::size_t chunk_count =
                 (n_points + lfs::core::cuda::kPointCloudChunkSize - 1) /
                 lfs::core::cuda::kPointCloudChunkSize;
+            const auto reset_spatial_cache_for_linear_fallback = [&]() {
+                cache.chunk_meta.shared = {};
+                cache.point_order.shared = {};
+                cache.cached_chunk_count = 0;
+                cache.cached_spatial_chunked = false;
+                cache.cached_has_point_order = false;
+                cache.cached_spatial_has_indices = false;
+                // Spatial buffers may have been reallocated or partially written in
+                // Morton order before failing; force a clean full linear re-upload.
+                cache.cached_positions_ptr = nullptr;
+                cache.cached_positions_count = 0;
+                cache.cached_colors_ptr = nullptr;
+                cache.cached_colors_count = 0;
+                cache.cached_transform_indices_ptr = nullptr;
+                cache.cached_transform_indices_count = 0;
+                graphics_descriptors_valid = false;
+                cull_descriptors_valid = false;
+            };
 
             try {
                 if (!upload_stream.valid() && !upload_stream.init()) {
@@ -2116,9 +2133,7 @@ namespace lfs::vis {
                     destroyBuffer(allocator, cache.point_order.staged);
                 }
 
-                if (auto ind = ensureIndirectBuffers(chunk_count); !ind) {
-                    throw std::runtime_error(ind.error());
-                }
+                ensureIndirectBuffers(chunk_count);
 
                 lfs::core::waitForCUDAStream(upload_stream.stream(), lfs::core::getCurrentCUDAStream());
                 const bool built = lfs::core::cuda::build_spatial_point_chunks(
@@ -2139,14 +2154,7 @@ namespace lfs::vis {
                     throw std::runtime_error(upload_stream.lastError());
                 }
                 if (!built) {
-                    cache.chunk_meta.shared = {};
-                    cache.point_order.shared = {};
-                    cache.cached_chunk_count = 0;
-                    cache.cached_spatial_chunked = false;
-                    cache.cached_has_point_order = false;
-                    cache.cached_spatial_has_indices = false;
-                    graphics_descriptors_valid = false;
-                    cull_descriptors_valid = false;
+                    reset_spatial_cache_for_linear_fallback();
                     return false;
                 }
                 cache.cached_chunk_count = chunk_count;
@@ -2156,14 +2164,7 @@ namespace lfs::vis {
                 return true;
             } catch (const std::exception& e) {
                 LOG_WARN("Point-cloud spatial chunk build failed, falling back to linear upload: {}", e.what());
-                cache.chunk_meta.shared = {};
-                cache.point_order.shared = {};
-                cache.cached_chunk_count = 0;
-                cache.cached_spatial_chunked = false;
-                cache.cached_has_point_order = false;
-                cache.cached_spatial_has_indices = false;
-                graphics_descriptors_valid = false;
-                cull_descriptors_valid = false;
+                reset_spatial_cache_for_linear_fallback();
                 return false;
             }
         }
@@ -2227,12 +2228,14 @@ namespace lfs::vis {
             const void* idx_key = has_indices ? req.transform_indices->data_ptr() : nullptr;
             const lfs::core::DataType idx_dtype =
                 has_indices ? req.transform_indices->dtype() : lfs::core::DataType::Int32;
+            const bool idx_same_identity =
+                has_indices &&
+                binding(cache.transform_indices).buffer != VK_NULL_HANDLE &&
+                idx_key == cache.cached_transform_indices_ptr &&
+                idx_dtype == cache.cached_transform_indices_dtype;
             const bool indices_changed =
                 has_indices
-                    ? (binding(cache.transform_indices).buffer == VK_NULL_HANDLE ||
-                       idx_key != cache.cached_transform_indices_ptr ||
-                       idx_dtype != cache.cached_transform_indices_dtype ||
-                       cache.cached_transform_indices_count != n_points)
+                    ? (!idx_same_identity || cache.cached_transform_indices_count != n_points)
                     : (cache.cached_transform_indices_count != 0);
 
             const void* pos_key = req.positions->ptr<float>();
@@ -2265,6 +2268,10 @@ namespace lfs::vis {
                 pos_same_identity && col_same_identity &&
                 cache.cached_positions_count == cache.cached_colors_count &&
                 cache.cached_positions_count <= n_points &&
+                cache.cached_positions_revision > 0 &&
+                cache.cached_colors_revision > 0 &&
+                req.positions_revision == cache.cached_positions_revision + 1 &&
+                req.colors_revision == cache.cached_colors_revision + 1 &&
                 !req.force_full_upload && req.dirty_ranges && !req.dirty_ranges->empty();
 
             const auto now = std::chrono::steady_clock::now();
@@ -2298,6 +2305,7 @@ namespace lfs::vis {
                  (need_point_order && !cache.cached_has_point_order) ||
                  (has_indices != cache.cached_spatial_has_indices));
 
+            const bool was_spatial_chunked = cache.cached_spatial_chunked;
             bool uploaded_spatially = false;
             if (spatial_needs_rebuild) {
                 uploaded_spatially = tryUploadSpatialChunks(req, n_points, has_indices, need_point_order);
@@ -2315,9 +2323,10 @@ namespace lfs::vis {
                 }
             }
 
+            const bool spatial_fallback = spatial_needs_rebuild && !uploaded_spatially;
             const bool leave_spatial =
-                !uploaded_spatially && cache.cached_spatial_chunked &&
-                (pos_changed || col_changed || indices_changed || is_partial_dirty ||
+                !uploaded_spatially && was_spatial_chunked &&
+                (spatial_fallback || pos_changed || col_changed || indices_changed || is_partial_dirty ||
                  n_points < lfs::core::cuda::kPointCloudChunkThreshold);
             if (leave_spatial) {
                 cache.chunk_meta.shared = {};
@@ -2331,10 +2340,10 @@ namespace lfs::vis {
             }
 
             if (!uploaded_spatially && !cache.cached_spatial_chunked) {
-                const bool need_pos_upload = pos_changed || leave_spatial;
-                const bool need_col_upload = col_changed || leave_spatial;
-                const bool need_idx_upload = has_indices && (indices_changed || leave_spatial);
-                const bool linear_incremental = incremental && !leave_spatial;
+                const bool need_pos_upload = pos_changed || leave_spatial || spatial_fallback;
+                const bool need_col_upload = col_changed || leave_spatial || spatial_fallback;
+                const bool need_idx_upload = has_indices && (indices_changed || leave_spatial || spatial_fallback);
+                const bool linear_incremental = incremental && !leave_spatial && !spatial_fallback;
 
                 if (need_pos_upload) {
                     if (auto r = uploadPoints(cb, *req.positions, lfs::core::DataType::Float32,
@@ -2362,10 +2371,14 @@ namespace lfs::vis {
                 }
 
                 if (need_idx_upload) {
+                    const bool idx_incremental =
+                        linear_incremental && idx_same_identity &&
+                        cache.cached_transform_indices_count <= n_points;
                     if (auto r = uploadPoints(cb, req.transform_indices->flatten(),
                                               lfs::core::DataType::Int32,
                                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                              cache.transform_indices, "transform indices");
+                                              cache.transform_indices, "transform indices",
+                                              req.dirty_ranges, idx_incremental);
                         !r) {
                         return std::unexpected(std::string(r.error().detail()));
                     }

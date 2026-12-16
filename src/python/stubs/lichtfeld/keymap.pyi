@@ -23,6 +23,16 @@ class Action(enum.Enum):
 
     TOGGLE_BOTTOM_DOCK = 112
 
+    CAPTURE_TOGGLE_TIMELINE = 113
+
+    CAPTURE_TOGGLE_MASK_OVERLAY = 114
+
+    CAPTURE_MASK_BRUSH = 115
+
+    CAPTURE_MASK_ERASE = 116
+
+    CAPTURE_EXCLUDE_SPAN = 117
+
     NONE = 0
 
     CAMERA_ORBIT = 1
@@ -211,6 +221,10 @@ class Action(enum.Enum):
 
     APPLY_ALIGNMENT = 95
 
+    ALIGN_PREVIOUS_PAIR = 118
+
+    ALIGN_NEXT_PAIR = 119
+
     INSERT_CROP_POLYGON_VERTEX = 96
 
     REMOVE_CROP_POLYGON_VERTEX = 97
@@ -231,6 +245,8 @@ class ToolMode(enum.Enum):
     EDITOR = 10
 
     IMAGE_PREVIEW = 11
+
+    CAPTURE = 12
 
     GLOBAL = 0
 

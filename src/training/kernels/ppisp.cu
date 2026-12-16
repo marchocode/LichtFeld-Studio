@@ -11,6 +11,7 @@
 #include "ppisp_math_bwd.cuh"
 #include <cassert>
 #include <cub/cub.cuh>
+#include <type_traits>
 
 #include "kernel_stream.hpp"
 
@@ -84,7 +85,8 @@ namespace lfs::training::kernels {
                                               VignettingChannelParams* __restrict__ grad_vignetting_params,
                                               ColorPPISPParams* __restrict__ grad_color_params,
                                               CRFPPISPChannelParams* __restrict__ grad_crf_params,
-                                              float* grad_rgb_in, int camera_idx, int frame_idx) {
+                                              float* grad_rgb_in, int camera_idx, int frame_idx,
+                                              bool restoring_highlight_clamp) {
         static_assert(BLOCK_SIZE >= 64 && (BLOCK_SIZE % 32) == 0, "PPISP backward expects full warps");
         constexpr int kWarps = BLOCK_SIZE / 32;
         const int num_pixels = height * width;
@@ -136,7 +138,8 @@ namespace lfs::training::kernels {
                                           grad_rgb_out[2 * num_pixels + idx]);
 
             if (camera_idx != -1) {
-                ppisp_apply_crf_bwd(rgb_after_color, &crf_params[camera_idx * 3], grad_rgb, grad_rgb, grad_crf_local);
+                ppisp_apply_crf_bwd(rgb_after_color, &crf_params[camera_idx * 3], grad_rgb, grad_rgb, grad_crf_local,
+                                    restoring_highlight_clamp);
             }
 
             if (frame_idx != -1) {
@@ -289,6 +292,48 @@ namespace lfs::training::kernels {
         }
     }
 
+    __device__ __forceinline__ void ppisp_sparse_adam_one(float* params, float* exp_avg, float* exp_avg_sq,
+                                                          const float* grad, int32_t* param_steps, int idx, float lr,
+                                                          float beta1, float beta2, float eps) {
+        const bool valid_param = isfinite(params[idx]);
+        if (!valid_param) {
+            params[idx] = 0.0f;
+            exp_avg[idx] = 0.0f;
+            exp_avg_sq[idx] = 0.0f;
+            return;
+        }
+        const float raw_g = grad[idx];
+        if (raw_g == 0.0f || !isfinite(raw_g))
+            return;
+        const float parameter = params[idx];
+        const float g = raw_g;
+
+        const int32_t next_step = param_steps[idx] + 1;
+        param_steps[idx] = next_step;
+        float m = isfinite(exp_avg[idx]) ? exp_avg[idx] : 0.0f;
+        float v = isfinite(exp_avg_sq[idx]) && exp_avg_sq[idx] >= 0.0f ? exp_avg_sq[idx] : 0.0f;
+
+        m = beta1 * m + (1.0f - beta1) * g;
+        v = beta2 * v + (1.0f - beta2) * g * g;
+
+        const float s = static_cast<float>(next_step);
+        const float bc1_rcp = 1.0f / fmaxf(1.0f - powf(beta1, s), 1.0e-7f);
+        const float bc2_sqrt_rcp = rsqrtf(fmaxf(1.0f - powf(beta2, s), 1.0e-7f));
+        const float m_hat = m * bc1_rcp;
+        const float v_hat_sqrt = sqrtf(v) * bc2_sqrt_rcp;
+        const float updated = parameter - lr * m_hat / (v_hat_sqrt + eps);
+
+        if (isfinite(updated) && isfinite(m) && isfinite(v)) {
+            params[idx] = updated;
+            exp_avg[idx] = m;
+            exp_avg_sq[idx] = v;
+        } else {
+            params[idx] = parameter;
+            exp_avg[idx] = 0.0f;
+            exp_avg_sq[idx] = 0.0f;
+        }
+    }
+
     // Adam update kernel
     __global__ void ppisp_adam_update_kernel(float* params, float* exp_avg, float* exp_avg_sq, const float* grad,
                                              int num_elements, float lr, float beta1, float beta2, float bc1_rcp,
@@ -312,25 +357,125 @@ namespace lfs::training::kernels {
         const int total = t012 + n3;
         if (idx >= total)
             return;
+
+        const auto step_group = [&](const PPISPAdamGroup& g, const int local_idx) {
+            const float group_lr = lr * g.lr_scale;
+            if (g.sparse_steps != nullptr) {
+                ppisp_sparse_adam_one(g.params, g.exp_avg, g.exp_avg_sq, g.grad, g.sparse_steps, local_idx, group_lr,
+                                      beta1, beta2, eps);
+            } else {
+                ppisp_adam_one(g.params, g.exp_avg, g.exp_avg_sq, g.grad, local_idx, group_lr, beta1, beta2, bc1_rcp,
+                               bc2_sqrt_rcp, eps);
+            }
+        };
+
         if (idx < n0) {
-            ppisp_adam_one(g0.params, g0.exp_avg, g0.exp_avg_sq, g0.grad, idx, lr, beta1, beta2, bc1_rcp,
-                           bc2_sqrt_rcp, eps);
+            step_group(g0, idx);
         } else if (idx < t01) {
-            ppisp_adam_one(g1.params, g1.exp_avg, g1.exp_avg_sq, g1.grad, idx - n0, lr, beta1, beta2, bc1_rcp,
-                           bc2_sqrt_rcp, eps);
+            step_group(g1, idx - n0);
         } else if (idx < t012) {
-            ppisp_adam_one(g2.params, g2.exp_avg, g2.exp_avg_sq, g2.grad, idx - t01, lr, beta1, beta2, bc1_rcp,
-                           bc2_sqrt_rcp, eps);
+            step_group(g2, idx - t01);
         } else {
-            ppisp_adam_one(g3.params, g3.exp_avg, g3.exp_avg_sq, g3.grad, idx - t012, lr, beta1, beta2, bc1_rcp,
-                           bc2_sqrt_rcp, eps);
+            step_group(g3, idx - t012);
+        }
+    }
+
+    template <typename TargetT>
+    __global__ void ppisp_warm_start_exposure_kernel(const float* __restrict__ raw_rgb,
+                                                     const TargetT* __restrict__ gt_rgb,
+                                                     const float* __restrict__ alpha,
+                                                     const float* __restrict__ mask_f32,
+                                                     const uint8_t* __restrict__ mask_u8,
+                                                     const float* __restrict__ roi_weight,
+                                                     bool segment_and_ignore,
+                                                     float* __restrict__ exposure_params,
+                                                     int32_t* __restrict__ warm_started,
+                                                     const int32_t* __restrict__ exposure_steps,
+                                                     int frame_idx,
+                                                     int num_pixels,
+                                                     int min_valid_pixels,
+                                                     float damping,
+                                                     float max_abs_ev) {
+        if (warm_started[frame_idx] != 0 || (exposure_steps != nullptr && exposure_steps[frame_idx] > 0))
+            return;
+
+        using FloatReduce = cub::BlockReduce<float, PPISP_BLOCK_SIZE>;
+        using IntReduce = cub::BlockReduce<int, PPISP_BLOCK_SIZE>;
+        __shared__ union {
+            typename FloatReduce::TempStorage f;
+            typename IntReduce::TempStorage i;
+        } temp;
+
+        constexpr float kLo = 16.0f / 255.0f;
+        constexpr float kHi = 239.0f / 255.0f;
+        constexpr float kMaskKeepMin = 250.5f / 255.0f;
+
+        float local_sum = 0.0f;
+        int local_count = 0;
+
+        for (int p = static_cast<int>(threadIdx.x); p < num_pixels; p += PPISP_BLOCK_SIZE) {
+            if (mask_u8 != nullptr) {
+                const uint8_t mv = mask_u8[p];
+                if (segment_and_ignore ? (mv <= 250) : (mv == 0))
+                    continue;
+            } else if (mask_f32 != nullptr) {
+                const float mv = mask_f32[p];
+                if (segment_and_ignore ? (mv <= kMaskKeepMin) : (mv <= 0.5f))
+                    continue;
+            }
+            if (roi_weight != nullptr && roi_weight[p] <= 0.5f)
+                continue;
+            if (alpha != nullptr && alpha[p] < 0.85f)
+                continue;
+
+            float gr, gg, gb;
+            if constexpr (std::is_same_v<TargetT, uint8_t>) {
+                constexpr float kInv255 = 1.0f / 255.0f;
+                gr = static_cast<float>(gt_rgb[p]) * kInv255;
+                gg = static_cast<float>(gt_rgb[num_pixels + p]) * kInv255;
+                gb = static_cast<float>(gt_rgb[2 * num_pixels + p]) * kInv255;
+            } else {
+                gr = gt_rgb[p];
+                gg = gt_rgb[num_pixels + p];
+                gb = gt_rgb[2 * num_pixels + p];
+            }
+
+            const float c_min = fminf(gr, fminf(gg, gb));
+            const float c_max = fmaxf(gr, fmaxf(gg, gb));
+            if (!(c_min > kLo && c_max < kHi))
+                continue;
+
+            const float rr = raw_rgb[p];
+            const float rg = raw_rgb[num_pixels + p];
+            const float rb = raw_rgb[2 * num_pixels + p];
+            const float raw_luma = 0.2126f * rr + 0.7152f * rg + 0.0722f * rb;
+            const float gt_luma = 0.2126f * gr + 0.7152f * gg + 0.0722f * gb;
+            if (!isfinite(raw_luma) || !isfinite(gt_luma) || raw_luma <= 0.04f || raw_luma >= 0.95f ||
+                gt_luma <= 0.04f)
+                continue;
+
+            const float ev = fminf(4.0f, fmaxf(-4.0f, log2f(gt_luma / raw_luma)));
+            local_sum += ev;
+            ++local_count;
+        }
+
+        const float total_sum = FloatReduce(temp.f).Sum(local_sum);
+        __syncthreads();
+        const int total_count = IntReduce(temp.i).Sum(local_count);
+
+        if (threadIdx.x == 0 && total_count >= min_valid_pixels) {
+            const float mean_ev = total_sum / static_cast<float>(total_count);
+            if (isfinite(mean_ev)) {
+                exposure_params[frame_idx] = fminf(max_abs_ev, fmaxf(-max_abs_ev, damping * mean_ev));
+                warm_started[frame_idx] = 1;
+            }
         }
     }
 
     // One thread owns one camera's 15 vignetting params so grad += needs no atomics.
     __global__ void ppisp_vignetting_reg_kernel(const float* __restrict__ vig, float* __restrict__ grad,
                                                 float* __restrict__ loss, int num_cameras, float w_center,
-                                                float w_channel, float w_non_pos) {
+                                                float w_channel, float w_non_pos, float w_magnitude) {
         using BlockReduce = cub::BlockReduce<float, PPISP_BLOCK_SIZE>;
         __shared__ typename BlockReduce::TempStorage temp;
 
@@ -367,6 +512,17 @@ namespace lfs::training::kernels {
                     }
                 }
             }
+            if (w_magnitude != 0.0f) {
+                const float s = w_magnitude * 2.0f * inv_non_pos;
+                for (int ch = 0; ch < 3; ++ch) {
+                    for (int a = 0; a < 3; ++a) {
+                        const float alpha = p[ch * 5 + 2 + a];
+                        local_loss += w_magnitude * alpha * alpha * inv_non_pos;
+                        if (g)
+                            g[ch * 5 + 2 + a] += s * alpha;
+                    }
+                }
+            }
             if (w_channel != 0.0f) {
                 const float s = w_channel * 2.0f * inv_channel;
                 for (int param = 0; param < 5; ++param) {
@@ -390,6 +546,34 @@ namespace lfs::training::kernels {
         const float block_loss = BlockReduce(temp).Sum(local_loss);
         if (loss && threadIdx.x == 0 && block_loss != 0.0f)
             atomicAdd(loss, block_loss);
+    }
+
+    // One thread owns one camera channel: Adam on its 5 params, then its alphas are projected onto
+    // alpha <= 0 with falloff(bound_r2) >= min_falloff. The uniform scale keeps the curve monotone.
+    __global__ void ppisp_vignetting_step_kernel(float* params, float* exp_avg, float* exp_avg_sq, const float* grad,
+                                                 int num_channels, float lr, float beta1, float beta2, float bc1_rcp,
+                                                 float bc2_sqrt_rcp, float eps, float bound_r2, float min_falloff) {
+        const int channel = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+        if (channel >= num_channels)
+            return;
+        const int base = channel * 5;
+        for (int k = 0; k < 5; ++k)
+            ppisp_adam_one(params, exp_avg, exp_avg_sq, grad, base + k, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps);
+
+        float* const alpha = params + base + 2;
+        float darkening = 0.0f;
+        float radius_power = bound_r2;
+        for (int k = 0; k < 3; ++k) {
+            alpha[k] = fminf(alpha[k], 0.0f);
+            darkening -= alpha[k] * radius_power;
+            radius_power *= bound_r2;
+        }
+        const float max_darkening = 1.0f - min_falloff;
+        if (darkening > max_darkening) {
+            const float scale = max_darkening / darkening;
+            for (int k = 0; k < 3; ++k)
+                alpha[k] *= scale;
+        }
     }
 
     __global__ void ppisp_project_mean_kernel(float* __restrict__ exposure, float* __restrict__ color, int n) {
@@ -512,7 +696,8 @@ namespace lfs::training::kernels {
                                    const float* grad_rgb_out, float* grad_exposure_params,
                                    float* grad_vignetting_params, float* grad_color_params, float* grad_crf_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
-                                   int camera_idx, int frame_idx, cudaStream_t stream) {
+                                   int camera_idx, int frame_idx, cudaStream_t stream,
+                                   bool restoring_highlight_clamp) {
         const int num_pixels = height * width;
         if (num_pixels <= 0)
             return;
@@ -527,7 +712,8 @@ namespace lfs::training::kernels {
             reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, grad_rgb_out, grad_exposure_params,
             reinterpret_cast<VignettingChannelParams*>(grad_vignetting_params),
             reinterpret_cast<ColorPPISPParams*>(grad_color_params),
-            reinterpret_cast<CRFPPISPChannelParams*>(grad_crf_params), grad_rgb_in, camera_idx, frame_idx);
+            reinterpret_cast<CRFPPISPChannelParams*>(grad_crf_params), grad_rgb_in, camera_idx, frame_idx,
+            restoring_highlight_clamp);
 
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP backward kernel launch failed");
     }
@@ -563,17 +749,63 @@ namespace lfs::training::kernels {
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP batched Adam update kernel launch failed");
     }
 
+    void launch_ppisp_warm_start_exposure_f32(const float* raw_rgb, const float* gt_rgb, const float* alpha,
+                                              const float* mask_f32, const uint8_t* mask_u8, const float* roi_weight,
+                                              bool segment_and_ignore, float* exposure_params, int32_t* warm_started,
+                                              const int32_t* exposure_steps, int frame_idx, int num_pixels,
+                                              int min_valid_pixels, float damping, float max_abs_ev,
+                                              cudaStream_t stream) {
+        if (num_pixels <= 0 || frame_idx < 0)
+            return;
+        stream = resolve_stream(stream);
+        ppisp_warm_start_exposure_kernel<float><<<1, PPISP_BLOCK_SIZE, 0, stream>>>(
+            raw_rgb, gt_rgb, alpha, mask_f32, mask_u8, roi_weight, segment_and_ignore, exposure_params, warm_started,
+            exposure_steps, frame_idx, num_pixels, min_valid_pixels, damping, max_abs_ev);
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP exposure warm-start (f32) kernel launch failed");
+    }
+
+    void launch_ppisp_warm_start_exposure_u8(const float* raw_rgb, const uint8_t* gt_rgb, const float* alpha,
+                                             const float* mask_f32, const uint8_t* mask_u8, const float* roi_weight,
+                                             bool segment_and_ignore, float* exposure_params, int32_t* warm_started,
+                                             const int32_t* exposure_steps, int frame_idx, int num_pixels,
+                                             int min_valid_pixels, float damping, float max_abs_ev,
+                                             cudaStream_t stream) {
+        if (num_pixels <= 0 || frame_idx < 0)
+            return;
+        stream = resolve_stream(stream);
+        ppisp_warm_start_exposure_kernel<uint8_t><<<1, PPISP_BLOCK_SIZE, 0, stream>>>(
+            raw_rgb, gt_rgb, alpha, mask_f32, mask_u8, roi_weight, segment_and_ignore, exposure_params, warm_started,
+            exposure_steps, frame_idx, num_pixels, min_valid_pixels, damping, max_abs_ev);
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP exposure warm-start (u8) kernel launch failed");
+    }
+
     void launch_ppisp_vignetting_reg(const float* vignetting_params, float* vignetting_grad, float* loss,
                                      int num_cameras, float vig_center, float vig_channel, float vig_non_pos,
-                                     cudaStream_t stream) {
+                                     float vig_magnitude, cudaStream_t stream) {
         if (num_cameras <= 0)
             return;
         stream = resolve_stream(stream);
         const int threads = PPISP_BLOCK_SIZE;
         const int blocks = divUp(num_cameras, threads);
         ppisp_vignetting_reg_kernel<<<blocks, threads, 0, stream>>>(
-            vignetting_params, vignetting_grad, loss, num_cameras, vig_center, vig_channel, vig_non_pos);
+            vignetting_params, vignetting_grad, loss, num_cameras, vig_center, vig_channel, vig_non_pos,
+            vig_magnitude);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP vignetting reg kernel launch failed");
+    }
+
+    void launch_ppisp_vignetting_step(float* params, float* exp_avg, float* exp_avg_sq, const float* grad,
+                                      int num_cameras, float lr, float beta1, float beta2, float bc1_rcp,
+                                      float bc2_sqrt_rcp, float eps, float bound_r2, float min_falloff,
+                                      cudaStream_t stream) {
+        if (num_cameras <= 0)
+            return;
+        assert(bound_r2 > 0.0f && min_falloff > 0.0f && min_falloff <= 1.0f);
+        stream = resolve_stream(stream);
+        const int channels = num_cameras * 3;
+        ppisp_vignetting_step_kernel<<<divUp(channels, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
+            params, exp_avg, exp_avg_sq, grad, channels, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, bound_r2,
+            min_falloff);
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP vignetting step kernel launch failed");
     }
 
     void launch_ppisp_project_mean(float* exposure_params, float* color_params, int num_frames, cudaStream_t stream) {

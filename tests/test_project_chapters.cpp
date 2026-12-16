@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "core/optimization_step_schedule.hpp"
+
 #include "core/path_utils.hpp"
 #include "io/project_chapters.hpp"
 #include "licht_test_support.hpp"
@@ -487,6 +489,65 @@ namespace {
         EXPECT_FALSE(require_result(parsed.checkpoint_retention("mcmc", true)));
         ASSERT_TRUE(parsed.dom().set("presets.mcmc.current.keep_all_checkpoints", std::string{"invalid"}));
         EXPECT_FALSE(parsed.checkpoint_retention("mcmc"));
+    }
+
+    TEST(ProjectChapterTest, TemporalAutoMetadataRoundTripsAndClearsObsoleteState) {
+        ParametersChapter chapter;
+        auto snapshot = parameter_snapshot();
+        snapshot.temporal_auto[1].manual = true;
+        snapshot.temporal_auto[1].source = lfs::core::param::capture_step_schedule(
+            lfs::core::param::OptimizationParameters::mrnf_defaults());
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+
+        auto parsed = require_result(ParametersChapter::from_bytes(chapter.to_bytes()));
+        auto restored = require_result(parsed.snapshot());
+        EXPECT_EQ(restored.temporal_auto, snapshot.temporal_auto);
+        EXPECT_TRUE(parsed.dom().get<bool>("temporal_auto.mrnf.manual").value());
+        EXPECT_EQ(parsed.dom().get_json("temporal_auto.mrnf.sources"),
+                  snapshot.temporal_auto[1].source);
+
+        snapshot.temporal_auto = {};
+        ASSERT_TRUE(parsed.dom().set_json(
+            "temporal_auto.future_strategy",
+            lfs::io::JsonChapterDom::Json{{"opaque", 7}}));
+        ASSERT_TRUE(parsed.set_snapshot(snapshot));
+        const auto cleared = require_result(ParametersChapter::from_bytes(parsed.to_bytes()));
+        EXPECT_FALSE(cleared.dom().get_json("temporal_auto.mrnf"));
+        EXPECT_EQ(cleared.dom().get_json("temporal_auto.future_strategy"),
+                  (lfs::io::JsonChapterDom::Json{{"opaque", 7}}));
+    }
+
+    TEST(ProjectChapterTest, TemporalAutoMetadataRejectsMalformedManualAndSources) {
+        ParametersChapter chapter;
+        auto snapshot = parameter_snapshot();
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        ASSERT_TRUE(chapter.dom().set_json("temporal_auto.mrnf.manual", "yes"));
+        EXPECT_FALSE(ParametersChapter::from_bytes(chapter.to_bytes()));
+
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        ASSERT_TRUE(chapter.dom().set_json("temporal_auto.mrnf.sources", lfs::io::JsonChapterDom::Json::array()));
+        EXPECT_FALSE(ParametersChapter::from_bytes(chapter.to_bytes()));
+
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        ASSERT_TRUE(chapter.dom().set_json("temporal_auto.mrnf.sources", lfs::io::JsonChapterDom::Json::object()));
+        EXPECT_FALSE(ParametersChapter::from_bytes(chapter.to_bytes()));
+    }
+
+    TEST(ProjectChapterTest, SlamColmapSourceRoundTripsAndDefaultsToDisk) {
+        ParametersChapter chapter;
+        auto snapshot = parameter_snapshot();
+        snapshot.dataset.colmap_from_scene = true;
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        auto parsed = require_result(ParametersChapter::from_bytes(chapter.to_bytes()));
+        EXPECT_TRUE(require_result(parsed.snapshot()).dataset.colmap_from_scene);
+        EXPECT_TRUE(lfs::core::param::DatasetConfig::from_json(snapshot.dataset.to_json()).colmap_from_scene);
+
+        snapshot.dataset.colmap_from_scene = false;
+        ASSERT_TRUE(parsed.set_snapshot(snapshot));
+        EXPECT_FALSE(parsed.dom().get_json("dataset.colmap_from_scene").has_value());
+        EXPECT_FALSE(snapshot.dataset.to_json().contains("colmap_from_scene"));
+        auto legacy_chapter = require_result(ParametersChapter::from_bytes(parsed.to_bytes()));
+        EXPECT_FALSE(require_result(legacy_chapter.snapshot()).dataset.colmap_from_scene);
     }
 
     TEST(ProjectChapterTest, ParametersMutationRetainsUnknownNestedObjects) {
@@ -1236,14 +1297,15 @@ namespace {
         snapshot.mcmc_current.iterations = 1234;
         snapshot.dataset.images = "images_4";
         snapshot.dataset.test_every = 8;
+        snapshot.dataset.dataloader_seed = 123;
         snapshot.dataset.loading_params.use_cpu_memory = false;
 
-        // As parsed from: --headless -o out --images images --test-every 4
+        // As parsed from: --headless -o out --images images --test-every 4 --seed 999
         lfs::core::param::TrainingParameters params;
         params.optimization.headless = true;
         params.dataset.output_path = "out";
         params.dataset.output_path_explicit = true;
-        params.overrides.dataset_json = R"({"images":"images","test_every":4})";
+        params.overrides.dataset_json = R"({"images":"images","test_every":4,"dataloader_seed":999})";
 
         adopt_project_training_parameters(params, snapshot, "/data/scene", "images_4", {}, {});
 
@@ -1256,6 +1318,7 @@ namespace {
         // Explicit CLI dataset flags win over stored values.
         EXPECT_EQ(params.dataset.images, "images");
         EXPECT_EQ(params.dataset.test_every, 4);
+        EXPECT_EQ(params.dataset.dataloader_seed, 999);
         // Resolved dataset location and CLI output location are kept.
         EXPECT_EQ(params.dataset.data_path, std::filesystem::path("/data/scene"));
         EXPECT_EQ(params.dataset.output_path, std::filesystem::path("out"));

@@ -651,6 +651,8 @@ namespace lfs::vis {
     }
 
     WindowManager::PersistentWindowState WindowManager::persistentWindowState() const {
+        if (hidden_window_state_)
+            return *hidden_window_state_;
         PersistentWindowState state;
         state.maximized = isMaximized();
         if (!window_)
@@ -710,10 +712,18 @@ namespace lfs::vis {
             return false;
         }
 
-        borderless_restore_pos_ = {target.x, target.y};
-        borderless_restore_size_ = {target.width, target.height};
-        updateWindowSize("reset-persistent-window-state", ResizeIntent::Exact);
-        wakeEventLoop();
+        if (target.x == SDL_WINDOWPOS_CENTERED || target.y == SDL_WINDOWPOS_CENTERED) {
+            saveBorderlessRestoreGeometry();
+            borderless_restore_size_ = {target.width, target.height};
+        } else {
+            borderless_restore_pos_ = {target.x, target.y};
+            borderless_restore_size_ = {target.width, target.height};
+        }
+        if (!maximizeBorderless("reset-persistent-window-state", false)) {
+            updateWindowSize("reset-persistent-window-state", ResizeIntent::Exact);
+            wakeEventLoop();
+            return false;
+        }
         return true;
     }
 
@@ -858,6 +868,8 @@ namespace lfs::vis {
                 window_size_ = {target.width, target.height};
             }
         }
+        if (!initial_window_state_)
+            maximizeBorderless("initial-window-state", true);
 
         int fb_w = 0;
         int fb_h = 0;
@@ -895,10 +907,22 @@ namespace lfs::vis {
     }
 
     void WindowManager::showWindow() {
+        hidden_window_state_.reset();
         if (window_) {
             SDL_ShowWindow(window_);
             SDL_RaiseWindow(window_);
         }
+    }
+
+    void WindowManager::hideWindow() {
+        if (!window_) {
+            return;
+        }
+        if (!hidden_window_state_) {
+            hidden_window_state_ = persistentWindowState();
+        }
+        SDL_HideWindow(window_);
+        SDL_PumpEvents();
     }
 
     void WindowManager::updateWindowSize(const char* const reason, const ResizeIntent intent) {
@@ -949,9 +973,10 @@ namespace lfs::vis {
                     ? ResizeIntent::Exact
                     : intent;
             const auto vulkan_resize_intent =
-                effective_intent == ResizeIntent::Interactive
-                    ? VulkanContext::ResizeIntent::Interactive
-                    : VulkanContext::ResizeIntent::Exact;
+                effective_intent == ResizeIntent::Exact
+                    ? VulkanContext::ResizeIntent::Exact
+                    : (isManualResizeActive() ? VulkanContext::ResizeIntent::ManualInteractive
+                                              : VulkanContext::ResizeIntent::Interactive);
             vulkan_context_->notifyFramebufferResized(fbW, fbH, vulkan_resize_intent);
         }
         if (size_changed) {
@@ -1346,7 +1371,7 @@ namespace lfs::vis {
             if (event.type == SDL_EVENT_MOUSE_BUTTON_UP &&
                 event.button.button == SDL_BUTTON_LEFT &&
                 isManualResizeActive()) {
-                finishManualResize();
+                releaseManualResize();
                 break;
             }
 
@@ -1708,13 +1733,25 @@ namespace lfs::vis {
         if (!window_ || edge == ResizeEdge::NoEdge || is_fullscreen_ || isMaximized())
             return;
 
+        if (manual_resize_release_global_ && edge == manual_resize_edge_) {
+            manual_resize_release_global_.reset();
+            SDL_CaptureMouse(true);
+            return;
+        }
+        if (isManualResizeActive()) {
+            finishManualResize();
+        }
         manual_resize_edge_ = edge;
         manual_resize_start_global_ = globalMousePosition();
         SDL_GetWindowPosition(window_, &manual_resize_start_pos_.x, &manual_resize_start_pos_.y);
         SDL_GetWindowSize(window_, &manual_resize_start_size_.x, &manual_resize_start_size_.y);
         saveBorderlessRestoreGeometry();
         SDL_CaptureMouse(true);
+        if (vulkan_context_) {
+            vulkan_context_->prepareManualFramebufferResize();
+        }
         lfs::core::events::ui::WindowResizeInteraction{.active = true}.emit();
+        wakeEventLoop();
     }
 
     void WindowManager::updateManualResize() {
@@ -1724,7 +1761,7 @@ namespace lfs::vis {
         const auto has_edge = [this](const ResizeEdge flag) {
             return (static_cast<unsigned>(manual_resize_edge_) & static_cast<unsigned>(flag)) != 0;
         };
-        const glm::ivec2 current_global = globalMousePosition();
+        const auto current_global = manual_resize_release_global_ ? *manual_resize_release_global_ : globalMousePosition();
         const glm::ivec2 delta = current_global - manual_resize_start_global_;
 
         int next_x = manual_resize_start_pos_.x;
@@ -1765,19 +1802,32 @@ namespace lfs::vis {
 
         const bool position_changed = next_x != current_x || next_y != current_y;
         const bool size_changed = next_w != current_w || next_h != current_h;
-        if (!position_changed && !size_changed) {
-            setResizeCursorForEdge(manual_resize_edge_);
+        if (size_changed && vulkan_context_ && vulkan_context_->manualFramebufferResizePreparationPending()) {
             return;
         }
-
         if (position_changed) {
             SDL_SetWindowPosition(window_, next_x, next_y);
         }
         if (size_changed) {
             SDL_SetWindowSize(window_, next_w, next_h);
         }
-        updateWindowSize("manual-resize-drag", ResizeIntent::Interactive);
-        setResizeCursorForEdge(manual_resize_edge_);
+        if (position_changed || size_changed) {
+            updateWindowSize("manual-resize-drag", ResizeIntent::Interactive);
+        }
+        if (manual_resize_release_global_) {
+            finishManualResize();
+        } else {
+            setResizeCursorForEdge(manual_resize_edge_);
+        }
+    }
+
+    void WindowManager::releaseManualResize() {
+        if (!manual_resize_release_global_) {
+            // A short drag can end before the padded frame is presented.
+            manual_resize_release_global_ = globalMousePosition();
+            SDL_CaptureMouse(false);
+        }
+        updateManualResize();
     }
 
     void WindowManager::finishManualResize() {
@@ -1785,9 +1835,16 @@ namespace lfs::vis {
             return;
 
         manual_resize_edge_ = ResizeEdge::NoEdge;
+        manual_resize_release_global_.reset();
         SDL_CaptureMouse(false);
         SDL_SetCursor(SDL_GetDefaultCursor());
+        const auto previous_framebuffer_size = framebuffer_size_;
         updateWindowSize("manual-resize-end", ResizeIntent::Exact);
+        if (vulkan_context_ && framebuffer_size_ == previous_framebuffer_size) {
+            // Even a click with no size change can have prepared a padded swapchain.
+            vulkan_context_->notifyFramebufferResized(framebuffer_size_.x, framebuffer_size_.y,
+                                                      VulkanContext::ResizeIntent::Exact);
+        }
         lfs::core::events::ui::WindowResizeInteraction{.active = false}.emit();
         wakeEventLoop();
     }
@@ -1890,7 +1947,7 @@ namespace lfs::vis {
             return;
 
         if (isManualResizeActive())
-            finishManualResize();
+            releaseManualResize();
         if (titlebar_drag_active_)
             finishTitlebarDrag();
     }
@@ -1945,16 +2002,18 @@ namespace lfs::vis {
         maximizeBorderless(reason, !restored_sdl_maximize);
     }
 
-    void WindowManager::maximizeBorderless(const char* const reason, const bool save_restore_geometry) {
+    bool WindowManager::maximizeBorderless(const char* const reason, const bool save_restore_geometry) {
         if (!window_ || is_fullscreen_)
-            return;
+            return false;
 
         // Wayland owns top-level placement and maximize/restore geometry.
         // Applying work-area bounds ourselves cannot replace a native maximize.
         if (is_wayland_) {
-            if (!SDL_MaximizeWindow(window_))
+            if (!SDL_MaximizeWindow(window_)) {
                 LOG_WARN("Failed to maximize Wayland window: {}", SDL_GetError());
-            return;
+                return false;
+            }
+            return true;
         }
 
         if (save_restore_geometry) {
@@ -1963,7 +2022,7 @@ namespace lfs::vis {
 
         if (isSdlMaximized() && !SDL_RestoreWindow(window_)) {
             LOG_WARN("Failed to restore SDL-maximized window before borderless maximize: {}", SDL_GetError());
-            return;
+            return false;
         }
 
         const SDL_DisplayID display_id = SDL_GetDisplayForWindow(window_);
@@ -1977,12 +2036,12 @@ namespace lfs::vis {
             LOG_WARN("Failed to query display work area for borderless maximize: {}", SDL_GetError());
             if (!SDL_MaximizeWindow(window_)) {
                 LOG_WARN("Failed to maximize window: {}", SDL_GetError());
-                return;
+                return false;
             }
             is_borderless_maximized_ = false;
             updateWindowSize(reason, ResizeIntent::Exact);
             wakeEventLoop();
-            return;
+            return true;
         }
 
         // Borderless windows are not constrained by the native non-client area.
@@ -1999,12 +2058,13 @@ namespace lfs::vis {
                      target_bounds.x,
                      target_bounds.y,
                      SDL_GetError());
-            return;
+            return false;
         }
 
         is_borderless_maximized_ = true;
         updateWindowSize(reason, ResizeIntent::Exact);
         wakeEventLoop();
+        return true;
     }
 
     void WindowManager::restoreMaximized(const char* const reason) {

@@ -105,6 +105,13 @@ namespace lfs::training::mrnf_strategy {
      * @param stream — CUDA stream
      * @param reach [N] — optional per-row factor; a row with r < 1 takes opacity_decay x r and scale_decay x r
      *        (r <= 0 leaves it as it is), r >= 1 decays as without it
+     * @param max_elongation_ratio — when > 1, softly pulls only the longest log-scale axis toward
+     *        s_mid + log(1 + 0.5 * (R - 1)) by 12% * r of excess; leaves s_mid/s_min untouched
+     *        and leaves hard clamping + outward Adam momentum clamping to launch_enforce_elongation_scales
+     * @param planar_surfel_mask — optional [N] bool mask of verified solid planar LiDAR surfels;
+     *        when true on row idx, applies pure (1 - op)^2 opacity-decay relief and 0.35 + 0.65*(1 - op^2)
+     *        scale-decay relief while keeping non-planar/floater decay unchanged
+     * @param planar_surfel_mask_size — number of entries in planar_surfel_mask
      */
     void launch_mrnf_decay(
         float* raw_opacities,
@@ -117,7 +124,12 @@ namespace lfs::training::mrnf_strategy {
         size_t N,
         void* stream = nullptr,
         const float* rendered_count = nullptr,
-        const float* reach = nullptr);
+        const float* reach = nullptr,
+        bool opaque_preserving = false,
+        bool scale_decay_rendered_only = false,
+        float max_elongation_ratio = 0.0f,
+        const bool* planar_surfel_mask = nullptr,
+        size_t planar_surfel_mask_size = 0);
 
     /**
      * Compute percentile-based bounding box on GPU.
@@ -289,4 +301,24 @@ namespace lfs::training::mrnf_strategy {
     // the reach of every other row, as in launch_mrnf_covered_factor.
     void launch_mrnf_retire_key(const float* peak, const float* raw_opacities, float dead_peak, size_t N, float* key,
                                 void* stream = nullptr);
+
+    // Spatial cell-coverage guard for LiDAR raw-support splats: filters candidate victim rows so no
+    // occupied voxel cell of side `cell_size` drops below `min_cell_count` live raw-support splats or
+    // below `min_cell_area_m2` effective opaque tangent area. Off-surface (!raw_support) and low-opacity
+    // (<0.15) candidates are always accepted. Writes `accepted_mask[k]` for each `cand_rows[k]`.
+    void launch_filter_victims_by_cell_coverage(
+        const float* means,
+        const float* log_scales,
+        const float* raw_opacities,
+        const bool* raw_support,
+        const bool* free_mask,
+        const bool* already_pruned,
+        size_t N,
+        const int64_t* cand_rows,
+        size_t n_cand,
+        float cell_size,
+        int min_cell_count,
+        float min_cell_area_m2,
+        bool* accepted_mask,
+        void* stream = nullptr);
 } // namespace lfs::training::mrnf_strategy

@@ -85,6 +85,21 @@ PANEL_SPECS = {
         "BOTTOM_DOCK", 98, "rmlui/slam_panel.rml", "FILL", (1100, 320),
         update_policy="interval", update_interval_ms=80,
     ),
+    "capture_rail": _PanelSpec(
+        "lfs_plugins.capture.rail_panel", "CaptureRailPanel", "lfs.capture_rail",
+        "Capture", "MAIN_PANEL_TAB", 25, "rmlui/capture_rail.rml", "FILL",
+        (360, 0), options=(),
+    ),
+    "capture_timeline": _PanelSpec(
+        "lfs_plugins.capture.timeline_panel", "CaptureTimelinePanel", "lfs.capture_timeline",
+        "Capture Timeline", "BOTTOM_DOCK", 25, "rmlui/capture_timeline.rml", "FILL",
+        (1100, 280),
+    ),
+    "capture_preview": _PanelSpec(
+        "lfs_plugins.capture.expanded_preview", "CaptureExpandedPreview", "lfs.capture_preview",
+        "capture.expanded_preview", "FLOATING", 26, "rmlui/capture_expanded_preview.rml",
+        "FILL", (960, 540), options=("DEFAULT_CLOSED", "FILL_VIEWPORT"),
+    ),
     "scripts": _PanelSpec(
         "lfs_plugins.scripts_panel", "ScriptsPanel", "lfs.scripts", "Python Scripts",
         "FLOATING", 200, "rmlui/scripts_panel.rml", "CONTENT", (520, 0),
@@ -345,6 +360,16 @@ def _build_builtin_panel_steps(lf):
     def slam_panel():
         _register_lazy_panel(lf, "slam")
 
+    def capture():
+        from .capture import CaptureHudOverlay, CaptureRailPanel, CaptureTimelinePanel, get_controller
+
+        lf.register_class(CaptureRailPanel)
+        lf.register_class(CaptureTimelinePanel)
+        lf.register_class(CaptureHudOverlay)
+        _register_lazy_panel(lf, "capture_preview")
+        lf.ui.set_panel_enabled("lfs.capture_timeline", False)
+        get_controller().ensure_hooks()
+
     def scripts_panel():
         _register_lazy_panel(lf, "scripts")
 
@@ -391,6 +416,7 @@ def _build_builtin_panel_steps(lf):
         ("image_preview_panel", image_preview_panel),
         ("histogram_panel", histogram_panel),
         ("slam_panel", slam_panel),
+        ("capture", capture),
         ("scripts_panel", scripts_panel),
         ("logging_panel", logging_panel),
         ("preferences_panel", preferences_panel),

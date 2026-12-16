@@ -14,6 +14,12 @@
     <button id="bottom-dock-toggle" data-tooltip="input_settings.action.toggle_bottom_dock" class="btn side-dock-toggle bottom hidden">
         <span class="side-dock-grip"></span><span class="dock-collapse-arrow">⌄</span><span class="dock-expand-arrow">⌃</span>
     </button>
+    <button id="bottom-dock-corner-left" class="btn side-dock-toggle dock-corner left hidden">
+        <span class="side-dock-grip"></span><span class="corner-outward">‹</span><span class="corner-down">⌄</span>
+    </button>
+    <button id="bottom-dock-corner-right" class="btn side-dock-toggle dock-corner right hidden">
+        <span class="side-dock-grip"></span><span class="corner-outward">›</span><span class="corner-down">⌄</span>
+    </button>
     <div id="gamepad-navigation-indicator" class="comparison-name gamepad-navigation-indicator hidden">
         <div class="gamepad-indicator-heading">
             <span class="gamepad-indicator-dot"></span>
@@ -39,6 +45,27 @@
             <div id="project-drop-title" class="project-drop-title">@tr:projects.drag.open_project</div>
             <div id="gallery-drop-title" class="project-drop-title hidden">@tr:projects.gallery.action.pull_open</div>
             <div id="project-drop-label" class="project-drop-label"></div>
+        </div>
+    </div>
+
+    <div id="ply-source-transport" class="hidden">
+        <button id="ply-source-first" class="transport-btn" data-tooltip="sequencer.source_first"><img class="transport-icon" src="../icon/sequencer/skip-back.png" /></button>
+        <button id="ply-source-previous" class="transport-btn" data-tooltip="sequencer.source_previous"><img class="transport-icon" src="../icon/sequencer/step-back.png" /></button>
+        <button id="ply-source-play" class="transport-btn" data-tooltip="tooltip.seq_play">
+            <img id="ply-source-play-icon" class="transport-icon" src="../icon/sequencer/play.png" />
+        </button>
+        <button id="ply-source-next" class="transport-btn" data-tooltip="sequencer.source_next"><img class="transport-icon" src="../icon/sequencer/step-forward.png" /></button>
+        <button id="ply-source-last" class="transport-btn" data-tooltip="sequencer.source_last"><img class="transport-icon" src="../icon/sequencer/skip-forward.png" /></button>
+        <input id="ply-source-frame" type="range" min="0" max="1" step="1" value="0" />
+        <div class="ply-transport-field">
+            <input id="ply-source-frame-number" type="text" data-tooltip="sequencer.source_frame_number" />
+            <span id="ply-source-frame-total" />
+        </div>
+        <button id="ply-source-reverse" class="transport-btn" aria-pressed="false" data-tooltip="sequencer.source_reverse"><img class="transport-icon" src="../icon/sequencer/rotate-ccw.png" /></button>
+        <button id="ply-source-repeat" class="transport-btn"><img class="transport-icon" src="../icon/sequencer/loop.png" /></button>
+        <div class="ply-transport-field">
+            <input id="ply-source-fps" type="text" data-tooltip="sequencer.source_sampling_fps" />
+            <span>@tr:status.fps</span>
         </div>
     </div>
 
@@ -307,7 +334,7 @@
                                step="0.01"
                                data-value="cropbox_lr_scale"
                                data-attrif-disabled="!crop_roi_params_available" />
-                        <span class="slider-value">{{cropbox_lr_scale}}</span>
+                        <span class="slider-value">{{cropbox_lr_scale_percent}}</span>
                     </div>
                 </div>
                 <div class="setting-row crop-roi-setting-row"
@@ -322,7 +349,7 @@
                                step="0.01"
                                data-value="cropbox_loss_weight"
                                data-attrif-disabled="!crop_roi_params_available" />
-                        <span class="slider-value">{{cropbox_loss_weight}}</span>
+                        <span class="slider-value">{{cropbox_loss_weight_percent}}</span>
                     </div>
                 </div>
                 <div class="setting-row crop-roi-setting-row"
@@ -620,7 +647,7 @@
                                step="0.01"
                                data-value="cropbox_lr_scale"
                                data-attrif-disabled="!crop_roi_params_available" />
-                        <span class="slider-value">{{cropbox_lr_scale}}</span>
+                        <span class="slider-value">{{cropbox_lr_scale_percent}}</span>
                     </div>
                 </div>
                 <div class="setting-row crop-roi-setting-row"
@@ -635,7 +662,7 @@
                                step="0.01"
                                data-value="cropbox_loss_weight"
                                data-attrif-disabled="!crop_roi_params_available" />
-                        <span class="slider-value">{{cropbox_loss_weight}}</span>
+                        <span class="slider-value">{{cropbox_loss_weight_percent}}</span>
                     </div>
                 </div>
                 <div class="setting-row crop-roi-setting-row"
@@ -954,6 +981,9 @@
                         <option value="normal">@tr:ui.normal</option>
                         <option value="depth">@tr:ui.depth</option>
                         <option value="loss">@tr:status.loss</option>
+                    </select>
+                    <select id="gt-compare-view-select"
+                            class="viewport-depth-mode-select viewport-gt-compare-view-select hidden">
                     </select>
                 </div>
             </div>
@@ -1502,7 +1532,8 @@
                 <span class="viewport-transfer-detail" data-if="job.detail != ''">{{job.detail}}</span>
                 <span class="status-error" data-if="job.reason != ''">{{job.reason}}</span>
                 <div class="viewport-transfer-actions">
-                    <button class="btn btn--secondary" data-if="job.can_pause" data-event-click="gallery_transfer_action('pause', job.id)">{{gallery_transfer_pause_label}}</button>
+                    <button class="btn btn--primary" data-if="job.can_open" data-event-click="gallery_transfer_action('open', job.id)">{{gallery_transfer_open_label}}</button>
+                    <button class="btn btn--secondary" data-if="job.can_pause" data-event-click="gallery_transfer_action('pause', job.id)">{{job.pause_label}}</button>
                     <button class="btn btn--success" data-if="job.can_resume" data-event-click="gallery_transfer_action('resume', job.id)">{{job.action_label}}</button>
                     <button class="btn btn--secondary" data-if="job.can_cancel" data-event-click="gallery_transfer_action('cancel', job.id)">{{gallery_transfer_cancel_label}}</button>
                 </div>

@@ -61,6 +61,7 @@ namespace lfs::python {
         // Sequencer callbacks
         IsSequencerVisibleCallback g_is_sequencer_visible_cb = nullptr;
         SetSequencerVisibleCallback g_set_sequencer_visible_cb = nullptr;
+        ShowSequencerExportCallback g_show_sequencer_export_cb = nullptr;
 
         // Overlay state callbacks
         IsDragHoveringCallback g_is_drag_hovering_cb = nullptr;
@@ -555,6 +556,14 @@ namespace lfs::python {
     void set_sequencer_visible(bool visible) {
         if (g_set_sequencer_visible_cb)
             g_set_sequencer_visible_cb(visible);
+    }
+
+    void set_show_sequencer_export_callback(ShowSequencerExportCallback cb) {
+        g_show_sequencer_export_cb = cb;
+    }
+
+    bool show_sequencer_export() {
+        return g_show_sequencer_export_cb ? g_show_sequencer_export_cb() : false;
     }
 
     void set_overlay_callbacks(IsDragHoveringCallback drag_cb,
@@ -1353,7 +1362,7 @@ namespace lfs::python {
                        bool rad_streamable,
                        int spz_version,
                        bool include_provenance,
-                       int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations) {
+                       int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations, const lfs::core::TemporalExportOptions& temporal) {
         if (!g_export_callback)
             return;
 
@@ -1367,7 +1376,7 @@ namespace lfs::python {
                           rad_flip_y,
                           rad_streamable,
                           spz_version,
-                          include_provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations);
+                          include_provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, temporal);
     }
 
     void cancel_active_operator() {

@@ -1,12 +1,5 @@
 {
   "discarded-status-macro-free-cuda": {
-    "app": [
-      "src/app/main.cpp:88",
-      "src/app/main.cpp:95",
-      "src/app/main.cpp:118",
-      "src/app/main.cpp:119",
-      "src/app/main.cpp:120"
-    ],
     "core": [
       "src/core/cuda/tensor_debug.cu:157",
       "src/core/cuda/tensor_debug.cu:160",
@@ -45,14 +38,6 @@
       "src/io/nvcodec_image_loader.cpp:1662",
       "src/io/nvcodec_image_loader.cpp:2388",
       "src/io/nvcodec_image_loader.cpp:2572",
-      "src/io/pipelined_image_loader.cpp:825",
-      "src/io/pipelined_image_loader.cpp:828",
-      "src/io/pipelined_image_loader.cpp:834",
-      "src/io/pipelined_image_loader.cpp:1683",
-      "src/io/pipelined_image_loader.cpp:1690",
-      "src/io/pipelined_image_loader.cpp:1691",
-      "src/io/pipelined_image_loader.cpp:2110",
-      "src/io/pipelined_image_loader.cpp:2318",
       "src/io/project/splat_chapter.cpp:315",
       "src/io/project/splat_chapter.cpp:319",
       "src/io/project/splat_chapter.cpp:323",
@@ -256,9 +241,6 @@
       "src/visualizer/gui/rmlui/rml_theme.cpp:1117",
       "src/visualizer/gui/rmlui/rmlui_manager.cpp:790",
       "src/visualizer/gui/rmlui/rmlui_vk_backend.cpp:1045",
-      "src/visualizer/gui/sequencer_ui_manager.cpp:404",
-      "src/visualizer/gui/sequencer_ui_manager.cpp:442",
-      "src/visualizer/gui/sequencer_ui_manager.cpp:1098",
       "src/visualizer/include/visualizer/post_work_utils.hpp:47",
       "src/visualizer/project/project_lifecycle.cpp:4113",
       "src/visualizer/rendering/passes/vulkan_environment_pass.cpp:692",

@@ -4,6 +4,7 @@
 
 #include "py_ui.hpp"
 #include "control/command_api.hpp"
+#include "core/camera_views.hpp"
 #include "core/environment.hpp"
 #include "core/event_bridge/command_center_bridge.hpp"
 #include "core/event_bridge/event_bridge.hpp"
@@ -54,6 +55,7 @@
 #include "rml_python_panel_adapter.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/core/editor_context.hpp"
+#include "visualizer/core/parameter_manager.hpp"
 #include "visualizer/core/services.hpp"
 #include "visualizer/gui/gizmo_manager.hpp"
 #include "visualizer/gui/gui_manager.hpp"
@@ -78,6 +80,9 @@
 #include <RmlUi/Core/Core.h>
 #include <RmlUi/Core/ElementDocument.h>
 #include <nanobind/stl/array.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
+#include <nanobind/stl/vector.h>
 #include <stdexcept>
 #include <typeinfo>
 
@@ -273,11 +278,8 @@ namespace lfs::python {
 
                 if (t.device() == core::Device::CPU)
                     t = t.cuda();
-                const auto orig_dtype = t.dtype();
-                if (orig_dtype != core::DataType::Float32)
+                if (t.dtype() != core::DataType::Float32 && t.dtype() != core::DataType::UInt8)
                     t = t.to(core::DataType::Float32);
-                if (orig_dtype == core::DataType::UInt8)
-                    t = t / 255.0f;
 
                 const int w = t.size(1);
                 const int h = t.size(0);
@@ -378,10 +380,19 @@ namespace lfs::python {
                     nb::list paths;
                     for (const auto& path : event.paths)
                         paths.append(lfs::core::path_to_utf8(path));
-                    if (g_show_load_file_confirmation_with_batch)
+                    if (event.continue_load) {
+                        // Preserve the public callback arity for both registration APIs.
+                        auto file_menu = nb::module_::import_("lfs_plugins.file_menu");
+                        file_menu.attr("_show_load_file_confirmation")(
+                            paths, event.is_dataset, event.replace, event.user_batch,
+                            nb::cpp_function([resume = event.continue_load](bool stop_training) {
+                                resume(stop_training);
+                            }));
+                    } else if (g_show_load_file_confirmation_with_batch) {
                         g_show_load_file_confirmation_callback(paths, event.is_dataset, event.replace, event.user_batch);
-                    else
+                    } else {
                         g_show_load_file_confirmation_callback(paths, event.is_dataset, event.replace);
+                    }
                 } catch (const std::exception& error) {
                     LOG_ERROR("Load-file confirmation callback error: {}", error.what());
                 }
@@ -391,6 +402,7 @@ namespace lfs::python {
         nb::object
             g_stop_training_confirmation_callback;
         nb::object g_open_camera_preview_callback;
+        bool g_open_camera_preview_accepts_view_index = false;
         nb::object g_open_image_preview_callback;
         bool g_open_image_preview_with_sequence = false;
         lfs::event::HandlerId g_open_camera_preview_handler_id = 0;
@@ -813,10 +825,14 @@ namespace lfs::python {
             HOME = 519,
             END = 520,
             F = 551,
+            B = 547,
+            E = 550,
             I = 554,
             M = 558,
+            O = 560,
             R = 563,
             T = 565,
+            X = 569,
             KEY_1 = 537,
             MINUS = 598,
             EQUAL = 602,
@@ -846,11 +862,15 @@ namespace lfs::python {
             case PyKey::DOWN: return SDL_SCANCODE_DOWN;
             case PyKey::HOME: return SDL_SCANCODE_HOME;
             case PyKey::END: return SDL_SCANCODE_END;
+            case PyKey::B: return SDL_SCANCODE_B;
+            case PyKey::E: return SDL_SCANCODE_E;
             case PyKey::F: return SDL_SCANCODE_F;
             case PyKey::I: return SDL_SCANCODE_I;
             case PyKey::M: return SDL_SCANCODE_M;
+            case PyKey::O: return SDL_SCANCODE_O;
             case PyKey::R: return SDL_SCANCODE_R;
             case PyKey::T: return SDL_SCANCODE_T;
+            case PyKey::X: return SDL_SCANCODE_X;
             case PyKey::KEY_1: return SDL_SCANCODE_1;
             case PyKey::MINUS: return SDL_SCANCODE_MINUS;
             case PyKey::EQUAL: return SDL_SCANCODE_EQUALS;
@@ -3694,6 +3714,22 @@ namespace lfs::python {
             "Open a save file dialog for SPZ files. Returns empty string if cancelled.");
 
         m.def(
+            "save_asog_file_dialog",
+            [](const std::string& default_name) {
+                return lfs::core::path_to_utf8(lfs::vis::gui::SaveAsogFileDialog(default_name));
+            },
+            nb::arg("default_name") = "export",
+            "Open a save file dialog for an ASOG file. Returns empty string if cancelled.");
+
+        m.def(
+            "save_trigsbin_file_dialog",
+            [](const std::string& default_name) {
+                return lfs::core::path_to_utf8(lfs::vis::gui::SaveTrigsbinFileDialog(default_name));
+            },
+            nb::arg("default_name") = "export",
+            "Open a save file dialog for a TRiGS file. Returns empty string if cancelled.");
+
+        m.def(
             "save_glb_file_dialog",
             [](const std::string& default_name) -> std::string {
                 auto result = lfs::vis::gui::SaveGlbFileDialog(default_name);
@@ -3779,6 +3815,20 @@ namespace lfs::python {
             "Open a file dialog to select a video or MCAP SLAM capture. Returns empty string if cancelled.");
 
         m.def(
+            "open_slam_capture_files_dialog",
+            []() -> std::vector<std::string> {
+                const auto results = lfs::vis::gui::OpenSlamCaptureFilesDialog();
+                std::vector<std::string> out;
+                out.reserve(results.size());
+                for (const auto& p : results) {
+                    if (!p.empty())
+                        out.push_back(lfs::core::path_to_utf8(p));
+                }
+                return out;
+            },
+            "Open a multi-file dialog to select one or more videos or an MCAP SLAM capture. Returns empty list if cancelled.");
+
+        m.def(
             "open_new_project_file_dialog",
             [](const std::string& start_dir) -> std::string {
                 auto result = lfs::vis::gui::OpenNewProjectFileDialog(
@@ -3856,11 +3906,15 @@ namespace lfs::python {
             .value("DOWN", PyKey::DOWN)
             .value("HOME", PyKey::HOME)
             .value("END", PyKey::END)
+            .value("B", PyKey::B)
+            .value("E", PyKey::E)
             .value("F", PyKey::F)
             .value("I", PyKey::I)
             .value("M", PyKey::M)
+            .value("O", PyKey::O)
             .value("R", PyKey::R)
             .value("T", PyKey::T)
+            .value("X", PyKey::X)
             .value("_1", PyKey::KEY_1)
             .value("MINUS", PyKey::MINUS)
             .value("EQUAL", PyKey::EQUAL)
@@ -4174,20 +4228,44 @@ namespace lfs::python {
             "on_open_camera_preview",
             [](nb::object callback) {
                 g_open_camera_preview_callback = callback;
+                g_open_camera_preview_accepts_view_index = false;
                 if (g_open_camera_preview_handler_id != 0) {
                     lfs::event::EventBridge::instance().unsubscribe(typeid(core::events::cmd::OpenCameraPreview), g_open_camera_preview_handler_id);
                     g_open_camera_preview_handler_id = 0;
                 }
                 if (!callback || callback.is_none())
                     return;
+                try {
+                    auto inspect = nb::module_::import_("inspect");
+                    auto params = inspect.attr("signature")(callback).attr("parameters").attr("values")();
+                    size_t positional_capacity = 0;
+                    for (auto param : params) {
+                        const int kind = nb::cast<int>(param.attr("kind"));
+                        if (kind == 2) {
+                            positional_capacity = 2;
+                            break;
+                        }
+                        if (kind == 0 || kind == 1) {
+                            ++positional_capacity;
+                        }
+                    }
+                    g_open_camera_preview_accepts_view_index = positional_capacity >= 2;
+                } catch (const std::exception& ex) {
+                    LOG_DEBUG("OpenCameraPreview callback signature inspection fallback: {}", ex.what());
+                    g_open_camera_preview_accepts_view_index = false;
+                }
                 g_open_camera_preview_handler_id = lfs::core::events::cmd::OpenCameraPreview::when([](const auto& e) {
-                    const auto open = [cam_id = e.cam_id] {
+                    const auto open = [cam_id = e.cam_id, view_index = e.view_index] {
                         if (!lfs::python::can_acquire_gil())
                             return;
                         nb::gil_scoped_acquire guard;
                         if (g_open_camera_preview_callback && !g_open_camera_preview_callback.is_none()) {
                             try {
-                                g_open_camera_preview_callback(cam_id);
+                                if (g_open_camera_preview_accepts_view_index) {
+                                    g_open_camera_preview_callback(cam_id, view_index);
+                                } else {
+                                    g_open_camera_preview_callback(cam_id);
+                                }
                             } catch (const std::exception& ex) {
                                 LOG_ERROR("OpenCameraPreview callback error: {}", ex.what());
                             }
@@ -4498,16 +4576,166 @@ namespace lfs::python {
         // Scene panel context menu actions
         m.def(
             "go_to_camera_view",
-            [](int cam_uid) {
-                lfs::core::events::cmd::GoToCamView{.cam_id = cam_uid}.emit();
+            [](int cam_uid, int view_index) {
+                lfs::core::events::cmd::GoToCamView{.cam_id = cam_uid, .view_index = view_index}.emit();
                 markProjectSessionChapterCommitted("VIEW");
             },
-            nb::arg("cam_uid"), "Go to camera view by UID");
+            nb::arg("cam_uid"),
+            nb::arg("view_index") = lfs::core::events::cmd::kDefaultCameraViewIndex,
+            "Go to camera view by UID and optional split view index");
 
         m.def(
             "open_camera_preview",
-            [](int cam_uid) { lfs::core::events::cmd::OpenCameraPreview{.cam_id = cam_uid}.emit(); },
-            nb::arg("cam_uid"), "Open the image preview panel for a camera UID");
+            [](int cam_uid, int view_index) {
+                lfs::core::events::cmd::OpenCameraPreview{.cam_id = cam_uid, .view_index = view_index}.emit();
+            },
+            nb::arg("cam_uid"),
+            nb::arg("view_index") = lfs::core::events::cmd::kDefaultCameraViewIndex,
+            "Open the image preview panel for a camera UID and optional split view index");
+
+        m.def(
+            "get_camera_view_label",
+            [](int cam_uid, int view_index) -> std::string {
+                if (view_index == lfs::core::events::cmd::kRawCameraViewIndex)
+                    return "Raw";
+                auto* sm = lfs::python::get_scene_manager();
+                if (!sm || cam_uid < 0)
+                    return {};
+                const auto camera = sm->getScene().getCameraByUid(cam_uid);
+                if (!camera)
+                    return {};
+                const auto* params_mgr = vis::services().paramsOrNull();
+                const bool undistort_enabled = params_mgr && params_mgr->getActiveParams().undistort;
+                if (!undistort_enabled && view_index < 0)
+                    return {};
+                const auto plan = lfs::core::plan_camera_views_default(*camera);
+                if (plan.size() <= 1)
+                    return {};
+                const int resolved = view_index >= 0 ? view_index : 0;
+                if (static_cast<size_t>(resolved) >= plan.size())
+                    return {};
+                return lfs::core::camera_view_display_label(plan[static_cast<size_t>(resolved)].suffix);
+            },
+            nb::arg("cam_uid"),
+            nb::arg("view_index") = lfs::core::events::cmd::kDefaultCameraViewIndex,
+            "Return the display label for a split camera view (empty if the camera does not split).");
+
+        m.def(
+            "get_camera_view_dimensions",
+            [](int cam_uid, int view_index, bool undistort) -> std::pair<int, int> {
+                if (view_index == lfs::core::events::cmd::kRawCameraViewIndex)
+                    return {0, 0};
+                auto* sm = lfs::python::get_scene_manager();
+                if (!sm || cam_uid < 0)
+                    return {0, 0};
+                const auto camera = sm->getScene().getCameraByUid(cam_uid);
+                if (!camera)
+                    return {0, 0};
+                if (view_index >= 0) {
+                    const auto plan = lfs::core::plan_camera_views_default(*camera);
+                    if (static_cast<size_t>(view_index) < plan.size()) {
+                        const auto& params = plan[static_cast<size_t>(view_index)].params;
+                        return {params.dst_width, params.dst_height};
+                    }
+                    return {0, 0};
+                }
+                if (undistort) {
+                    const auto plan = lfs::core::plan_camera_views_default(*camera);
+                    if (!plan.empty()) {
+                        return {plan[0].params.dst_width, plan[0].params.dst_height};
+                    }
+                    if (camera->is_undistort_precomputed()) {
+                        const auto& params = camera->undistort_params();
+                        return {params.dst_width, params.dst_height};
+                    }
+                }
+                return {0, 0};
+            },
+            nb::arg("cam_uid"),
+            nb::arg("view_index") = lfs::core::events::cmd::kDefaultCameraViewIndex,
+            nb::arg("undistort") = false,
+            "Return the undistorted output (width, height) for a camera view, or (0, 0) if raw.");
+
+        m.def(
+            "get_gt_comparison_views",
+            []() -> std::vector<std::pair<int, std::string>> {
+                auto* rm = lfs::python::get_rendering_manager();
+                auto* sm = lfs::python::get_scene_manager();
+                const auto* params_mgr = vis::services().paramsOrNull();
+                if (!rm || !sm || !params_mgr || !params_mgr->getActiveParams().undistort)
+                    return {};
+                const int cam_uid = rm->getCurrentCameraId();
+                std::shared_ptr<const lfs::core::Camera> camera;
+                if (cam_uid >= 0) {
+                    camera = sm->getScene().getCameraByUid(cam_uid);
+                } else {
+                    const auto cameras = sm->getScene().getAllCamerasCached();
+                    if (!cameras->empty())
+                        camera = cameras->front();
+                }
+                if (!camera)
+                    return {};
+                const auto plan = lfs::core::plan_camera_views_default(*camera);
+                if (plan.size() <= 1)
+                    return {};
+                std::vector<std::pair<int, std::string>> views;
+                views.reserve(plan.size() + 1);
+                for (size_t i = 0; i < plan.size(); ++i) {
+                    views.emplace_back(static_cast<int>(i), lfs::core::camera_view_display_label(plan[i].suffix));
+                }
+                views.emplace_back(lfs::core::events::cmd::kRawCameraViewIndex, "Raw");
+                return views;
+            },
+            "Get available split pinhole views (index, label) for the current GT comparison camera.");
+
+        m.def(
+            "get_gt_comparison_view_index",
+            []() -> int {
+                auto* rm = lfs::python::get_rendering_manager();
+                if (!rm)
+                    return lfs::core::events::cmd::kDefaultCameraViewIndex;
+                const int idx = rm->getCurrentCameraViewIndex();
+                if (idx != lfs::core::events::cmd::kDefaultCameraViewIndex)
+                    return idx;
+                auto* sm = lfs::python::get_scene_manager();
+                const auto* params_mgr = vis::services().paramsOrNull();
+                if (!sm || !params_mgr || !params_mgr->getActiveParams().undistort)
+                    return idx;
+                const int cam_uid = rm->getCurrentCameraId();
+                std::shared_ptr<const lfs::core::Camera> camera;
+                if (cam_uid >= 0) {
+                    camera = sm->getScene().getCameraByUid(cam_uid);
+                } else {
+                    const auto cameras = sm->getScene().getAllCamerasCached();
+                    if (!cameras->empty())
+                        camera = cameras->front();
+                }
+                if (camera && lfs::core::count_camera_views(*camera) > 1)
+                    return 0;
+                return idx;
+            },
+            "Get the active split view index for GT comparison.");
+
+        m.def(
+            "set_gt_comparison_view_index",
+            [](int view_index) {
+                auto* rm = lfs::python::get_rendering_manager();
+                auto* sm = lfs::python::get_scene_manager();
+                if (!rm)
+                    return;
+                int cam_uid = rm->getCurrentCameraId();
+                if (cam_uid < 0 && sm) {
+                    const auto cameras = sm->getScene().getAllCamerasCached();
+                    if (!cameras->empty() && cameras->front())
+                        cam_uid = cameras->front()->uid();
+                }
+                if (cam_uid < 0)
+                    return;
+                lfs::core::events::cmd::GoToCamView{.cam_id = cam_uid, .view_index = view_index}.emit();
+                markProjectSessionChapterCommitted("VIEW");
+            },
+            nb::arg("view_index"),
+            "Switch the active split pinhole view in GT comparison.");
 
         m.def(
             "toggle_gt_comparison",
@@ -4723,6 +4951,7 @@ namespace lfs::python {
             .def_ro("linked", &vis::op::ModelAlignmentState::linked)
             .def_ro("display_mode", &vis::op::ModelAlignmentState::display_mode)
             .def_ro("can_swap_roles", &vis::op::ModelAlignmentState::can_swap_roles)
+            .def_ro("has_pairs", &vis::op::ModelAlignmentState::has_pairs)
             .def_ro("can_delete_pair", &vis::op::ModelAlignmentState::can_delete_pair)
             .def_ro("can_undo", &vis::op::ModelAlignmentState::can_undo);
         m.def("get_model_alignment_state", [] {
@@ -4731,6 +4960,19 @@ namespace lfs::python {
                 const auto* alignment = vis::op::ModelAlignmentOperator::active();
                 return alignment ? alignment->state() : vis::op::ModelAlignmentState{};
             }, vis::op::ModelAlignmentState{}); }, "Current model alignment controls with named fields");
+        m.def("get_model_alignment_pairs", [] { return invoke_on_viewer([] {
+                                                    std::vector<std::pair<size_t, bool>> pairs;
+                                                    if (const auto* alignment = vis::op::ModelAlignmentOperator::active()) {
+                                                        for (const auto& pair : alignment->pairs())
+                                                            pairs.emplace_back(pair.slot + 1, pair.complete());
+                                                    }
+                                                    return pairs;
+                                                },
+                                                                        std::vector<std::pair<size_t, bool>>{}); }, "Get alignment pair numbers and whether both endpoints are placed");
+        m.def("select_model_alignment_pair", [](size_t number) { invoke_on_viewer([number] {
+                                                                     if (auto* alignment = vis::op::ModelAlignmentOperator::active(); alignment && number > 0)
+                                                                         alignment->selectPair(number - 1);
+                                                                 }); }, nb::arg("number"), "Select a numbered alignment pair");
         m.def("swap_model_alignment_roles", [] { invoke_on_viewer([] {
                                                      auto* alignment = vis::op::ModelAlignmentOperator::active();
                                                      const auto* scene = vis::services().sceneOrNull();
@@ -5000,6 +5242,11 @@ namespace lfs::python {
                 const auto* node = scene->getNode(node_name);
                 if (!node) {
                     LOG_WARN("save_node_to_disk: node not found: '{}'", node_name);
+                    return;
+                }
+                if (const auto* manager = get_scene_manager(); manager && &manager->getScene() == scene &&
+                                                               manager->isTemporalSplatExportBlocked(core::ExportFormat::PLY, std::span(&node_name, 1))) {
+                    LOG_WARN("{}", LOC("scene.temporal_operation_unavailable"));
                     return;
                 }
 
@@ -5462,6 +5709,9 @@ namespace lfs::python {
 
         m.def("set_sequencer_visible", &set_sequencer_visible, nb::arg("visible"),
               "Set sequencer panel visibility");
+
+        m.def("show_sequencer_export", &show_sequencer_export,
+              "Open the sequencer and its video export dialog; returns false when video export is unavailable");
 
         // Overlay state functions for Python overlay panels
         m.def("is_drag_hovering", &is_drag_hovering,
@@ -6384,13 +6634,50 @@ namespace lfs::python {
             "Persist and immediately apply MCP HTTP server preferences");
 
         m.def(
+            "is_temporal_splat_export_blocked",
+            [](const int format, const std::vector<std::string>& names, std::optional<double> output_fps, std::optional<double> opacity_tolerance) {
+                return invoke_on_viewer([&] {
+                    const auto* sm = get_scene_manager();
+                    return !sm || sm->isTemporalSplatExportBlocked(static_cast<core::ExportFormat>(format), names, {.fps = output_fps, .motion_tolerance = {}, .opacity_tolerance = opacity_tolerance});
+                },
+                                        true);
+            },
+            nb::arg("format"), nb::arg("names"), nb::arg("output_fps") = nb::none(), nb::arg("opacity_tolerance") = nb::none(),
+            "Check the native export policy for the selected splat nodes");
+
+        m.def(
+            "temporal_splat_export_error",
+            [](const int format, const std::vector<std::string>& names, std::optional<double> output_fps, std::optional<double> opacity_tolerance) {
+                return invoke_on_viewer([&] {
+                    const auto* sm = get_scene_manager();
+                    return sm ? sm->temporalSplatExportError(static_cast<core::ExportFormat>(format), names, {.fps = output_fps, .motion_tolerance = {}, .opacity_tolerance = opacity_tolerance}) : std::string(LOC("scene.temporal_operation_unavailable"));
+                },
+                                        std::string(LOC("scene.temporal_operation_unavailable")));
+            },
+            nb::arg("format"), nb::arg("names"), nb::arg("output_fps") = nb::none(), nb::arg("opacity_tolerance") = nb::none(),
+            "Return the native export rejection reason, or an empty string when allowed.");
+
+        m.def(
             "get_vr_state",
             [] {
                 const auto state = vis::app_store().vr_state.get();
                 nb::dict result;
-                result["available"] = state.available;
+                const auto temporal_blocked = invoke_on_viewer([]() -> std::optional<bool> {
+                    const auto* sm = get_scene_manager();
+                    if (!sm)
+                        return std::nullopt;
+                    return sm->hasVisibleTemporalSplats();
+                },
+                                                               std::nullopt);
+                result["available"] = state.available && !temporal_blocked.value_or(true);
                 result["active"] = state.active;
-                result["status"] = LOCF(state.status_key, state.status_detail);
+                result["temporal_blocked"] = temporal_blocked.value_or(false);
+                if (!temporal_blocked.has_value())
+                    result["status"] = LOC("runtime.scene_manager_unavailable");
+                else if (*temporal_blocked)
+                    result["status"] = LOC("scene.temporal_operation_unavailable");
+                else
+                    result["status"] = LOCF(state.status_key, state.status_detail);
                 return result;
             },
             "Get whether VR can be entered, whether it is active, and the runtime status");
@@ -6775,12 +7062,19 @@ namespace lfs::python {
         if (const auto& enqueue_cb = get_modal_enqueue_callback())
             PyModalRegistry::instance().set_enqueue_callback(enqueue_cb);
         bridge.shutdown_ui_resources = []() { shutdown_dynamic_textures(); };
+        bridge.tick_ui_callbacks = []() { PyTickCallbackRegistry::instance().invoke_all(); };
+        bridge.dispatch_key_event = [](const int logical_key, const int physical_key,
+                                       const int mods, const bool repeat) {
+            return PyKeyHandlerRegistry::instance().dispatch(logical_key, physical_key, mods, repeat);
+        };
         bridge.cleanup = []() {
             auto observer = nb::module_::import_("sys").attr("modules").attr("get")("lfs_plugins.external_training");
             if (!observer.is_none())
                 observer.attr("shutdown")();
             PyPanelRegistry::instance().unregister_all();
             PyUIHookRegistry::instance().clear_all();
+            PyTickCallbackRegistry::instance().clear_all();
+            PyKeyHandlerRegistry::instance().clear_all();
             PyMenuRegistry::instance().unregister_all();
             PyViewportDrawRegistry::instance().clear_all();
             PyGizmoRegistry::instance().unregister_all();
@@ -6808,6 +7102,7 @@ namespace lfs::python {
             g_stop_training_confirmation_callback =
                 nb::object();
             g_open_camera_preview_callback = nb::object();
+            g_open_camera_preview_accepts_view_index = false;
             g_open_image_preview_callback = nb::object();
             g_open_image_preview_with_sequence = false;
             if (g_open_camera_preview_handler_id != 0) {

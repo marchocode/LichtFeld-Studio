@@ -57,9 +57,11 @@ namespace lfs::vis {
     class VisualizerImplResetTest_SaveWhileStoppingStillBlocksUntilSnapshotPublished_Test;
     class VisualizerImplResetTest_SaveAsWhilePausedTrainingRoutesThroughLiveTrainer_Test;
     class VisualizerImplResetTest_AsyncPausedExplicitPreparationAdoptsItsSnapshot_Test;
+    class VisualizerImplResetTest_FirstTrainingProgressTracksSessionTransitions_Test;
 
     class LFS_VIS_API TrainerManager {
         friend class VisualizerImplResetTest_AsyncPausedExplicitPreparationAdoptsItsSnapshot_Test;
+        friend class VisualizerImplResetTest_FirstTrainingProgressTracksSessionTransitions_Test;
 
     public:
         // Legacy State enum for backwards compatibility
@@ -88,6 +90,8 @@ namespace lfs::vis {
         [[nodiscard]] bool isDatasetEditable() const;
         [[nodiscard]] bool canChangeStrategy(std::string_view strategy) const;
         [[nodiscard]] bool rejectsIterationLimit(std::size_t iterations) const;
+        [[nodiscard]] std::string validateTemporalOptimizationEdit(const core::param::OptimizationParameters& candidate) const;
+        [[nodiscard]] bool isFixedTemporalProperty(std::string_view property) const;
         [[nodiscard]] bool canChangeProperty(const core::prop::PropertyMeta& meta,
                                              const std::any& current_value,
                                              const std::any& new_value) const;
@@ -165,6 +169,7 @@ namespace lfs::vis {
         }
 
         // Progress information - directly query trainer
+        [[nodiscard]] bool isWaitingForFirstTrainingProgress() const;
         int getCurrentIteration() const;
         float getCurrentLoss() const;
         int getTotalIterations() const;
@@ -245,10 +250,12 @@ namespace lfs::vis {
         const lfs::core::param::DatasetConfig& getEditableDatasetParams() const;
         [[nodiscard]] lfs::core::param::TrainingParameters getEditableTrainingParams(
             const ParameterManager& parameter_manager) const;
-        void applyPendingParams();
+        [[nodiscard]] lfs::core::param::TrainingParameters pendingTrainingParams(const lfs::core::param::TrainingParameters& previous_params) const;
+        [[nodiscard]] std::string applyPendingParams();
 
     private:
         void notifyUnusedCameraMasks();
+        void notifySkysphereNotice();
 
         struct TrainingCompletionData {
             int iteration = 0;

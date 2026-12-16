@@ -32,6 +32,8 @@ namespace lfs::core {
         SceneExporterInfo{ExportFormat::GALLERY_SSOG, {}, false},
         SceneExporterInfo{ExportFormat::GALLERY_SPZ, {}, false},
         SceneExporterInfo{ExportFormat::GLB, {".glb"}, false},
+        SceneExporterInfo{ExportFormat::TRIGSBIN, {".trigsbin"}, true},
+        SceneExporterInfo{ExportFormat::ASOG, {".asog"}, true},
     };
 
     static_assert([] {
@@ -47,6 +49,8 @@ namespace lfs::core {
     [[nodiscard]] inline std::string_view required_scene_export_extension(const ExportFormat format) {
         switch (format) {
         case ExportFormat::PLY:
+        case ExportFormat::TRIGSBIN:
+        case ExportFormat::ASOG:
         case ExportFormat::SOG:
         case ExportFormat::SPZ:
             return kSceneExporterRegistry[static_cast<std::size_t>(format)].extensions[0];
@@ -77,6 +81,8 @@ namespace lfs::core {
     [[nodiscard]] inline std::string_view scene_export_format_name(const ExportFormat format) {
         switch (format) {
         case ExportFormat::PLY: return "PLY";
+        case ExportFormat::TRIGSBIN: return "TRiGS";
+        case ExportFormat::ASOG: return "ASOG";
         case ExportFormat::SOG: return "SOG";
         case ExportFormat::SPZ: return "SPZ";
         default: return {};

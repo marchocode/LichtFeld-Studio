@@ -1536,7 +1536,7 @@ namespace lfs::training {
     }
 
     // MetricsEvaluator Implementation
-    MetricsEvaluator::MetricsEvaluator(const lfs::core::param::TrainingParameters& params)
+    MetricsEvaluator::MetricsEvaluator(const lfs::core::param::TrainingParameters& params, const bool defer_reporter)
         : _params(params) {
         if (!params.optimization.enable_eval) {
             return;
@@ -1546,13 +1546,19 @@ namespace lfs::training {
         _psnr_metric = std::make_unique<PSNR>(1.0f);
         _ssim_metric = std::make_unique<SSIM>(true); // apply_valid_padding = true
 
-        // Report files go to the output folder; without one, results are only returned.
-        if (!params.dataset.output_path.empty())
-            _reporter = std::make_unique<MetricsReporter>(params.dataset.output_path,
-                                                          params.optimization.calibration_correction);
+        if (!defer_reporter)
+            ensure_reporter();
     }
 
-    void MetricsEvaluator::write_training_config(const lfs::core::param::TrainingParameters& params) const {
+    void MetricsEvaluator::ensure_reporter() {
+        // Report files go to the output folder; without one, results are only returned.
+        if (!_reporter && is_enabled() && !_params.dataset.output_path.empty())
+            _reporter = std::make_unique<MetricsReporter>(_params.dataset.output_path,
+                                                          _params.optimization.calibration_correction);
+    }
+
+    void MetricsEvaluator::write_training_config(const lfs::core::param::TrainingParameters& params) {
+        ensure_reporter();
         if (_reporter)
             _reporter->write_training_config(params);
     }
@@ -1767,7 +1773,8 @@ namespace lfs::training {
         std::vector<float> displacement_lengths;
         std::vector<float> psnr_aligned_values, ssim_aligned_values, lpips_aligned_values;
         size_t saved_images = 0;
-        std::optional<std::pair<int, int>> lpips_preflight_size;
+        std::optional<std::tuple<int, int, bool>> lpips_preflight_key;
+        bool lpips_preflight_cached_ok = false;
         cudaEvent_t lpips_start_event = nullptr;
         cudaEvent_t lpips_stop_event = nullptr;
         double lpips_elapsed_ms = 0.0;
@@ -1783,13 +1790,27 @@ namespace lfs::training {
         std::array<MaskSetScores, lfs::core::param::kEvalPixelSets.size()> set_scores;
         bool mask_sets_scored = false;
 
+        // Start decoding the first reference photograph while LPIPS weights/events initialize.
+        if (val_dataset_size > 0 && image_loader) {
+            const auto* const first = val_dataset->get_camera(0);
+            image_loader->decode_ahead(first->image_path(), evaluation_load_params(*first, _params));
+        }
+
         if (!_lpips_load_attempted && _lpips_weights_preparer) {
             _lpips_load_attempted = true;
             try {
                 if (auto weights = _lpips_weights_preparer()) {
+                    std::size_t lpips_budget = kEvalLpipsActivationBudget;
+                    std::size_t free_vram = 0;
+                    std::size_t total_vram = 0;
+                    if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) {
+                        constexpr std::size_t kMaxEvalLpipsActivationBudget = 1536ULL << 20;
+                        lpips_budget = std::clamp(
+                            free_vram / 4, kEvalLpipsActivationBudget, kMaxEvalLpipsActivationBudget);
+                    }
                     auto loaded = lfs::core::nn::models::Lpips::load(
                         *weights, lfs::core::Device::CUDA, lfs::core::DataType::Float16,
-                        lfs::core::nn::models::InputScaling::Identity, kEvalLpipsActivationBudget);
+                        lfs::core::nn::models::InputScaling::Identity, lpips_budget);
                     if (loaded) {
                         _lpips_metric.emplace(std::move(*loaded));
                     } else {
@@ -1969,23 +1990,27 @@ namespace lfs::training {
                         gt_float.to(lfs::core::Device::CUDA), pixels);
                     const int image_height = static_cast<int>(gt_image.shape()[1]);
                     const int image_width = static_cast<int>(gt_image.shape()[2]);
-                    const std::pair<int, int> image_size{image_height, image_width};
-                    const bool size_changed = !lpips_preflight_size || *lpips_preflight_size != image_size;
-                    lpips_preflight_size = image_size;
-                    const auto required =
-                        _lpips_metric->estimated_peak_bytes(image_height, image_width, pixels.is_valid());
-                    std::size_t free_bytes = 0;
-                    std::size_t total_bytes = 0;
-                    const auto status = cudaMemGetInfo(&free_bytes, &total_bytes);
-                    const bool lpips_preflight_ok = status == cudaSuccess && free_bytes >= required;
-                    if (!lpips_preflight_ok && size_changed) {
-                        const auto shortfall = required > free_bytes ? required - free_bytes : 0;
-                        LOG_WARN("Eval: LPIPS skipped for this image size; tile={} required={} free={} shortfall={} bytes",
-                                 _lpips_metric->tile_size_for(image_height, image_width), required,
-                                 free_bytes, shortfall);
-                    } else if (lpips_preflight_ok && size_changed) {
-                        LOG_DEBUG("Eval: LPIPS preflight passed; tile={} required={} free={} bytes",
-                                  _lpips_metric->tile_size_for(image_height, image_width), required, free_bytes);
+                    const std::tuple<int, int, bool> preflight_key{image_height, image_width, pixels.is_valid()};
+                    const bool size_changed = !lpips_preflight_key || *lpips_preflight_key != preflight_key;
+                    bool lpips_preflight_ok = lpips_preflight_cached_ok;
+                    if (size_changed || !lpips_preflight_ok) {
+                        lpips_preflight_key = preflight_key;
+                        const auto required =
+                            _lpips_metric->estimated_peak_bytes(image_height, image_width, pixels.is_valid());
+                        std::size_t free_bytes = 0;
+                        std::size_t total_bytes = 0;
+                        const auto status = cudaMemGetInfo(&free_bytes, &total_bytes);
+                        lpips_preflight_ok = status == cudaSuccess && free_bytes >= required;
+                        lpips_preflight_cached_ok = lpips_preflight_ok;
+                        if (!lpips_preflight_ok && size_changed) {
+                            const auto shortfall = required > free_bytes ? required - free_bytes : 0;
+                            LOG_WARN("Eval: LPIPS skipped for this image size; tile={} required={} free={} shortfall={} bytes",
+                                     _lpips_metric->tile_size_for(image_height, image_width), required,
+                                     free_bytes, shortfall);
+                        } else if (lpips_preflight_ok && size_changed) {
+                            LOG_DEBUG("Eval: LPIPS preflight passed; tile={} required={} free={} bytes",
+                                      _lpips_metric->tile_size_for(image_height, image_width), required, free_bytes);
+                        }
                     }
                     if (!lpips_preflight_ok)
                         return std::nullopt;
@@ -2015,6 +2040,8 @@ namespace lfs::training {
                         return *value;
                     }
                     if (!value) {
+                        lpips_preflight_key.reset();
+                        lpips_preflight_cached_ok = false;
                         LOG_WARN("Eval: LPIPS failed for camera '{}' ({})", cam->image_name(),
                                  value.error().detail());
                     } else {
@@ -2022,6 +2049,8 @@ namespace lfs::training {
                                  cam->image_name());
                     }
                 } catch (const std::exception& e) {
+                    lpips_preflight_key.reset();
+                    lpips_preflight_cached_ok = false;
                     LOG_WARN("Eval: LPIPS failed for camera '{}' ({})", cam->image_name(), e.what());
                 }
                 return std::nullopt;
@@ -2416,8 +2445,11 @@ namespace lfs::training {
         }
         if (evaluated_images == 0) {
             LOG_WARN("Eval: no images were successfully evaluated at iteration {}", iteration);
-            if (_reporter && source.report_scores)
-                _reporter->write_view_evaluations(result, evaluated_split());
+            if (source.report_scores) {
+                ensure_reporter();
+                if (_reporter)
+                    _reporter->write_view_evaluations(result, evaluated_split());
+            }
             return result;
         }
 
@@ -2436,6 +2468,7 @@ namespace lfs::training {
             .num_gaussians = result.num_gaussians}
             .emit();
 
+        ensure_reporter();
         if (_reporter) {
             _reporter->add_metrics(result);
             _reporter->write_view_evaluations(result, evaluated_split());

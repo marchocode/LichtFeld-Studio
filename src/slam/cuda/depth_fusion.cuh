@@ -49,16 +49,18 @@ namespace lfs::slam {
         int neighbor_indices[8]{};
         // Negative selects the automatic window; zero is an explicit empty list.
         int neighbor_count = -1;
+        bool monocular = false;
     };
 
     struct SurfaceConsolidationParameters {
-        float radius_fraction = .08f;
-        float separation_fraction = .08f;
-        float cell_percentile = .995f;
-        unsigned cell_point_bound = 32;
+        float radius_fraction = .065f;
+        float normal_radius_fraction = .155f;
+        float separation_fraction = .025f;
+        float cell_percentile = .85f;
+        unsigned cell_point_bound = 128;
         bool remove_outliers = true;
-        float minor_mode_share = .25f;
-        float minor_mode_overlap = .75f;
+        float minor_mode_share = .38f;
+        float minor_mode_overlap = .50f;
         float sparse_neighbor_percentile = .02f;
         int sparse_neighbor_cap = 18;
         unsigned free_space_ray_steps = 0;
@@ -66,18 +68,24 @@ namespace lfs::slam {
         bool carve_visibility = true;
         int carve_min_see_through = 3;
         float carve_see_through_ratio = 3.f;
-        float carve_see_through_margin = .15f;
-        float carve_support_band = .045f;
-        float carve_support_band_safety = 2.f;
+        float carve_see_through_margin = .065f;
+        float carve_support_band = .038f;
+        float carve_support_band_safety = 1.65f;
         float carve_max_range_multiple = 8.f;
         float tube_height_fraction = .2f;
-        float carve_grazing_cosine = .3f;
+        float carve_grazing_cosine = .32f;
         int carve_depth_edge_px = 4;
         float carve_depth_edge_relative = .08f;
         bool carve_incidence_margin = true;
         int carve_dense_neighbors = 8;
         float carve_dense_normal_dot = .9f;
+        int carve_dense_override_see_through = 5;
+        float carve_dense_override_ratio = 1.05f;
+        bool carve_photometric = true;
+        int carve_photo_min_contra = 4;
+        float carve_photo_contra_ratio = 1.15f;
         glm::vec3 up_hint{0, 0, 0};
+        bool projective_surfels = false;
     };
 
     struct SurfaceConsolidationDiagnostics {
@@ -150,6 +158,7 @@ namespace lfs::slam {
         void clearContributionCache();
         void setHashMemoryBudgetBytes(size_t bytes) { hash_memory_budget_bytes_ = bytes; }
         size_t hashMemoryBudgetBytes() const { return hash_memory_budget_bytes_; }
+        void setUpHint(glm::vec3 up);
         bool empty() const { return !ready_ || fused_views_ == 0; }
         float voxel_size() const { return voxel_size_; }
         float scene_span() const { return scene_span_; }
@@ -209,6 +218,7 @@ namespace lfs::slam {
         int allocation_attempts_ = 0;
         bool ready_ = false;
         DepthFusionConsistency consistency_;
+        glm::vec3 up_hint_{0, 0, 0};
         std::shared_ptr<DepthFusionContributionCache> contribution_cache_;
         size_t reused_source_views_ = 0, recomputed_source_views_ = 0;
     };

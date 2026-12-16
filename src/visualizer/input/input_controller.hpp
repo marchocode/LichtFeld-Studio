@@ -130,6 +130,8 @@ namespace lfs::vis {
         // Input bindings (customizable hotkeys/mouse)
         input::InputBindings& getBindings() { return bindings_; }
         const input::InputBindings& getBindings() const { return bindings_; }
+        [[nodiscard]] input::Action dragActionForPointer(input::MouseButton button, int modifiers) const;
+        [[nodiscard]] input::Action scrollActionForPointer(int modifiers) const;
         void loadInputProfile(const std::string& name) { bindings_.loadProfile(name); }
         [[nodiscard]] CameraNavigationMode cameraNavigationMode() const { return camera_navigation_mode_; }
         bool setCameraNavigationMode(CameraNavigationMode mode);
@@ -224,6 +226,8 @@ namespace lfs::vis {
         void handleFileDrop(const std::vector<std::string>& paths);
         void onWindowFocusLost();
         bool focusSelection();
+        [[nodiscard]] bool beginFocusPick();
+        [[nodiscard]] bool focusPickPending() const { return focus_pick_pending_; }
         bool frameVisibleNode(Viewport& viewport, const core::Scene& scene, const core::SceneNode& node,
                               const glm::mat4& preview_transform = glm::mat4(1.0f));
         // Moves the active viewport to its home.
@@ -293,6 +297,9 @@ namespace lfs::vis {
         void updateCameraSpeed(bool increase);
         void updateZoomSpeed(bool increase);
         void publishCameraMove(Viewport* target_viewport = nullptr);
+        void setFocusPickPending(bool pending);
+        static void publishFocusDisplayChange();
+        void updateLockedFocusDisplay();
         bool isNearSplitter(double x, double y) const;
         void refreshSplitDividerCache() const;
         int getModifierKeys() const;
@@ -305,7 +312,8 @@ namespace lfs::vis {
         void resetSplitPanelFocus();
         [[nodiscard]] Viewport& activeKeyboardViewport();
         [[nodiscard]] const Viewport& activeKeyboardViewport() const;
-        glm::vec3 unprojectScreenPoint(double x, double y, float fallback_distance = 5.0f) const;
+        glm::vec3 unprojectScreenPoint(double x, double y, float fallback_distance = 5.0f,
+                                       bool use_visible_depth = false) const;
         std::pair<glm::vec3, glm::vec3> computePickRay(double x, double y) const;
         input::ToolMode getCurrentToolMode() const;
         void clearViewportDragState();
@@ -342,6 +350,10 @@ namespace lfs::vis {
         std::shared_ptr<tools::SelectionTool> selection_tool_;
         ToolContext* tool_context_ = nullptr;
         Visualizer* viewer_ = nullptr;
+
+        bool focus_pick_pending_ = false;
+        glm::mat4 last_focus_view_{1.0f};
+        bool focus_pick_consumed_press_ = false;
 
         // Viewport bounds for focus detection
         struct {

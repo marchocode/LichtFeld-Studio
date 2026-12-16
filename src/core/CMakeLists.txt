@@ -46,7 +46,6 @@ set(TENSOR_SOURCES
         tensor/tensor_row_proxy.cpp
         tensor/tensor_nn_ops.cpp
         tensor/pinned_memory_allocator.cpp
-        tensor/tensor_exports.cu
         nn/ops.cpp
         nn/weight_file.cpp
         nn/weight_file_open.cpp
@@ -57,7 +56,8 @@ set(TENSOR_SOURCES
         nn/models/llmdet_decoder.cpp
         nn/models/llmdet.cpp
         nn/models/semantic_mask.cpp
-        nn/models/moge.cpp
+        nn/models/da3.cpp
+        nn/models/anycalib.cpp
         nn/models/sam2.cpp
         nn/models/sam2_video.cpp
         nn/models/lpips.cpp
@@ -147,7 +147,7 @@ target_include_directories(lfs_core
         ${CMAKE_CURRENT_SOURCE_DIR}/tensor  # For internal/ headers
         ${CMAKE_CURRENT_SOURCE_DIR}/nn
 )
-target_include_directories(lfs_core SYSTEM PRIVATE
+target_include_directories(lfs_core SYSTEM PUBLIC
     ${CMAKE_SOURCE_DIR}/external
 )
 

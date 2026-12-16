@@ -24,6 +24,7 @@
 #include "py_animation.hpp"
 #include "py_apriltag.hpp"
 #include "py_cameras.hpp"
+#include "py_capture.hpp"
 #include "py_command.hpp"
 #include "py_diagnostics.hpp"
 #include "py_error.hpp"
@@ -85,11 +86,13 @@
 
 #include "config.h"
 #include "core/checkpoint_format.hpp"
+#include "core/file_extensions.hpp"
 #include "git_version.h"
 #include "input/input_controller.hpp"
 #include "python/runner.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "theme/theme.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/strategies/istrategy.hpp"
 #include "training/trainer.hpp"
@@ -100,6 +103,7 @@
 #include "visualizer/gui/async_task_manager.hpp"
 #include "visualizer/gui/gui_manager.hpp"
 #include "visualizer/gui/panel_registry.hpp"
+#include "visualizer/gui/sequencer_ui_manager.hpp"
 #include "visualizer/gui_capabilities.hpp"
 #include "visualizer/ipc/view_context.hpp"
 #include "visualizer/operator/operator_registry.hpp"
@@ -582,8 +586,17 @@ namespace {
         std::optional<TrainingSnapshot> prev_snapshot_;
     };
 
-    nb::dict build_python_hook_payload(const HookContext& ctx) {
+    nb::dict build_python_hook_payload(const HookContext& ctx, ControlHook hook) {
         nb::dict d;
+        if (hook == ControlHook::PostStep && ctx.trainer) {
+            if (const auto sample = ctx.trainer->currentTemporalSample()) {
+                nb::dict temporal;
+                temporal["frame_index"] = sample->frame_index;
+                temporal["frame_count"] = sample->frame_count;
+                temporal["capture_seconds"] = sample->capture_seconds;
+                d["temporal"] = std::move(temporal);
+            }
+        }
         d["iter"] = ctx.iteration;
         d["iteration"] = ctx.iteration;
         d["loss"] = ctx.loss;
@@ -633,7 +646,7 @@ namespace {
         HookInvocationGuard hook_guard(ctx);
         LOG_DEBUG("Python hook invoke hook={} iter={}", static_cast<int>(hook), ctx.iteration);
         try {
-            auto payload = build_python_hook_payload(ctx);
+            auto payload = build_python_hook_payload(ctx, hook);
             if (hook == ControlHook::TrainingEnd) {
                 switch (ctx.terminal_outcome) {
                 case lfs::training::TrainingOutcome::Completed: payload["terminal_state"] = "completed"; break;
@@ -1833,7 +1846,7 @@ NB_MODULE(lichtfeld, m) {
             }
             auto info = viewer->projectGetInfo();
             return info && info->path.has_value() &&
-                   info->dataset_external_available &&
+                   info->dataset_external_available && info->dataset_embedding_supported &&
                    !info->embedded_dataset_complete;
         },
         "Return whether the active project can embed its external dataset");
@@ -2068,6 +2081,10 @@ NB_MODULE(lichtfeld, m) {
             lfs::python::unwrap(lfs::python::clear_application_scene());
         },
         "Remove all nodes from the scene");
+    m.def("_can_detach_training_motion", []() {
+        const auto* scene = lfs::python::get_scene_manager();
+        return !scene || scene->canDetachTrainingMotion();
+    });
     m.def(
         "switch_to_edit_mode", []() {
             nb::gil_scoped_release release;
@@ -2076,6 +2093,15 @@ NB_MODULE(lichtfeld, m) {
                 [] { lfs::core::events::cmd::SwitchToEditMode{}.emit(); });
         },
         "Switch from training to edit mode");
+
+    m.def("_can_open_capture_frame_as_dataset", [] {
+        const auto* gui = lfs::python::get_gui_manager();
+        return gui && gui->sequencerUI().canOpenCaptureFrameAsDataset();
+    });
+    m.def("_open_capture_frame_as_dataset", [] {
+        auto* gui = lfs::python::get_gui_manager();
+        return gui && gui->sequencerUI().openCaptureFrameAsDataset();
+    });
 
     m.def(
         "load_file",
@@ -2088,7 +2114,7 @@ NB_MODULE(lichtfeld, m) {
            bool stop_training,
            bool discard_changes,
            bool replace,
-           const std::string& images_folder) {
+           const std::string& images_folder, bool temporal_capture, bool preserve_view) {
             nb::gil_scoped_release release;
             lfs::core::events::cmd::LoadFile command{
                 .path = python_utf8_path(path),
@@ -2102,7 +2128,9 @@ NB_MODULE(lichtfeld, m) {
                 .stop_training = stop_training,
                 .discard_changes = discard_changes,
                 .replace = replace,
-                .images_folder = images_folder};
+                .images_folder = images_folder,
+                .temporal_capture = temporal_capture,
+                .preserve_view = preserve_view};
             emit_project_cmd_marshaled(
                 "python.load_file",
                 [command = std::move(command)] { command.emit(); });
@@ -2116,8 +2144,9 @@ NB_MODULE(lichtfeld, m) {
         nb::arg("stop_training") = false,
         nb::arg("discard_changes") = false,
         nb::arg("replace") = false,
-        nb::arg("images_folder") = "",
-        "Load a file (PLY, checkpoint) or dataset into the scene.");
+        nb::arg("images_folder") = "", nb::arg("temporal_capture") = false, nb::arg("preserve_view") = false,
+        "Load a file (PLY, checkpoint) or dataset into the scene. "
+        "preserve_view applies to dataset imports.");
 
     m.def(
         "load_files",
@@ -2328,11 +2357,12 @@ NB_MODULE(lichtfeld, m) {
         "export_scene",
         [](int format, const std::string& path, const std::vector<std::string>& node_names, int sh_degree,
            bool rad_flip_y, bool rad_streamable, int spz_version, bool include_provenance,
-           int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations) {
+           int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations,
+           std::optional<double> output_fps, std::optional<double> motion_tolerance, std::optional<double> opacity_tolerance) {
             if (format >= 9 && format <= 12)
                 throw std::runtime_error("Use prepare_gallery_scene() to prepare a gallery upload.");
             lfs::python::invoke_export(format, path, node_names, sh_degree, rad_flip_y, rad_streamable,
-                                       spz_version, include_provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations);
+                                       spz_version, include_provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, {output_fps, motion_tolerance, opacity_tolerance});
         },
         nb::arg("format"), nb::arg("path"), nb::arg("node_names"), nb::arg("sh_degree"),
         nb::arg("rad_flip_y") = false,
@@ -2346,11 +2376,17 @@ NB_MODULE(lichtfeld, m) {
         nb::arg("chunk_extent") = 16.0f,
         nb::arg("chunk_min_k") = 8,
         nb::arg("kmeans_iterations") = 10,
-        "Export scene nodes to file or directory. Format: 0=PLY, 1=SOG, 2=SPZ, 3=HTML, 4=USD, 5=USDZ NuRec, 6=RAD, 7=COLMAP, 8=SSOG, 13=GLB. "
+        nb::arg("output_fps") = nb::none(),
+        nb::arg("motion_tolerance") = nb::none(),
+        nb::arg("opacity_tolerance") = nb::none(),
+        "Export scene nodes to file or directory. Format: 0=PLY, 1=SOG, 2=SPZ, 3=HTML, 4=USD, 5=USDZ NuRec, 6=RAD, 7=COLMAP, 8=SSOG, 13=GLB, 14=TRiGS, 15=ASOG. "
         "For SSOG, path names a .ssog bundle or directory; lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k and kmeans_iterations control its LODs and chunks. "
         "spz_version is 3 (legacy gzip) or 4 (zstd, default) and is only used for SPZ. "
         "include_provenance (default true) writes a full provenance stamp into the format metadata slot; when false, a minimal build stamp is still embedded. "
-        "Ignored for COLMAP and SPZ v3.");
+        "Ignored for COLMAP and SPZ v3. "
+        "output_fps supplies a frame rate for temporal ASOG or TRiGS export when absent from the source. "
+        "motion_tolerance sets the maximum sampled position error in scene units. "
+        "opacity_tolerance accepts the maximum per-Gaussian alpha error from a cutoff change for ASOG or PLY.");
 
     m.def(
         "save_config_file",
@@ -2747,14 +2783,19 @@ NB_MODULE(lichtfeld, m) {
         "Request cancellation. Returns true only when a running job accepted the request.");
 
     m.def(
-        "remove_node", [](const std::string& name, bool keep_children) {
-            if (auto* scene = get_scene_internal()) {
-                if (const auto* node = scene->getNode(name)) {
-                    lfs::core::events::cmd::RemoveNodeById{.node_id = node->id, .keep_children = keep_children}.emit();
-                    return;
+        "remove_node", [](std::string name, bool keep_children) {
+            if (lfs::event::DetachedScope::active())
+                return;
+            nb::gil_scoped_release release;
+            emit_project_cmd_marshaled("python.remove_node", [name = std::move(name), keep_children] {
+                if (auto* scene = get_scene_internal()) {
+                    if (const auto* node = scene->getNode(name)) {
+                        lfs::core::events::cmd::RemoveNodeById{.node_id = node->id, .keep_children = keep_children}.emit();
+                        return;
+                    }
                 }
-            }
-            lfs::core::events::cmd::RemovePLY{.name = name, .keep_children = keep_children}.emit();
+                lfs::core::events::cmd::RemovePLY{.name = name, .keep_children = keep_children}.emit();
+            });
         },
         nb::arg("name"), nb::arg("keep_children") = false, "Remove a scene node by name");
 
@@ -2992,6 +3033,15 @@ NB_MODULE(lichtfeld, m) {
             return std::nullopt;
         },
         nb::arg("name"), "Get original source path for a node if available");
+
+    m.def(
+        "get_colmap_export_info", []() -> std::optional<std::tuple<std::string, std::string>> {
+            const auto* sm = lfs::python::get_scene_manager();
+            if (const auto source = sm ? sm->getColmapExportSource() : std::nullopt)
+                return std::make_tuple(source->from_scene ? std::string{} : lfs::core::path_to_utf8(source->folder), source->binary ? "bin" : "txt");
+            return std::nullopt;
+        },
+        "Get the source sparse folder and COLMAP extension, or None when unavailable. The folder is empty for in-memory SLAM.");
 
     m.def(
         "get_colmap_sparse_source_path", []() -> std::optional<std::string> {
@@ -3709,6 +3759,9 @@ NB_MODULE(lichtfeld, m) {
     auto slam_module = m.def_submodule("slam", "Native calibrated camera tracking");
     lfs::python::register_slam(slam_module);
 
+    auto capture_module = m.def_submodule("capture", "Unified capture source, range, and SAM 2 range masking");
+    lfs::python::register_capture(capture_module);
+
     // Scene submodule
     auto scene_module = m.def_submodule("scene", "Scene graph API");
     lfs::python::register_splat_data(scene_module);
@@ -3903,6 +3956,19 @@ NB_MODULE(lichtfeld, m) {
         },
         nb::arg("path"),
         "Open a dataset or file in the application");
+
+    m.def("sample_training_preview_pose", []() {
+        auto* trainer = g_active_hook_snapshot.has_value() ? g_current_trainer : nullptr;
+        const auto frame = trainer ? trainer->currentTemporalSample() : std::nullopt;
+        if (!frame)
+            throw std::runtime_error("A temporal training hook is required to sample the preview pose");
+        auto& strategy = trainer->get_strategy_mutable();
+        auto* temporal = dynamic_cast<lfs::training::ITemporalTrainingStrategy*>(&strategy);
+        if (!temporal || !temporal->temporal_motion())
+            throw std::runtime_error("The trainer has no temporal motion");
+        auto pose = temporal->temporal_motion()->preview_pose(strategy.get_model(), frame->capture_seconds, trainer->trainingStream());
+        return std::make_tuple(lfs::python::PyTensor(std::move(pose.means)), lfs::python::PyTensor(std::move(pose.rotations)),
+                               lfs::python::PyTensor(std::move(pose.logits))); }, "Sample positions, rotations and opacity logits for the current temporal training hook.");
 
     // Get scene function - works in both headless (during hooks) and GUI mode
     m.def(
@@ -4324,6 +4390,50 @@ Example:
         },
         nb::arg("path"), nb::arg("images_path") = nb::none(),
         "Detect dataset information from a directory path; images_path replaces the detected images folder");
+    m.def(
+        "_probe_temporal_capture",
+        [](const std::string& path) -> std::optional<nb::dict> {
+            using Capture = lfs::Result<std::vector<lfs::training::TemporalCaptureFrame>>;
+            auto manifest = python_utf8_path(path);
+            const auto frames = [&]() -> std::optional<Capture> {
+                nb::gil_scoped_release release;
+                if (lfs::io::safe_is_directory(manifest)) {
+                    auto source = lfs::vis::gui::SequencerUIManager::datasetCaptureManifest(manifest);
+                    if (!source)
+                        return std::nullopt;
+                    manifest = std::move(*source);
+                } else if (!lfs::core::has_extension(manifest, ".json") ||
+                           !lfs::io::safe_is_regular_file(manifest)) {
+                    return std::nullopt;
+                }
+                return lfs::training::read_temporal_capture(manifest, manifest.parent_path());
+            }();
+            if (!frames)
+                return std::nullopt;
+            if (!*frames) {
+                if (lfs::training::is_synchronized_colmap_capture_manifest(manifest))
+                    throw nb::value_error(lfs::format_for_developer(frames->error()).c_str());
+                return std::nullopt;
+            }
+
+            nb::dict summary;
+            summary["manifest"] = lfs::core::path_to_utf8(manifest);
+            summary["frame_count"] = (*frames)->size();
+            summary["first_seconds"] = (*frames)->front().seconds;
+            summary["last_seconds"] = (*frames)->back().seconds;
+            return summary;
+        },
+        nb::arg("path"));
+
+    m.def(
+        "_has_temporal_capture_manifest",
+        [](const std::string& path) {
+            const auto directory = python_utf8_path(path);
+            nb::gil_scoped_release release;
+            return lfs::vis::gui::SequencerUIManager::datasetCaptureManifest(directory).has_value();
+        },
+        nb::arg("path"));
+
     m.def(
         "is_dataset_path",
         [](const std::string& path) {

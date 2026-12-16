@@ -146,8 +146,19 @@ def _restore_stored_session_if_needed(then_start=False):
     return True
 
 
-DEPTH_LOSS_MODE_VALUES = ("ssi", "ssi-disparity", "ssi-depth")
+DEPTH_LOSS_MODE_VALUES = ("ssi", "ssi-disparity", "ssi-depth", "metric")
 DEFAULT_DEPTH_LOSS_MODE = "ssi"
+TRAINING_PROFILE_VALUES = ("sfm", "lidar")
+DEFAULT_TRAINING_PROFILE = "sfm"
+
+
+def _training_profile_or_default(profile):
+    value = str(profile or "").strip().lower()
+    if value in ("lidar", "lidar-flat", "lidar_flat", "tersus"):
+        return "lidar"
+    if value in ("sfm", "default", "standard", ""):
+        return "sfm"
+    return DEFAULT_TRAINING_PROFILE
 
 
 def _depth_loss_mode_or_default(mode):
@@ -298,6 +309,7 @@ class TrainingPanel(Panel):
         self._psnr_tick_mid = ""
         self._psnr_tick_min = ""
         self._last_language_generation = -1
+        self._last_scene_generation = -1
         self._reactive_binding = PanelStateBinding()
         self._param_subscriptions = []
         self._params_subscription_generation = 0
@@ -391,6 +403,8 @@ class TrainingPanel(Panel):
             "label_no_params", lambda: tr("training_panel.parameters_unavailable")
         )
         model.bind_func("label_reset", lambda: tr("training_panel.reset"))
+        model.bind_func("label_open_capture_frame", lambda: tr("training_panel.open_capture_frame"))
+        model.bind_func("show_open_capture_frame", lf._can_open_capture_frame_as_dataset)
         model.bind_func(
             "label_start_training", lambda: tr("training_panel.start_training")
         )
@@ -401,6 +415,7 @@ class TrainingPanel(Panel):
         model.bind_func(
             "label_switch_edit", lambda: tr("training_panel.switch_edit_mode")
         )
+        model.bind_func("label_temporal_edit_unavailable", lambda: tr("training_panel.temporal_edit_unavailable"))
         model.bind_func("label_status_completed", lambda: tr("status.complete"))
         model.bind_func("label_status_stopped", lambda: tr("status.stopped"))
         model.bind_func("label_status_error", lambda: tr("status.error"))
@@ -414,6 +429,18 @@ class TrainingPanel(Panel):
         )
         model.bind_func(
             "label_project_saved", lambda: tr("training_panel.project_saved")
+        )
+        model.bind_func(
+            "label_training_profile",
+            lambda: tr_fallback("training_params.training_profile", "Profile:"),
+        )
+        model.bind_func(
+            "label_training_profile_sfm",
+            lambda: tr_fallback("training.options.training_profile.sfm", "SfM"),
+        )
+        model.bind_func(
+            "label_training_profile_lidar",
+            lambda: tr_fallback("training.options.training_profile.lidar", "LiDAR"),
         )
         model.bind_func("label_strategy", lambda: tr("training_params.strategy"))
         model.bind_func(
@@ -440,6 +467,10 @@ class TrainingPanel(Panel):
         model.bind_func(
             "label_depth_loss_ssi_depth",
             lambda: tr("training.options.depth_loss.ssi_depth"),
+        )
+        model.bind_func(
+            "label_depth_loss_metric",
+            lambda: tr_fallback("training.options.depth_loss.metric", "Metric (meters)"),
         )
         model.bind_func(
             "label_ppisp_sidecar_path",
@@ -481,6 +512,9 @@ class TrainingPanel(Panel):
             "label_resize_factor", lambda: tr("training.dataset.resize_factor")
         )
         model.bind_func("label_max_width", lambda: tr("training.dataset.max_width"))
+        model.bind_func(
+            "label_dataloader_seed", lambda: tr("training.dataset.dataloader_seed")
+        )
         model.bind_func("label_cpu_cache", lambda: tr("training.dataset.cpu_cache"))
         model.bind_func(
             "label_use_16bit_color", lambda: tr("training.dataset.use_16bit_color")
@@ -524,7 +558,7 @@ class TrainingPanel(Panel):
         )
         model.bind_func("steps_scaling_lock_icon", self._step_scaling_lock_icon)
         model.bind_func(
-            "steps_scaling_lock_selected", lambda: self._auto_scale_steps_locked
+            "steps_scaling_lock_selected", self._step_scaling_auto_effective
         )
 
         def _btn_start():
@@ -581,6 +615,8 @@ class TrainingPanel(Panel):
             return False
 
         mask_mode = params.mask_mode.value
+        bg_mode = getattr(params, "bg_mode", None)
+        bg_mode_value = getattr(bg_mode, "value", bg_mode)
         conditions = {
             "dep_mask_mode": mask_mode != 0,
             "dep_mask_segment": mask_mode in (1, 3),
@@ -602,6 +638,7 @@ class TrainingPanel(Panel):
             "dep_eval_mask": params.enable_eval and bool(params.eval_mask),
             "dep_eval_mask_splat": params.enable_eval and params.eval_mask.startswith("splat:"),
             "dep_eval_green_infill": _green_infill_option_visible(params),
+            "dep_bg_skysphere": bg_mode_value == 4,
         }
         return bool(conditions.get(str(condition_id), True))
 
@@ -657,6 +694,11 @@ class TrainingPanel(Panel):
                 and p() is not None
                 and p().has_params()
             ),
+        )
+
+        model.bind_func(
+            "can_detach_motion",
+            lambda: _state() not in ("completed", "stopped") or lf._can_detach_training_motion(),
         )
 
         def _show_ctrl_ready():
@@ -762,6 +804,10 @@ class TrainingPanel(Panel):
         model.bind_func(
             "dep_bg_image",
             lambda: p() is not None and p().has_params() and p().bg_mode.value == 2,
+        )
+        model.bind_func(
+            "dep_bg_skysphere",
+            lambda: p() is not None and p().has_params() and p().bg_mode.value == 4,
         )
         model.bind_func(
             "has_bg_clear",
@@ -889,7 +935,7 @@ class TrainingPanel(Panel):
         model.bind_func("adv_disabled", _params_edit_locked)
         model.bind_func(
             "step_scaling_params_locked",
-            lambda: self._auto_scale_steps_locked,
+            self._step_scaling_auto_effective,
         )
         model.bind_func(
             "gut_disabled",
@@ -925,6 +971,15 @@ class TrainingPanel(Panel):
             )
 
     def _bind_select_props(self, model, p, d):
+        model.bind(
+            "training_profile",
+            lambda: (
+                _training_profile_or_default(getattr(p(), "training_profile", DEFAULT_TRAINING_PROFILE))
+                if p() and p().has_params()
+                else DEFAULT_TRAINING_PROFILE
+            ),
+            lambda v: self._set_training_profile(v),
+        )
         model.bind(
             "strategy",
             lambda: p().strategy if p() and p().has_params() else "mcmc",
@@ -1030,6 +1085,22 @@ class TrainingPanel(Panel):
 
         model.bind("max_width_str", max_width_getter, max_width_setter)
 
+        self._text_bufs["dataloader_seed_str"] = None
+
+        def dataloader_seed_getter():
+            if self._text_bufs["dataloader_seed_str"] is None:
+                self._text_bufs["dataloader_seed_str"] = (
+                    str(getattr(d(), "dataloader_seed", 42))
+                    if d() and d().has_params()
+                    else "42"
+                )
+            return self._text_bufs["dataloader_seed_str"]
+
+        def dataloader_seed_setter(v):
+            self._text_bufs["dataloader_seed_str"] = str(v)
+
+        model.bind("dataloader_seed_str", dataloader_seed_getter, dataloader_seed_setter)
+
         self._text_bufs["test_every_str"] = None
 
         def test_every_getter():
@@ -1110,6 +1181,13 @@ class TrainingPanel(Panel):
         if key == "max_width_str":
             return f"{d.max_width:,}" if d and d.has_params() else ""
 
+        if key == "dataloader_seed_str":
+            return (
+                str(getattr(d, "dataloader_seed", 42))
+                if d and d.has_params()
+                else "42"
+            )
+
         if key == "eval_mask_spec_str":
             return p.eval_mask if p and p.has_params() else ""
 
@@ -1141,6 +1219,8 @@ class TrainingPanel(Panel):
                 self._set_ppisp_activation_step(buf_val)
             elif prop == "max_width":
                 self._set_max_width(buf_val)
+            elif prop == "dataloader_seed":
+                self._set_dataloader_seed(buf_val)
             elif prop == "eval_mask_spec":
                 self._set_eval_mask_spec(buf_val)
             elif prop == "test_every":
@@ -1174,12 +1254,14 @@ class TrainingPanel(Panel):
         else:
             self._mark_text_buf_dirty(key)
 
-    def _sync_text_bufs(self, changed=None):
-        preserve_active = changed is not None
+    def _sync_text_bufs(self, changed=None, preserve_active=None):
+        if preserve_active is None:
+            preserve_active = changed is not None
         strategy_changed = changed is not None and "optimization.strategy" in changed
         manual_fields = {
             "ppisp_activation_step_str": "optimization.ppisp_controller_activation_step",
             "max_width_str": "dataset.max_width",
+            "dataloader_seed_str": "dataset.dataloader_seed",
             "test_every_str": "dataset.test_every",
             "eval_mask_spec_str": "optimization.eval_mask",
             "new_step_str": None,
@@ -1479,8 +1561,17 @@ class TrainingPanel(Panel):
             "toggle_step_scaling_lock", self._on_step_scaling_lock_toggle
         )
 
+    def _step_scaling_auto_effective(self):
+        params = lf.optimization_params()
+        return self._auto_scale_steps_locked and not (
+            params
+            and params.has_params()
+            and getattr(params, "temporal_training", False)
+            and getattr(params, "temporal_auto_manual", False)
+        )
+
     def _step_scaling_lock_tooltip(self):
-        if self._auto_scale_steps_locked:
+        if self._step_scaling_auto_effective():
             return tr_fallback(
                 "training.tooltip.step_scaling_locked",
                 "Auto-scales relevant training parameters.",
@@ -1491,7 +1582,7 @@ class TrainingPanel(Panel):
         )
 
     def _step_scaling_lock_icon(self):
-        state = "locked" if self._auto_scale_steps_locked else "unlocked"
+        state = "locked" if self._step_scaling_auto_effective() else "unlocked"
         return f"../icon/scene/{state}.png"
 
     def on_mount(self, doc):
@@ -1697,6 +1788,12 @@ class TrainingPanel(Panel):
                 binding.publish()
             self._handle.dirty_all()
             self._sync_section_states()
+            dirty = True
+        scene_generation = RuntimeState.scene_generation.value
+        if scene_generation != self._last_scene_generation:
+            self._last_scene_generation = scene_generation
+            self._sync_text_bufs(None, True)
+            self._handle.dirty_all()
             dirty = True
         session = _training_session_state()
         session_key = (
@@ -2119,6 +2216,21 @@ class TrainingPanel(Panel):
             also_scored.add(pixel_set)
         self._set_eval_report(sets[0], also_scored)
 
+    def _set_training_profile(self, val_str):
+        if not self._can_edit_configuration():
+            return
+        params = lf.optimization_params()
+        if not params or not params.has_params():
+            return
+        value = _training_profile_or_default(val_str)
+        if value == _training_profile_or_default(getattr(params, "training_profile", DEFAULT_TRAINING_PROFILE)):
+            return
+        if hasattr(params, "apply_training_profile"):
+            params.apply_training_profile(value)
+        else:
+            params.training_profile = value
+        self._refresh_strategy_values()
+
     def _set_depth_loss_mode(self, val_str):
         params = lf.optimization_params()
         if not params or not params.has_params():
@@ -2239,7 +2351,7 @@ class TrainingPanel(Panel):
         if (RuntimeState.training_state.value == "paused"
                 and val <= RuntimeState.iteration.value):
             return False
-        if not self._auto_scale_steps_locked:
+        if not self._step_scaling_auto_effective():
             params.iterations = val
             return True
 
@@ -2251,7 +2363,8 @@ class TrainingPanel(Panel):
         if self._handle:
             self._sync_text_bufs()
             self._handle.dirty_all()
-        self._auto_scale_user_override = True
+        if not params.temporal_training:
+            self._auto_scale_user_override = True
         return True
 
     def _set_ppisp_activation_step(self, val_str):
@@ -2287,6 +2400,19 @@ class TrainingPanel(Panel):
             val = int(_parse_num(str(val_str), int))
             if val >= 0:
                 d.max_width = val
+                return True
+        except (ValueError, TypeError, RuntimeError):
+            return False
+        return False
+
+    def _set_dataloader_seed(self, val_str):
+        d = lf.dataset_params()
+        if not d or not d.has_params():
+            return False
+        try:
+            val = int(_parse_num(str(val_str), int))
+            if 0 <= val <= 2147483647:
+                d.dataloader_seed = val
                 return True
         except (ValueError, TypeError, RuntimeError):
             return False
@@ -2601,7 +2727,7 @@ class TrainingPanel(Panel):
         self._commit_bg_color_text_key(BG_COLOR_HEX_KEY)
 
     def _on_step_scaling_lock_toggle(self, *_args):
-        self._set_auto_scale_steps_locked(not self._auto_scale_steps_locked)
+        self._set_auto_scale_steps_locked(not self._step_scaling_auto_effective())
 
     def _apply_num_step(self, prop, direction):
         binding = self._pv_binding_by_prop.get(prop)
@@ -2628,6 +2754,16 @@ class TrainingPanel(Panel):
             self._text_bufs["max_width_str"] = f"{new_val:,}"
             if self._handle:
                 self._handle.dirty("max_width_str")
+        elif prop == "dataloader_seed":
+            d = lf.dataset_params()
+            if not d or not d.has_params():
+                return
+            current = int(getattr(d, "dataloader_seed", 42))
+            new_val = max(0, min(2147483647, current + direction))
+            d.dataloader_seed = new_val
+            self._text_bufs["dataloader_seed_str"] = str(new_val)
+            if self._handle:
+                self._handle.dirty("dataloader_seed_str")
         elif prop == "test_every":
             d = lf.dataset_params()
             if not d or not d.has_params():
@@ -2739,6 +2875,13 @@ class TrainingPanel(Panel):
 
         if action == "start":
             self._action_start()
+        elif action == "open_capture_frame":
+            if not lf._open_capture_frame_as_dataset():
+                lf.ui.message_dialog(
+                    tr("status.error"),
+                    tr("training_panel.open_capture_frame_unavailable"),
+                    style="error",
+                )
         elif action == "pause":
             lf.pause_training()
         elif action == "resume":
@@ -2752,6 +2895,9 @@ class TrainingPanel(Panel):
             self._action_reset()
         elif action == "clear":
             lf.new_project()
+            if self._handle:
+                self._sync_text_bufs()
+                self._handle.dirty_all()
         elif action == "switch_edit":
             session = _training_session_state()
             if session.get("hydrated") and session.get("available"):
@@ -3157,34 +3303,72 @@ class TrainingPanel(Panel):
         except (AttributeError, TypeError, ValueError):
             return 0
 
+    @staticmethod
+    def _temporal_auto_key(params, scene):
+        return params.strategy, scene.camera_list_generation, scene.camera_training_generation
+
     def _try_auto_scale_steps(self, params):
         self._sync_auto_scale_markers()
-        if not self._auto_scale_steps_locked or self._auto_scale_user_override:
+        if not self._auto_scale_steps_locked:
             return False
-        camera_count = self._auto_scale_camera_count(params)
-        if camera_count == 0 or camera_count == self._auto_scaled_for_cameras:
+        if params.temporal_training:
+            if params.temporal_auto_manual:
+                return False
+        elif self._auto_scale_user_override:
+            return False
+        if params.temporal_training:
+            scene = lf.get_scene()
+            if scene is None:
+                return False
+            key = self._temporal_auto_key(params, scene)
+            if key == self._auto_scaled_for_cameras:
+                return False
+            camera_count = scene.active_camera_count
+        else:
+            camera_count = self._auto_scale_camera_count(params)
+            key = camera_count
+            if key == self._auto_scaled_for_cameras:
+                return False
+        if camera_count == 0:
             return False
         params.auto_scale_steps(camera_count)
-        self._auto_scaled_for_cameras = camera_count
+        self._auto_scaled_for_cameras = key
         return True
 
     def _set_auto_scale_steps_locked(self, locked):
         locked = bool(locked)
-        if self._auto_scale_steps_locked == locked:
-            return
         camera_count = 0
+        params = None
+        scene = None
+        temporal_manual = False
         if locked:
             params = lf.optimization_params()
             if params and params.has_params():
-                camera_count = self._auto_scale_camera_count(params)
+                temporal_manual = params.temporal_training and params.temporal_auto_manual
+        if self._auto_scale_steps_locked == locked and not temporal_manual:
+            return
+        if locked:
+            if params and params.has_params():
+                if params.temporal_training:
+                    scene = lf.get_scene()
+                    camera_count = max(0, int(scene.active_camera_count)) if scene is not None else 0
+                else:
+                    camera_count = self._auto_scale_camera_count(params)
                 if camera_count:
                     try:
-                        params.auto_scale_steps(camera_count)
+                        if temporal_manual:
+                            params.auto_scale_steps(camera_count, resume_manual=True)
+                        else:
+                            params.auto_scale_steps(camera_count)
                     except ValueError as error:
                         lf.ui.message_dialog(tr("status.error"), str(error), style="error")
                         return
             self._sync_auto_scale_markers()
-            self._auto_scaled_for_cameras = camera_count
+            self._auto_scaled_for_cameras = (
+                self._temporal_auto_key(params, scene)
+                if camera_count and params and params.temporal_training
+                else camera_count
+            )
             self._auto_scale_user_override = False
 
         self._auto_scale_steps_locked = locked

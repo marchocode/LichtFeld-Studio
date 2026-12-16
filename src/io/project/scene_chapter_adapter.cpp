@@ -242,6 +242,7 @@ namespace lfs::io::project {
             result.split =
                 camera.split() == lfs::core::CameraSplit::Train ? "train" : "eval";
             result.sfm_observation_count = camera.sfm_observation_count();
+            result.capture_seconds = camera.capture_seconds();
             return result;
         }
 
@@ -255,6 +256,13 @@ namespace lfs::io::project {
                     "A scene payload binding is invalid.",
                     "Payload binding has a null UUID, invalid fourcc, or empty source kind",
                     node.uuid);
+            }
+            if (binding.fourcc == "SEQR" &&
+                (training_model || node.type != lfs::core::NodeType::SPLAT ||
+                 node.payload_diverged || binding.source_kind != "ply_sequence_frame" || binding.reference_uuid)) {
+                return fail<void>(lfs::ErrorCode::FailedPrecondition,
+                                  "A streamed PLY frame has an invalid sequence binding.",
+                                  "Only unedited PLY sequence splats can use an SEQR binding", node.uuid);
             }
             if (binding.source_kind == "rad") {
                 if (binding.fourcc != "REFS" || !binding.reference_uuid ||
@@ -491,6 +499,7 @@ namespace lfs::io::project {
             camera->set_image_dimensions(value.image_width, value.image_height);
             camera->set_has_alpha(value.has_alpha);
             camera->set_has_image(value.has_image);
+            camera->set_capture_seconds(value.capture_seconds);
             camera->set_split(value.split == "train" ? lfs::core::CameraSplit::Train
                                                      : lfs::core::CameraSplit::Eval);
             if (value.sfm_observation_count > 0) {
@@ -747,6 +756,7 @@ namespace lfs::io::project {
                 if (payload_units_only && !keep.contains(record.uuid)) {
                     continue;
                 }
+                const bool streamed_frame = record.payload && record.payload->fourcc == "SEQR";
                 lfs::core::Scene::RestoreNodeDesc desc{
                     .uuid = record.uuid,
                     .type = *type,
@@ -761,7 +771,7 @@ namespace lfs::io::project {
                     .point_cloud_source = record.point_cloud_source,
                     .payload_hydration =
                         is_geometry
-                            ? (defer_geometry_payloads
+                            ? (defer_geometry_payloads || streamed_frame
                                    ? lfs::core::PayloadHydrationState::Unloaded
                                    : lfs::core::PayloadHydrationState::Loaded)
                             : lfs::core::PayloadHydrationState::NotApplicable,
@@ -875,7 +885,7 @@ namespace lfs::io::project {
                         desc.camera->set_mask_path(std::move(path->path), record.camera->mask_asset_uuid, std::move(path->owner));
                     }
                 }
-                if (defer_geometry_payloads && is_geometry) {
+                if ((defer_geometry_payloads && is_geometry) || streamed_frame) {
                     staged.push_back(StagedNode{record, std::move(desc)});
                     continue;
                 }

@@ -71,6 +71,7 @@ namespace lfs::training {
         fused_adam.mrnf_fold = fused_extra_gradients.mrnf_fold;
         fused_adam.mrnf_noise = fused_extra_gradients.mrnf_noise;
         fused_adam.reg_rendered_only = fused_extra_gradients.reg_rendered_only;
+        fused_adam.value_only_geometry_grad = fused_extra_gradients.value_only_geometry_grad;
         fused_adam.beta1 = optimizer_fused.beta1;
         fused_adam.beta2 = optimizer_fused.beta2;
         fused_adam.eps = optimizer_fused.eps;
@@ -80,13 +81,43 @@ namespace lfs::training {
         fused_adam.erank_reg_weight = fused_extra_gradients.erank_reg_weight;
         fused_adam.dc_reg_weight = fused_extra_gradients.dc_reg_weight;
         fused_adam.sh_rest_reg_weight = fused_extra_gradients.sh_rest_reg_weight;
+        fused_adam.sh_rest_band_weighted = fused_extra_gradients.sh_rest_band_weighted;
         fused_adam.vis_opacity_entropy_reg_weight = fused_extra_gradients.vis_opacity_entropy_reg_weight;
         fused_adam.sky_nullspace_reg_weight = fused_extra_gradients.sky_nullspace_reg_weight;
+        if (fused_extra_gradients.sky_nullspace_exclude_mask != nullptr &&
+            fused_extra_gradients.sky_nullspace_exclude_mask_n > 0) {
+            fused_adam.sky_nullspace_exclude_mask = fused_extra_gradients.sky_nullspace_exclude_mask;
+            fused_adam.sky_nullspace_exclude_mask_n = fused_extra_gradients.sky_nullspace_exclude_mask_n;
+        }
+        if (fused_extra_gradients.sky_fg_render_mask != nullptr &&
+            fused_extra_gradients.sky_mask_w > 0 && fused_extra_gradients.sky_mask_h > 0) {
+            fused_adam.sky_fg_render_mask = fused_extra_gradients.sky_fg_render_mask;
+            fused_adam.sky_fg_bwd_mask = fused_extra_gradients.sky_fg_bwd_mask;
+            fused_adam.sky_mask_w = fused_extra_gradients.sky_mask_w;
+            fused_adam.sky_mask_h = fused_extra_gradients.sky_mask_h;
+        }
+        if (fused_extra_gradients.splat_zone_flags != nullptr &&
+            fused_extra_gradients.splat_zone_flags_n > 0 && optimizer_fused.means.n_primitives > 0) {
+            fused_adam.splat_zone_flags = fused_extra_gradients.splat_zone_flags;
+            fused_adam.splat_zone_flags_n = std::min(
+                fused_extra_gradients.splat_zone_flags_n, optimizer_fused.means.n_primitives);
+        }
         fused_adam.sky_sh_coeffs = fused_extra_gradients.sky_sh_coeffs;
         fused_adam.sky_sh_degree = fused_extra_gradients.sky_sh_degree;
         fused_adam.sky_up_x = fused_extra_gradients.sky_up_x;
         fused_adam.sky_up_y = fused_extra_gradients.sky_up_y;
         fused_adam.sky_up_z = fused_extra_gradients.sky_up_z;
+        fused_adam.sky_cap_center_x = fused_extra_gradients.sky_cap_center_x;
+        fused_adam.sky_cap_center_y = fused_extra_gradients.sky_cap_center_y;
+        fused_adam.sky_cap_center_z = fused_extra_gradients.sky_cap_center_z;
+        fused_adam.sky_cap_radius = fused_extra_gradients.sky_cap_radius;
+        if (fused_extra_gradients.sky_render_alpha != nullptr &&
+            fused_extra_gradients.sky_render_alpha_w > 0 &&
+            fused_extra_gradients.sky_render_alpha_h > 0) {
+            fused_adam.sky_render_alpha = fused_extra_gradients.sky_render_alpha;
+            fused_adam.sky_render_alpha_w = fused_extra_gradients.sky_render_alpha_w;
+            fused_adam.sky_render_alpha_h = fused_extra_gradients.sky_render_alpha_h;
+        }
         fused_adam.flatten_reg_weight = fused_extra_gradients.flatten_reg_weight;
         fused_adam.opacity_reg_weight = fused_extra_gradients.opacity_reg_weight;
         fused_adam.scale_reg_loss_out = fused_extra_gradients.scale_reg_loss_out;
@@ -436,7 +467,8 @@ namespace lfs::training {
         bool render_normal,
         bool render_depth,
         float dilation_scale,
-        bool update_screen_share) {
+        bool update_screen_share,
+        const GsplatTemporalSample* temporal) {
         // Get camera parameters
         const int full_width = viewpoint_camera.image_width();
         const int full_height = viewpoint_camera.image_height();
@@ -453,10 +485,10 @@ namespace lfs::training {
         const float cy_adjusted = cy - static_cast<float>(tile_y_offset);
 
         // Get Gaussian parameters
-        auto& means = gaussian_model.means();
-        auto& raw_opacities = gaussian_model.opacity_raw();
-        auto& raw_scales = gaussian_model.scaling_raw();
-        auto& raw_rotations = gaussian_model.rotation_raw();
+        const auto& canonical_means = gaussian_model.means();
+        const auto& canonical_opacities = gaussian_model.opacity_raw();
+        const auto& raw_scales = gaussian_model.scaling_raw();
+        const auto& canonical_rotations = gaussian_model.rotation_raw();
         auto& sh0 = gaussian_model.sh0();
         auto& shN = gaussian_model.shN();
 
@@ -472,7 +504,7 @@ namespace lfs::training {
         const float* w2c_ptr = viewpoint_camera.world_view_transform_ptr();
         const float* cam_position_ptr = viewpoint_camera.cam_position_ptr();
 
-        const int n_primitives = checked_dim_to_int(means.shape()[0], "n_primitives");
+        const int n_primitives = checked_dim_to_int(canonical_means.shape()[0], "n_primitives");
         if (n_primitives == 0) {
             return std::unexpected(lfs::make_error(lfs::ErrorInit{
                 .code = lfs::ErrorCode::InvalidArgument,
@@ -509,7 +541,14 @@ namespace lfs::training {
         // during the previous Trainer's shutdown.
         const cudaStream_t raster_stream = lfs::core::getCurrentCUDAStream()
                                                ? lfs::core::getCurrentCUDAStream()
-                                               : means.stream();
+                                               : canonical_means.stream();
+        const auto deformed = temporal
+                                  ? temporal_forward_pose(canonical_means, canonical_rotations, canonical_opacities,
+                                                          *temporal, raster_stream)
+                                  : TemporalRasterTensors{};
+        const auto& means = temporal ? deformed.means : canonical_means;
+        const auto& raw_rotations = temporal ? deformed.rotations : canonical_rotations;
+        const auto& raw_opacities = temporal ? deformed.logits : canonical_opacities;
 
         // Reallocate when either the shape or owning stream changes. Calling
         // Tensor::set_stream on a cache backed by a destroyed stream would try
@@ -727,6 +766,10 @@ namespace lfs::training {
         ctx.raw_rotations = raw_rotations;
         ctx.raw_opacities = raw_opacities;
         ctx.shN = shN;
+        if (temporal) {
+            ctx.temporal = *temporal;
+            ctx.canonical = {canonical_means, canonical_rotations, canonical_opacities};
+        }
 
         // Store camera pointers directly (tensors are managed by camera, already contiguous)
         ctx.w2c_ptr = w2c_ptr;
@@ -765,7 +808,8 @@ namespace lfs::training {
         const core::Tensor& grad_depth,
         const core::Tensor& grad_normal,
         const bool defer_optimizer_step,
-        const FastGSColorVarianceLoss& color_variance) {
+        const FastGSColorVarianceLoss& color_variance,
+        TemporalRasterTensors* temporal_gradient_scratch) {
 
         if (grad_image.ndim() != 3 || grad_image.shape()[0] != 3) {
             throw std::runtime_error("FastGS backward expects a [3, H, W] image gradient");
@@ -898,19 +942,26 @@ namespace lfs::training {
         std::array<core::Tensor*, 6> captured_gradients{};
         size_t captured_count = 0;
         const cudaStream_t backward_stream = ctx.forward_ctx.stream;
-        if (defer_optimizer_step && optimizer.geom_last_step_mutable().is_valid()) {
+        const bool deferred = defer_optimizer_step || ctx.temporal.has_value();
+        if (ctx.temporal && !ctx.temporal->gradient.is_valid())
+            throw std::invalid_argument("FastGS temporal backward requires a motion gradient");
+        TemporalRasterTensors local_deformed_grad;
+        auto& deformed_grad = ctx.temporal && temporal_gradient_scratch ? *temporal_gradient_scratch : local_deformed_grad;
+        if (deferred && optimizer.geom_last_step_mutable().is_valid()) {
             // The deferred dense step updates every row; settle lazy rotation/sh0
             // coast first and restart tracking from the next fused step.
             fast_rasterize_flush_lazy_adam(gaussian_model, optimizer, iteration - 1,
                                            fused_extra_gradients.dc_reg_weight,
-                                           fused_extra_gradients.sh_rest_reg_weight, stream);
+                                           fused_extra_gradients.sh_rest_reg_weight, stream,
+                                           fused_extra_gradients.sh_rest_band_weighted);
             optimizer.geom_last_step_mutable() = {};
         }
-        const auto optimizer_fused = defer_optimizer_step ? FastGSFusedAdamState{} : optimizer.prepare_fastgs_fused_adam(iteration, stream);
+        const auto optimizer_fused = deferred ? FastGSFusedAdamState{} : optimizer.prepare_fastgs_fused_adam(iteration, stream);
         auto fused_adam = make_fastgs_fused_adam_settings(optimizer_fused, fused_extra_gradients);
-        if (defer_optimizer_step) {
-            auto capture = [&](auto& param, ParamType type, const core::Tensor& value, int attributes) {
-                auto& grad = optimizer.get_grad(type);
+        fused_adam.sky_mask_x_offset = ctx.tile_x_offset;
+        fused_adam.sky_mask_y_offset = ctx.tile_y_offset;
+        if (deferred) {
+            auto capture = [&](auto& param, const core::Tensor& value, int attributes, core::Tensor& grad) {
                 captured_gradients[captured_count++] = &grad;
                 param.gradient_out = grad.ptr<float>();
                 param.param = const_cast<float*>(value.ptr<float>());
@@ -918,11 +969,30 @@ namespace lfs::training {
                 param.n_elements = static_cast<int>(grad.numel());
                 param.n_attributes = attributes;
             };
-            capture(fused_adam.means, ParamType::Means, ctx.means, 3);
-            capture(fused_adam.scaling, ParamType::Scaling, ctx.raw_scales, 3);
-            capture(fused_adam.rotation, ParamType::Rotation, ctx.raw_rotations, 4);
-            capture(fused_adam.opacity, ParamType::Opacity, ctx.raw_opacities, 1);
-            capture(fused_adam.sh0, ParamType::Sh0, gaussian_model.sh0(), 3);
+            if (ctx.temporal) {
+                const bool shape_matches =
+                    deformed_grad.means.is_valid() &&
+                    deformed_grad.means.shape() == ctx.means.shape() &&
+                    deformed_grad.rotations.shape() == ctx.raw_rotations.shape() &&
+                    deformed_grad.logits.shape() == ctx.raw_opacities.shape();
+                if (!temporal_gradient_scratch || !shape_matches) {
+                    // Standalone callers get fresh per-call staging buffers; synchronized
+                    // batch callers accumulate posed gradients across all views/tiles and
+                    // apply the FP64 temporal chain rule once at batch commit.
+                    const core::CUDAStreamGuard guard(backward_stream);
+                    deformed_grad = {core::Tensor::zeros_like(ctx.means),
+                                     core::Tensor::zeros_like(ctx.raw_rotations),
+                                     core::Tensor::zeros_like(ctx.raw_opacities)};
+                }
+            }
+            capture(fused_adam.means, ctx.means, 3,
+                    ctx.temporal ? deformed_grad.means : optimizer.get_grad(ParamType::Means));
+            capture(fused_adam.scaling, ctx.raw_scales, 3, optimizer.get_grad(ParamType::Scaling));
+            capture(fused_adam.rotation, ctx.raw_rotations, 4,
+                    ctx.temporal ? deformed_grad.rotations : optimizer.get_grad(ParamType::Rotation));
+            capture(fused_adam.opacity, ctx.raw_opacities, 1,
+                    ctx.temporal ? deformed_grad.logits : optimizer.get_grad(ParamType::Opacity));
+            capture(fused_adam.sh0, gaussian_model.sh0(), 3, optimizer.get_grad(ParamType::Sh0));
             if (ctx.active_sh_bases > 1) {
                 // SH values may be packed; capture uses only the swizzled Float32 gradient.
                 auto& grad = optimizer.get_grad(ParamType::ShN);
@@ -938,7 +1008,7 @@ namespace lfs::training {
             throw std::runtime_error("FastGS fused Adam state is not available");
         }
         fused_adam.ray_depth_far_limit = ctx.far_plane;
-        if (defer_optimizer_step)
+        if (deferred && !ctx.temporal)
             optimizer.set_ray_depth_view(ctx.cam_position_ptr, ctx.far_plane);
 
         fast_lfs::rasterization::DepthCoherenceLoss depth_coherence;
@@ -946,18 +1016,72 @@ namespace lfs::training {
             fused_extra_gradients.depth_coherence_reg_weight < 0.0f) {
             throw std::runtime_error("Depth coherence weight must be finite and nonnegative");
         }
-        if (fused_extra_gradients.depth_coherence_reg_weight > 0.0f) {
-            if (!ctx.depth.is_valid() || ctx.depth.numel() < static_cast<size_t>(H) * static_cast<size_t>(W)) {
+        if (!std::isfinite(fused_extra_gradients.lidar_solid_weight) ||
+            fused_extra_gradients.lidar_solid_weight < 0.0f) {
+            throw std::runtime_error("LiDAR solid opacity weight must be finite and nonnegative");
+        }
+        if (!std::isfinite(fused_extra_gradients.lidar_band_weight) ||
+            fused_extra_gradients.lidar_band_weight < 0.0f) {
+            throw std::runtime_error("LiDAR band opacity weight must be finite and nonnegative");
+        }
+        if (!std::isfinite(fused_extra_gradients.lidar_band_conic_scale) ||
+            fused_extra_gradients.lidar_band_conic_scale < 0.0f) {
+            throw std::runtime_error("LiDAR band conic scale must be finite and nonnegative");
+        }
+        const bool want_depth_coherence = fused_extra_gradients.depth_coherence_reg_weight > 0.0f;
+        const bool want_lidar_los =
+            fused_extra_gradients.lidar_los_weight > 0.0f && fused_extra_gradients.lidar_depth_map != nullptr;
+        const bool want_lidar_solid =
+            fused_extra_gradients.lidar_solid_weight > 0.0f && fused_extra_gradients.lidar_solid_depth_map != nullptr;
+        const bool want_lidar_band =
+            fused_extra_gradients.lidar_band_weight > 0.0f && fused_extra_gradients.lidar_band_depth_map != nullptr;
+        if (want_depth_coherence || want_lidar_los || want_lidar_solid || want_lidar_band) {
+            if (want_depth_coherence &&
+                (!ctx.depth.is_valid() || ctx.depth.numel() < static_cast<size_t>(H) * static_cast<size_t>(W))) {
                 throw std::runtime_error("Depth coherence requires forward render_depth=true");
             }
-            core::pin_operands({&grad_image, &ctx.depth, &ctx.alpha});
-            depth_coherence.depth_map = ctx.depth.ptr<float>();
+            if (ctx.depth.is_valid()) {
+                core::pin_operands({&grad_image, &ctx.depth, &ctx.alpha});
+                depth_coherence.depth_map = ctx.depth.ptr<float>();
+            } else {
+                core::pin_operands({&grad_image, &ctx.alpha});
+            }
             depth_coherence.weight = fused_extra_gradients.depth_coherence_reg_weight;
+            depth_coherence.lidar_depth_map = fused_extra_gradients.lidar_depth_map;
+            depth_coherence.lidar_los_weight = fused_extra_gradients.lidar_los_weight;
+            depth_coherence.lidar_solid_depth_map = fused_extra_gradients.lidar_solid_depth_map;
+            depth_coherence.lidar_solid_weight = fused_extra_gradients.lidar_solid_weight;
+            depth_coherence.lidar_band_depth_map = fused_extra_gradients.lidar_band_depth_map;
+            depth_coherence.lidar_band_weight = fused_extra_gradients.lidar_band_weight;
+            depth_coherence.lidar_band_conic_scale = fused_extra_gradients.lidar_band_conic_scale;
+            depth_coherence.valid_pixel_mask = fused_extra_gradients.valid_pixel_mask;
+            depth_coherence.lidar_solid_band_mask = fused_extra_gradients.lidar_solid_band_mask;
+            depth_coherence.lidar_solid_band_mask_n = fused_extra_gradients.lidar_solid_band_mask_n;
+            depth_coherence.sky_carve_cap_center = {
+                fused_extra_gradients.sky_carve_cap_center_x,
+                fused_extra_gradients.sky_carve_cap_center_y,
+                fused_extra_gradients.sky_carve_cap_center_z};
+            depth_coherence.sky_carve_cap_radius = fused_extra_gradients.sky_carve_cap_radius;
+            depth_coherence.sfm_sky_vote_fg = fused_extra_gradients.sfm_sky_vote_fg;
+            depth_coherence.sfm_sky_vote_sky = fused_extra_gradients.sfm_sky_vote_sky;
+            depth_coherence.sfm_sky_vote_n = fused_extra_gradients.sfm_sky_vote_n;
+            depth_coherence.lidar_depth_is_radial = fused_extra_gradients.lidar_depth_is_radial;
+            depth_coherence.lidar_ray_fx = fused_extra_gradients.lidar_ray_fx;
+            depth_coherence.lidar_ray_fy = fused_extra_gradients.lidar_ray_fy;
+            depth_coherence.lidar_ray_cx = fused_extra_gradients.lidar_ray_cx;
+            depth_coherence.lidar_ray_cy = fused_extra_gradients.lidar_ray_cy;
         }
 
         const auto shN = backward_shN_bind(gaussian_model, ctx);
+        // MRNF accumulates coverage over the synchronized views, but its entropy
+        // gradient must see only the footprint of the view being differentiated.
+        core::Tensor view_coverage;
+        if (ctx.temporal && densification_rows.weight && fused_extra_gradients.vis_opacity_entropy_reg_weight > 0.0f) {
+            const core::CUDAStreamGuard guard(backward_stream);
+            view_coverage = core::Tensor::zeros({static_cast<size_t>(n_primitives)}, core::Device::CUDA);
+        }
         auto backward_result = fast_lfs::rasterization::backward_raw(
-            densification_rows.weight,
+            view_coverage.is_valid() ? view_coverage.ptr<float>() : densification_rows.weight,
             densification_rows.error,
             use_pixel_error_densification ? error_map_2d.ptr<float>() : nullptr,
             grad_image.ptr<float>(),
@@ -1005,7 +1129,20 @@ namespace lfs::training {
         if (!backward_result.success) {
             throw std::runtime_error(std::string("Backward failed: ") + backward_result.error_message);
         }
-        if (fused_adam.enabled && !defer_optimizer_step) {
+        if (view_coverage.is_valid()) {
+            const core::CUDAStreamGuard guard(backward_stream);
+            gaussian_model._densification_info.slice(0, 0, 1).squeeze(0).slice(0, 0, n_primitives).add_(view_coverage);
+        }
+        if (ctx.temporal && !temporal_gradient_scratch) {
+            auto& means_grad = optimizer.get_grad(ParamType::Means);
+            auto& rotation_grad = optimizer.get_grad(ParamType::Rotation);
+            auto& opacity_grad = optimizer.get_grad(ParamType::Opacity);
+            accumulate_temporal_gradients(ctx.canonical, *ctx.temporal,
+                                          {deformed_grad.means.ptr<float>(), deformed_grad.rotations.ptr<float>(),
+                                           deformed_grad.logits.ptr<float>()},
+                                          means_grad, rotation_grad, opacity_grad, backward_stream);
+        }
+        if (fused_adam.enabled && !deferred) {
             optimizer.commit_fastgs_fused_adam(iteration);
         }
     }
@@ -1074,7 +1211,8 @@ namespace lfs::training {
         const int iteration,
         const float dc_reg_weight,
         const float sh_rest_reg_weight,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const bool sh_rest_band_weighted) {
         if (iteration <= 0 || gaussian_model.size() <= 0)
             return;
         auto& lazy_step = optimizer.lazy_last_step_mutable();
@@ -1092,6 +1230,7 @@ namespace lfs::training {
         FastGSFusedExtraGradients extra;
         extra.dc_reg_weight = dc_reg_weight;
         extra.sh_rest_reg_weight = sh_rest_reg_weight;
+        extra.sh_rest_band_weighted = sh_rest_band_weighted;
         const auto fused_adam = make_fastgs_fused_adam_settings(optimizer_fused, extra);
 
         const int active_deg = gaussian_model.get_active_sh_degree();

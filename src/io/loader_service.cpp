@@ -10,6 +10,7 @@
 #include "core/splat_data.hpp"
 #include "io/error.hpp"
 #include "io/formats/rad.hpp"
+#include "io/loaders/animated_splat_loader.hpp"
 #include "io/loaders/blender_loader.hpp"
 #include "io/loaders/checkpoint_loader.hpp"
 #include "io/loaders/colmap_loader.hpp"
@@ -34,6 +35,7 @@ namespace lfs::io {
 
         // Register default loaders
         registry_->registerLoader(std::make_unique<PLYLoader>());
+        registry_->registerLoader(std::make_unique<AnimatedSplatLoader>());
         registry_->registerLoader(std::make_unique<SogLoader>());
         registry_->registerLoader(std::make_unique<SsogLoader>());
         registry_->registerLoader(std::make_unique<SpzLoader>());
@@ -168,6 +170,9 @@ namespace lfs::io {
                 migrated.refresh_deleted_count();
             }
             auto lod_tree = std::move(model.lod_tree);
+            migrated.temporal_rows = std::move(model.temporal_rows);
+            migrated.temporal_time_range = model.temporal_time_range;
+            migrated.playback_timeline = std::move(model.playback_timeline);
             model = std::move(migrated);
             model.lod_tree = std::move(lod_tree);
             model.set_tensor_allocator(allocator);
@@ -192,8 +197,12 @@ namespace lfs::io {
             return make_error(ErrorCode::PATH_NOT_FOUND, "", path);
         }
 
-        // Find appropriate loader
-        auto* loader = registry_->findLoader(path);
+        // An explicitly timed COLMAP capture keeps its selected calibration
+        // even if the directory also contains files from another dataset loader.
+        std::optional<ColmapLoader> timed_colmap;
+        auto* loader = options.colmap_timed_observations.empty()
+                           ? registry_->findLoader(path)
+                           : static_cast<IDataLoader*>(&timed_colmap.emplace());
         if (!loader) {
             // Build user-friendly error message
             const bool is_directory = lfs::core::native_fs::is_directory(path, ec);

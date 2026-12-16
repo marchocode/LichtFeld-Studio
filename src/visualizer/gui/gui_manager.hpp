@@ -33,6 +33,7 @@
 #include "gui/ui_context.hpp"
 #include "gui/utils/drag_drop_native.hpp"
 #include "rendering/passes/vulkan_viewport_pass.hpp"
+#include "rendering/rendering_manager.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/gui/video_widget_interface.hpp"
 #include <bitset>
@@ -54,6 +55,10 @@
 #include <vulkan/vulkan.h>
 
 struct SDL_Cursor;
+
+namespace lfs::vis::op {
+    class ModelAlignmentTest;
+}
 
 namespace lfs::vis {
     class OrthographicZoomTest;
@@ -110,6 +115,11 @@ namespace lfs::vis {
 
         class LFS_VIS_API GuiManager {
         public:
+            bool recordOffscreenViewport(VulkanContext& context, const VulkanContext::Frame& frame,
+                                         ViewportInteropService& interop, RenderingManager::VulkanMeshFrame mesh,
+                                         const RenderSettings& settings, const glm::mat4& view,
+                                         std::uint32_t render_scale);
+            void releaseOffscreenViewportScratch(std::size_t frame_slot);
             void beginImportRenderCheck();
             void endImportRenderCheck();
             std::optional<std::string> pollImportRenderCheck(const core::Uuid& provisional_node);
@@ -165,6 +175,8 @@ namespace lfs::vis {
             [[nodiscard]] bool isSequencerVisible() const { return !ui_hidden_ && panel_layout_.isShowSequencer(); }
             void focusMainPanelTab(std::string panel_id) { revealPanel(panel_id); }
             void activateBottomDockTab(const std::string& id) { revealPanel(id, PanelSpace::BottomDock); }
+            void setBottomDockCollapsed(bool collapsed);
+            void setBottomDockHeight(float height, int animate_ms = 0);
             [[nodiscard]] GlobalContextMenu& globalContextMenu() { return *global_context_menu_; }
 
             // State queries
@@ -240,9 +252,8 @@ namespace lfs::vis {
             [[nodiscard]] std::optional<double> secondsUntilTooltipReveal() const;
             [[nodiscard]] bool isStartupVisible() const { return startup_overlay_.isVisible(); }
             void dismissStartupOverlay() { startup_overlay_.dismiss(); }
-            [[nodiscard]] bool isStartupBlockingInput() const {
-                return startup_overlay_.blocksUnderlayInput();
-            }
+            [[nodiscard]] bool isStartupBlockingInput() const;
+            [[nodiscard]] bool isStartupLoadPending() const;
             void setStartupPluginLoadState(bool started, bool active, float progress,
                                            const std::string& stage);
             // Rebuild static @tr: RML content after a runtime language switch.
@@ -272,6 +283,7 @@ namespace lfs::vis {
             std::string import_render_error_;
             std::unique_ptr<VulkanImportErrorScope> import_error_capture_;
             friend class lfs::vis::WindowInputDispatchTest;
+            friend class lfs::vis::op::ModelAlignmentTest;
             friend class lfs::vis::SidebarInputDispatchTest;
             friend class lfs::vis::SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
             friend class lfs::vis::VisualizerImplResetTest_RecoveryDeclineKeepsSidecarSuppressesRepeatAndExplicitSaveDeletesIt_Test;
@@ -302,6 +314,8 @@ namespace lfs::vis {
             friend class lfs::vis::VisualizerImplResetTest_RecoverLegacyScratchThenSaveAsRemovesLegacyFile_Test;
             [[nodiscard]] bool isPositionOverRightPanelResizeEdge(double x, double y) const;
             friend class lfs::vis::OrthographicZoomTest;
+            void bindViewportScene(VulkanViewportPassParams& params, RenderingManager& rendering,
+                                   std::size_t frame_slot, bool export_locked) const;
             [[nodiscard]] VulkanViewportPassParams buildVulkanViewportParams(VkExtent2D extent,
                                                                              std::size_t frame_slot) const;
             void recordVulkanViewport(VkCommandBuffer command_buffer,
@@ -550,6 +564,8 @@ namespace lfs::vis {
             float last_ui_layout_scene_ratio_ = -1.0f;
             float last_ui_layout_python_console_w_ = -1.0f;
             float last_ui_layout_bottom_dock_h_ = -1.0f;
+            bool last_ui_layout_extend_left_ = false;
+            bool last_ui_layout_extend_right_ = false;
             float last_ui_layout_left_dock_w_ = -1.0f;
             bool last_ui_layout_left_collapsed_ = false;
             bool last_ui_layout_right_rendered_ = false;
@@ -575,6 +591,7 @@ namespace lfs::vis {
             bool right_panel_resize_edge_was_hovered_ = false;
             // Axis widget hover in the last drawn frame (see GizmoManager::viewportGizmoHover).
             int drawn_viewport_gizmo_hover_ = -1;
+            bool drawn_pointer_in_viewport_ = false;
             bool bottom_dock_pointer_live_capture_ = false;
             bool left_dock_pointer_live_capture_ = false;
             bool dock_resize_interaction_active_ = false;

@@ -301,6 +301,8 @@ class PanelOption(enum.Enum):
 
     HIDE_HEADER = 2
 
+    FILL_VIEWPORT = 16
+
 class PollDependency(enum.Enum):
     NONE = 0
 
@@ -481,6 +483,17 @@ def set_bottom_dock_active_tab(panel_id: str) -> None:
 
 def is_bottom_dock_collapsed() -> bool:
     """Return whether the bottom dock is collapsed."""
+
+def set_bottom_dock_collapsed(collapsed: bool) -> None:
+    """Collapse or expand the bottom dock."""
+
+def get_bottom_dock_height() -> float:
+    """Get the bottom dock height in logical pixels."""
+
+def set_bottom_dock_height(height: float, animate_ms: int = 0) -> None:
+    """
+    Set the bottom dock height in logical pixels, optionally animating over animate_ms milliseconds.
+    """
 
 def activate_bottom_dock_tab(panel_id: str) -> None:
     """Activate a bottom-dock panel and reopen the dock if it is collapsed."""
@@ -956,6 +969,23 @@ def invoke_hooks(panel: str, section: str, prepend: bool = False) -> None:
 
 def hook(panel: str, section: str, position: str = 'append') -> object:
     """Decorator to register a UI hook for a panel section"""
+
+def add_tick_callback(callback: object) -> None:
+    """Register a callback invoked once per GUI frame on the UI thread."""
+
+def remove_tick_callback(callback: object) -> None:
+    """Unregister a per-frame UI tick callback."""
+
+def on_tick(callback: object) -> object:
+    """Decorator to register a per-frame UI tick callback."""
+
+def add_key_handler(callback: object) -> None:
+    """
+    Register a UI key press handler (logical_key, physical_key, mods, repeat) -> bool.
+    """
+
+def remove_key_handler(callback: object) -> None:
+    """Unregister a UI key press handler."""
 
 class MenuLocation(enum.Enum):
     FILE = 0
@@ -2084,6 +2114,16 @@ def save_spz_file_dialog(default_name: str = 'export') -> str:
     Open a save file dialog for SPZ files. Returns empty string if cancelled.
     """
 
+def save_asog_file_dialog(default_name: str = 'export') -> str:
+    """
+    Open a save file dialog for an ASOG file. Returns empty string if cancelled.
+    """
+
+def save_trigsbin_file_dialog(default_name: str = 'export') -> str:
+    """
+    Open a save file dialog for a TRiGS file. Returns empty string if cancelled.
+    """
+
 def save_glb_file_dialog(default_name: str = 'export') -> str:
     """
     Open a save file dialog for GLB (SPZ glTF) files. Returns empty string if cancelled.
@@ -2129,6 +2169,11 @@ def open_slam_capture_file_dialog() -> str:
     Open a file dialog to select a video or MCAP SLAM capture. Returns empty string if cancelled.
     """
 
+def open_slam_capture_files_dialog() -> list[str]:
+    """
+    Open a multi-file dialog to select one or more videos or an MCAP SLAM capture. Returns empty list if cancelled.
+    """
+
 def open_new_project_file_dialog(start_dir: str = '') -> str:
     """
     Open a file dialog to select a splat file, video (.mp4, .insv, .osv), or .mcap capture.
@@ -2167,15 +2212,23 @@ class Key(enum.Enum):
 
     END = 520
 
+    B = 547
+
+    E = 550
+
     F = 551
 
     I = 554
 
     M = 558
 
+    O = 560
+
     R = 563
 
     T = 565
+
+    X = 569
 
     _1 = 537
 
@@ -2357,11 +2410,34 @@ def set_selection_mode(mode: str, mark_session_dirty: bool = True) -> None:
 def execute_mirror(axis: str) -> None:
     """Execute mirror on axis (x, y, z)"""
 
-def go_to_camera_view(cam_uid: int) -> None:
-    """Go to camera view by UID"""
+def go_to_camera_view(cam_uid: int, view_index: int = -1) -> None:
+    """Go to camera view by UID and optional split view index"""
 
-def open_camera_preview(cam_uid: int) -> None:
-    """Open the image preview panel for a camera UID"""
+def open_camera_preview(cam_uid: int, view_index: int = -1) -> None:
+    """
+    Open the image preview panel for a camera UID and optional split view index
+    """
+
+def get_camera_view_label(cam_uid: int, view_index: int = -1) -> str:
+    """
+    Return the display label for a split camera view (empty if the camera does not split).
+    """
+
+def get_camera_view_dimensions(cam_uid: int, view_index: int = -1, undistort: bool = False) -> tuple[int, int]:
+    """
+    Return the undistorted output (width, height) for a camera view, or (0, 0) if raw.
+    """
+
+def get_gt_comparison_views() -> list[tuple[int, str]]:
+    """
+    Get available split pinhole views (index, label) for the current GT comparison camera.
+    """
+
+def get_gt_comparison_view_index() -> int:
+    """Get the active split view index for GT comparison."""
+
+def set_gt_comparison_view_index(view_index: int) -> None:
+    """Switch the active split pinhole view in GT comparison."""
 
 def toggle_gt_comparison() -> None:
     """Toggle ground-truth comparison split view"""
@@ -2446,6 +2522,9 @@ class ModelAlignmentState:
     def can_swap_roles(self) -> bool: ...
 
     @property
+    def has_pairs(self) -> bool: ...
+
+    @property
     def can_delete_pair(self) -> bool: ...
 
     @property
@@ -2453,6 +2532,12 @@ class ModelAlignmentState:
 
 def get_model_alignment_state() -> ModelAlignmentState:
     """Current model alignment controls with named fields"""
+
+def get_model_alignment_pairs() -> list[tuple[int, bool]]:
+    """Get alignment pair numbers and whether both endpoints are placed"""
+
+def select_model_alignment_pair(number: int) -> None:
+    """Select a numbered alignment pair"""
 
 def swap_model_alignment_roles() -> None:
     """Swap reference and moving model before picking points"""
@@ -2677,6 +2762,11 @@ def section_header(text: str) -> None:
 
 def set_sequencer_visible(visible: bool) -> None:
     """Set sequencer panel visibility"""
+
+def show_sequencer_export() -> bool:
+    """
+    Open the sequencer and its video export dialog; returns false when video export is unavailable
+    """
 
 def is_drag_hovering() -> bool:
     """Check if files are being dragged over the window"""
@@ -3198,6 +3288,14 @@ def get_mcp_access_token() -> str:
 
 def set_mcp_preferences(enabled: bool, expose_network: bool, port: int, request_logging: bool = False) -> bool:
     """Persist and immediately apply MCP HTTP server preferences"""
+
+def is_temporal_splat_export_blocked(format: int, names: Sequence[str], output_fps: float | None = None, opacity_tolerance: float | None = None) -> bool:
+    """Check the native export policy for the selected splat nodes"""
+
+def temporal_splat_export_error(format: int, names: Sequence[str], output_fps: float | None = None, opacity_tolerance: float | None = None) -> str:
+    """
+    Return the native export rejection reason, or an empty string when allowed.
+    """
 
 def get_vr_state() -> dict:
     """

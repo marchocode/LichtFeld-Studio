@@ -3,12 +3,14 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "input/input_controller.hpp"
+#include "core/camera_views.hpp"
 #include "core/collision.hpp"
 #include "core/editor_context.hpp"
 #include "core/error_bus.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
+#include "core/parameter_manager.hpp"
 #include "core/path_utils.hpp"
 #include "core/slam_capture_path.hpp"
 #include "core/source_site.hpp"
@@ -36,6 +38,7 @@
 #include "operator/operator_registry.hpp"
 #include "operator/ops/model_alignment_ops.hpp"
 #include "python/python_runtime.hpp"
+#include "python/runner.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "rendering/viewport_request_builder.hpp"
@@ -45,6 +48,7 @@
 #include "tools/selection_tool.hpp"
 #include "tools/tool_base.hpp"
 #include "tools/unified_tool_registry.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "training/training_manager.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/gui/panel_registry.hpp"
@@ -183,7 +187,8 @@ namespace lfs::vis {
                   modal_id == op::to_string(op::BuiltinOp::ScaleDistancePickPoint)) &&
                  isAlignModalAction(action)) ||
                 (modal_id == op::to_string(op::BuiltinOp::ModelAlignment) &&
-                 (action == input::Action::UNDO || action == input::Action::REDO)) ||
+                 (action == input::Action::UNDO || action == input::Action::REDO ||
+                  action == input::Action::ALIGN_PREVIOUS_PAIR || action == input::Action::ALIGN_NEXT_PAIR)) ||
                 (modal_id == op::to_string(op::BuiltinOp::ModelAlignment) &&
                  op::ModelAlignmentOperator::blocksSceneAction(action));
             if (!accepted) {
@@ -492,7 +497,7 @@ namespace lfs::vis {
         });
 
         dataset_load_completed_handler_id_ = state::DatasetLoadCompleted::when([this](const auto& e) {
-            if (e.success) {
+            if (e.success && !e.preserve_view) {
                 resetViewportToHome(viewport_, viewport_);
                 publishCameraMove();
             }
@@ -526,6 +531,7 @@ namespace lfs::vis {
             }
         });
         scene_cleared_handler_id_ = state::SceneCleared::when([this](const auto&) {
+            setFocusPickPending(false);
             suspendGamepadNavigation();
             clearViewportDragState();
             clearWasdMomentumViewport();
@@ -534,6 +540,7 @@ namespace lfs::vis {
             resetSplitPanelFocus();
         });
         scene_loaded_handler_id_ = state::SceneLoaded::when([this](const auto&) {
+            setFocusPickPending(false);
             suspendGamepadNavigation();
             clearViewportDragState();
             clearWasdMomentumViewport();
@@ -876,6 +883,8 @@ namespace lfs::vis {
     }
 
     void InputController::onWindowFocusLost() {
+        setFocusPickPending(false);
+        focus_pick_consumed_press_ = false;
         pauseGamepadNavigation();
         if (current_cursor_ != CursorType::Default) {
             SDL_SetCursor(SDL_GetDefaultCursor());
@@ -977,15 +986,53 @@ namespace lfs::vis {
 
         constexpr float SPLITTER_HIT_HALF_WIDTH = 12.0f;
         const float content_left = viewport_bounds_.x + content_bounds.x;
-        const float content_top = viewport_bounds_.y + content_bounds.y;
         return x >= content_left &&
                x < content_left + content_bounds.width &&
-               y >= content_top &&
-               y < content_top + content_bounds.height &&
+               y >= viewport_bounds_.y &&
+               y < viewport_bounds_.y + viewport_bounds_.height &&
                std::abs(x - *cached_split_divider_screen_x_) < SPLITTER_HIT_HALF_WIDTH;
     }
 
+    namespace {
+        bool canPickFocusPoint(const bool vr_viewing) {
+            const auto* const rendering = services().renderingOrNull();
+            const auto* const scene = services().sceneOrNull();
+            return !vr_viewing && !op::operators().hasModalOperator() &&
+                   rendering && scene &&
+                   RenderingManager::viewportDepthOfFieldActive(rendering->getSettings(), scene);
+        }
+    } // namespace
+
+    void InputController::setFocusPickPending(const bool pending) {
+        if (std::exchange(focus_pick_pending_, pending) != pending)
+            publishFocusDisplayChange();
+    }
+
+    void InputController::publishFocusDisplayChange() {
+        auto& generation = app_store().viewport_focus_generation;
+        generation.set(generation.get() + 1);
+    }
+
+    void InputController::updateLockedFocusDisplay() {
+        const auto view = viewport_.getViewMatrix();
+        if (std::exchange(last_focus_view_, view) == view)
+            return;
+        if (const auto* rendering = services().renderingOrNull()) {
+            const auto settings = rendering->getSettings();
+            if (settings.focus_point_locked &&
+                RenderingManager::viewportDepthOfFieldActive(settings, services().sceneOrNull()))
+                publishFocusDisplayChange();
+        }
+    }
+
     // Core handlers
+    bool InputController::beginFocusPick() {
+        setFocusPickPending(canPickFocusPoint(vr_viewing_));
+        if (focus_pick_pending_)
+            services().renderingOrNull()->markDirty(DirtyFlag::OVERLAY, FrameReason::Overlay);
+        return focus_pick_pending_;
+    }
+
     void InputController::handleMouseButton(int button, int action, double x, double y) {
         if (vr_viewing_)
             return;
@@ -1012,6 +1059,36 @@ namespace lfs::vis {
                  button, action, x, y, static_cast<int>(drag_mode_));
         auto* gui = services().guiOrNull();
         const bool is_left_button = button == static_cast<int>(input::AppMouseButton::LEFT);
+        if (is_left_button && action == input::ACTION_RELEASE && std::exchange(focus_pick_consumed_press_, false))
+            return;
+        if (focus_pick_pending_ && is_left_button && action == input::ACTION_PRESS &&
+            input_router_ && input_router_->pointerTarget(x, y) == input::InputTarget::Viewport &&
+            isInViewport(x, y) && canPickFocusPoint(vr_viewing_)) {
+            auto* const rendering = services().renderingOrNull();
+            auto* const scene = services().sceneOrNull();
+            focus_pick_consumed_press_ = true;
+            auto point = scene->hasVisibleSplatModelForRendering()
+                             ? unprojectScreenPoint(x, y, std::numeric_limits<float>::quiet_NaN(), true)
+                             : glm::vec3(Viewport::INVALID_WORLD_POS);
+            if (rendering->hasVulkanMeshItems()) {
+                const auto [origin, direction] = computePickRay(x, y);
+                if (const auto mesh = scene->pickMeshPointByRay(origin, direction);
+                    mesh && (!Viewport::isValidWorldPosition(point) ||
+                             glm::distance(origin, *mesh) < glm::distance(origin, point))) {
+                    point = *mesh;
+                }
+            }
+            if (Viewport::isValidWorldPosition(point)) {
+                auto settings = rendering->getSettings();
+                settings.focus_point_locked = true;
+                settings.focus_point = point;
+                rendering->updateSettings(settings, DirtyFlag::OVERLAY);
+                setFocusPickPending(false);
+                if (viewer_)
+                    viewer_->projectMarkSessionChapterCommitted("VIEW");
+            }
+            return;
+        }
         // A left release ends a value drag wherever the hidden pointer is.
         if (action == input::ACTION_RELEASE && is_left_button)
             endValueDrag();
@@ -1211,7 +1288,7 @@ namespace lfs::vis {
         const auto double_click_action = is_general_double_click
                                              ? bindings_.getActionForMouseButton(tool_mode, mouse_btn, mods, true)
                                              : input::Action::NONE;
-        const auto drag_action = bindings_.getActionForDrag(tool_mode, mouse_btn, mods, held_keys_);
+        const auto drag_action = dragActionForPointer(mouse_btn, mods);
         const auto single_click_action = bindings_.getActionForMouseButton(tool_mode, mouse_btn, mods, false);
         auto bound_action = double_click_action;
         if (bound_action == input::Action::NONE) {
@@ -1972,7 +2049,7 @@ namespace lfs::vis {
         }
 
         const int mods = getModifierKeys();
-        const input::Action scroll_action = bindings_.getActionForScroll(getCurrentToolMode(), mods, held_keys_);
+        const input::Action scroll_action = scrollActionForPointer(mods);
         if (selection_tool_ && selection_tool_->isEnabled()) {
             if (scroll_action == input::Action::DEPTH_ADJUST_FAR &&
                 selection_tool_->isDepthFilterEnabled()) {
@@ -2073,6 +2150,12 @@ namespace lfs::vis {
         if (physical_key == input::KEY_LEFT_ALT || physical_key == input::KEY_RIGHT_ALT) {
             key_alt_pressed_ = (action != input::ACTION_RELEASE);
         }
+        if (action == input::ACTION_PRESS && logical_key == input::KEY_ESCAPE && focus_pick_pending_) {
+            const bool consume_escape = canPickFocusPoint(vr_viewing_);
+            setFocusPickPending(false);
+            if (consume_escape)
+                return;
+        }
         if (action == input::ACTION_PRESS && logical_key == input::KEY_ESCAPE && isValueDragActive()) {
             cancelValueDrag(true);
             return;
@@ -2143,6 +2226,9 @@ namespace lfs::vis {
                 bindings_, tool_mode, physical_key, logical_key, mods);
         }
 
+        if (gui && gui->isStartupLoadPending())
+            return;
+
         const bool gui_keyboard_focus = input_router_
                                             ? input_router_->keyboardFocus() == input::InputTarget::Gui
                                             : gui::guiFocusState().want_capture_keyboard;
@@ -2173,6 +2259,17 @@ namespace lfs::vis {
         if (gui_consumed && !is_mcp_runtime_action && !owned_release)
             return;
 
+        if ((action == input::ACTION_PRESS || action == input::ACTION_REPEAT) &&
+            !is_mcp_runtime_action &&
+            !wants_text_input &&
+            !lfs::python::has_keyboard_capture_request() &&
+            !lfs::python::is_plugin_preload_blocking_python() &&
+            lfs::python::bridge().dispatch_key_event &&
+            lfs::python::bridge().dispatch_key_event(
+                logical_key, physical_key, mods, action == input::ACTION_REPEAT)) {
+            return;
+        }
+
         // Physical movement wins over a different logical shortcut. The printed
         // character is not dispatched. Press and repeat arm the key; release
         // clears it. Ctrl/Alt/Super chords stay on the shortcut path.
@@ -2202,13 +2299,24 @@ namespace lfs::vis {
         input::mouseStateInPixels(window_, &mx_f, &my_f);
         double mx = mx_f, my = my_f;
         const bool over_gui_hover = isPointerOverUiHover(mx, my);
+        const bool pair_cycle = bound_action == input::Action::ALIGN_PREVIOUS_PAIR ||
+                                bound_action == input::Action::ALIGN_NEXT_PAIR;
+        const auto* alignment = pair_cycle ? op::modelAlignmentSession() : nullptr;
+        if (pair_cycle) {
+            if (action == input::ACTION_PRESS && !over_gui_hover && !gui_keyboard_focus &&
+                alignment && !alignment->preview && dispatchActionToModal(bound_action, mods, mx, my)) {
+                return;
+            }
+            bound_action = bindings_.getActionForShortcut(input::ToolMode::GLOBAL, physical_key, logical_key, mods,
+                                                          printed_punctuation, shift_needed_for_printed_key,
+                                                          &binding_repeats);
+        }
         const auto modal_action =
             isPolygonModalActive()
                 ? bindings_.getActionForShortcut(input::ToolMode::SELECTION, physical_key, logical_key, mods,
                                                  printed_punctuation, shift_needed_for_printed_key, nullptr)
                 : bound_action;
-        if (action == input::ACTION_PRESS &&
-            dispatchActionToModal(modal_action, mods, mx, my)) {
+        if (action == input::ACTION_PRESS && dispatchActionToModal(modal_action, mods, mx, my)) {
             return;
         }
         if (dispatchKeyToModals(logical_key, scancode, action, mods, mx, my, over_gui_hover)) {
@@ -3047,6 +3155,8 @@ namespace lfs::vis {
     }
 
     void InputController::update(float delta_time) {
+        if (focus_pick_pending_ && !canPickFocusPoint(vr_viewing_))
+            setFocusPickPending(false);
         if (vr_viewing_)
             return;
         updateCameraBrowseRepeat();
@@ -3170,6 +3280,7 @@ namespace lfs::vis {
 
         if (updateGamepadNavigation(delta_time)) {
             checkCameraMovementTimeout();
+            updateLockedFocusDisplay();
             return;
         }
 
@@ -3372,9 +3483,14 @@ namespace lfs::vis {
 
         // Check if camera movement has timed out and should resume training
         checkCameraMovementTimeout();
+
+        updateLockedFocusDisplay();
     }
 
     void InputController::handleFileDrop(const std::vector<std::string>& paths) {
+        if (const auto* gui = services().guiOrNull(); gui && gui->isStartupLoadPending())
+            return;
+
         suspendGamepadNavigation();
         using namespace lfs::core::events;
         ui::FileDropReceived{}.emit();
@@ -3390,6 +3506,8 @@ namespace lfs::vis {
 
         if (paths.size() == 1) {
             const std::filesystem::path dropped_path = lfs::core::utf8_to_path(paths.front());
+            std::error_code dir_ec;
+            const bool dropped_is_dir = lfs::core::native_fs::is_directory(dropped_path, dir_ec) && !dir_ec;
             auto extension = lfs::core::path_to_utf8(dropped_path.extension());
             std::ranges::transform(
                 extension, extension.begin(),
@@ -3397,7 +3515,7 @@ namespace lfs::vis {
                     return static_cast<char>(
                         std::tolower(character));
                 });
-            if (extension == ".licht") {
+            if (!dropped_is_dir && extension == ".licht") {
                 auto& panels = gui::PanelRegistry::instance();
                 if (panels.is_panel_enabled("lfs.asset_manager")) {
                     if (const auto panel = panels.get_panel_instance("lfs.asset_manager");
@@ -3417,22 +3535,61 @@ namespace lfs::vis {
                         dropped_path.filename()));
                 return;
             }
-            if (extension == ".mcap" || extension == ".insv" || extension == ".osv") {
+            if (!dropped_is_dir && (extension == ".mcap" || extension == ".insv" || extension == ".osv")) {
                 cmd::OpenSlamCapture{.path = dropped_path}.emit();
                 LOG_INFO("Opening SLAM capture via drag-and-drop: {}",
                          lfs::core::path_to_utf8(dropped_path.filename()));
                 return;
             }
-            if (lfs::io::video::is_supported_video_extension(extension)) {
+            if (!dropped_is_dir && lfs::io::video::is_supported_video_extension(extension)) {
                 if (gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
                     cmd::OpenSlamCapture{.path = dropped_path}.emit();
                     LOG_INFO("Opening video in Camera Tracking via drag-and-drop: {}",
                              lfs::core::path_to_utf8(dropped_path.filename()));
                     return;
                 }
-                cmd::ShowVideoExtractor{.video_path = dropped_path}.emit();
-                LOG_INFO("Opening video extractor via drag-and-drop: {}",
-                         lfs::core::path_to_utf8(dropped_path.filename()));
+                cmd::ChooseVideoDropAction{.path = dropped_path}.emit();
+                return;
+            }
+        } else if (paths.size() >= 2) {
+            std::vector<std::filesystem::path> dropped_paths;
+            dropped_paths.reserve(paths.size());
+            for (const auto& path_str : paths)
+                dropped_paths.push_back(lfs::core::utf8_to_path(path_str));
+
+            auto bundle = lfs::core::classify_slam_capture_drop(dropped_paths);
+            if (bundle.is_clean_slam_drop()) {
+                if (bundle.is_plain_video_only() &&
+                    !gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
+                    const auto primary = bundle.videos.front();
+                    cmd::ChooseVideoDropAction{
+                        .path = primary,
+                        .paths = bundle.videos.size() > 1 ? std::move(bundle.videos) : std::vector<std::filesystem::path>{}}
+                        .emit();
+                    return;
+                }
+                std::filesystem::path primary;
+                std::vector<std::filesystem::path> capture_paths;
+                if (!bundle.videos.empty()) {
+                    primary = bundle.videos.front();
+                    capture_paths = std::move(bundle.videos);
+                } else if (!bundle.mcap_paths.empty()) {
+                    primary = bundle.mcap_paths.front();
+                    capture_paths = std::move(bundle.mcap_paths);
+                } else if (!bundle.image_sequence_dirs.empty()) {
+                    primary = bundle.image_sequence_dirs.front();
+                    capture_paths = std::move(bundle.image_sequence_dirs);
+                }
+                LOG_INFO("Opening SLAM capture bundle via drag-and-drop ({} source(s), calibration={}, {} mask item(s))",
+                         capture_paths.size(),
+                         bundle.calibration_json.empty() ? "none" : lfs::core::path_to_utf8(bundle.calibration_json.filename()),
+                         bundle.mask_paths.size());
+                cmd::OpenSlamCapture{
+                    .path = primary,
+                    .paths = std::move(capture_paths),
+                    .calibration_path = std::move(bundle.calibration_json),
+                    .mask_paths = std::move(bundle.mask_paths)}
+                    .emit();
                 return;
             }
         }
@@ -3468,7 +3625,13 @@ namespace lfs::vis {
                     has_unrecognized_files = true;
                 }
             } else if (ext == ".json") {
-                if (lfs::io::Loader::isDatasetPath(filepath)) {
+                if (lfs::core::is_slam_calibration_json(filepath)) {
+                    cmd::OpenSlamCapture{.path = {}, .calibration_path = filepath}.emit();
+                    LOG_INFO("Attaching SLAM calibration JSON via drag-and-drop: {}",
+                             lfs::core::path_to_utf8(filepath.filename()));
+                    continue;
+                } else if (gui::SequencerUIManager::datasetCaptureManifest(filepath) ||
+                           lfs::io::Loader::isDatasetPath(filepath)) {
                     dataset_path = filepath;
                 } else {
                     cmd::LoadConfigFile{.path = filepath}.emit();
@@ -3481,7 +3644,7 @@ namespace lfs::vis {
                 } else {
                     LOG_DEBUG("Ignoring additional dropped environment map: {}", lfs::core::path_to_utf8(filepath));
                 }
-            } else if (ext == ".ply" || ext == ".sog" || ext == ".ssog" || ext == ".spz" || ext == ".rad" ||
+            } else if (ext == ".ply" || ext == ".sog" || ext == ".ssog" || ext == ".spz" || ext == ".rad" || ext == ".trigsbin" || ext == ".asog" ||
                        ext == ".usd" || ext == ".usda" || ext == ".usdc" || ext == ".usdz") {
                 splat_files.push_back(filepath);
             } else if (ext == ".obj" || ext == ".fbx" || ext == ".gltf" || ext == ".glb" ||
@@ -3508,7 +3671,8 @@ namespace lfs::vis {
             } else if (lfs::core::native_fs::is_directory(filepath)) {
                 // Check for dataset markers
                 LOG_DEBUG("Checking directory for dataset markers: {}", lfs::core::path_to_utf8(filepath));
-                if (lfs::io::Loader::isDatasetPath(filepath)) {
+                if (lfs::io::Loader::isDatasetPath(filepath) ||
+                    gui::SequencerUIManager::datasetCaptureManifest(filepath)) {
                     if (!dataset_path) {
                         dataset_path = filepath;
                     }
@@ -3524,10 +3688,36 @@ namespace lfs::vis {
                         splat_files.push_back(filepath);
                         LOG_DEBUG("Detected SOG directory: {}", lfs::core::path_to_utf8(filepath));
                     } else if (const auto slam_capture = lfs::core::resolve_slam_capture_path(filepath)) {
-                        cmd::OpenSlamCapture{.path = *slam_capture}.emit();
+                        if (paths.size() > 1) {
+                            skipped_files.push_back(path_str);
+                            skipped_video_or_project = true;
+                            continue;
+                        }
+                        auto bundle = lfs::core::classify_slam_capture_drop({filepath});
+                        if (bundle.is_plain_video_only() &&
+                            !gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
+                            const auto primary = bundle.videos.front();
+                            const size_t video_count = bundle.videos.size();
+                            cmd::ChooseVideoDropAction{
+                                .path = primary,
+                                .paths = video_count > 1 ? std::move(bundle.videos) : std::vector<std::filesystem::path>{}}
+                                .emit();
+                            LOG_INFO("Offering video drop action for {} video(s) in folder: {}",
+                                     video_count, lfs::core::path_to_utf8(filepath));
+                            continue;
+                        }
+                        cmd::OpenSlamCapture{
+                            .path = *slam_capture,
+                            .paths = bundle.videos.size() > 1 ? std::move(bundle.videos) : std::vector<std::filesystem::path>{},
+                            .calibration_path = std::move(bundle.calibration_json),
+                            .mask_paths = std::move(bundle.mask_paths)}
+                            .emit();
                         LOG_INFO("Opening SLAM capture folder via drag-and-drop: {}",
                                  lfs::core::path_to_utf8(*slam_capture));
                         continue;
+                    } else if (paths.size() == 1) {
+                        // The loading service owns queued sequence discovery and replacement.
+                        splat_files.push_back(filepath);
                     } else {
                         skipped_files.push_back(path_str);
                         has_unrecognized_files = true;
@@ -3578,13 +3768,34 @@ namespace lfs::vis {
         LOG_TIMER_TRACE("HandleGoToCamView");
         auto& target_viewport = activeKeyboardViewport();
 
-        std::shared_ptr<const lfs::core::Camera> cam_data;
+        std::shared_ptr<const lfs::core::Camera> source_cam;
         if (auto* scene_mgr = services().sceneOrNull()) {
-            cam_data = scene_mgr->getScene().getCameraByUid(event.cam_id);
+            source_cam = scene_mgr->getScene().getCameraByUid(event.cam_id);
         }
-        if (!cam_data) {
+        if (!source_cam) {
             LOG_ERROR("Camera ID {} not found", event.cam_id);
             return;
+        }
+        int effective_view_index = event.view_index == lfs::core::events::cmd::kRawCameraViewIndex
+                                       ? lfs::core::events::cmd::kRawCameraViewIndex
+                                       : lfs::core::events::cmd::kDefaultCameraViewIndex;
+        std::shared_ptr<const lfs::core::Camera> cam_data = source_cam;
+        if (event.view_index >= 0) {
+            if (auto resolved = lfs::core::resolve_camera_view(*source_cam, event.view_index)) {
+                cam_data = std::move(resolved);
+                effective_view_index = event.view_index;
+            }
+        } else if (event.view_index == lfs::core::events::cmd::kDefaultCameraViewIndex) {
+            bool undistort_enabled = false;
+            if (auto* params_mgr = services().paramsOrNull()) {
+                undistort_enabled = params_mgr->getActiveParams().undistort;
+            }
+            if (undistort_enabled && lfs::core::count_camera_views(*source_cam) > 1) {
+                if (auto resolved = lfs::core::resolve_camera_view(*source_cam, 0)) {
+                    cam_data = std::move(resolved);
+                    effective_view_index = 0;
+                }
+            }
         }
         if (input_router_)
             input_router_->focusViewportKeyboard();
@@ -3606,7 +3817,7 @@ namespace lfs::vis {
         glm::mat4 scene_transform(1.0f);
         if (auto* scene_mgr = services().sceneOrNull()) {
             if (const auto transform =
-                    scene_mgr->getScene().getCameraSceneTransformByUid(cam_data->uid())) {
+                    scene_mgr->getScene().getCameraSceneTransformByUid(source_cam->uid())) {
                 scene_transform = lfs::rendering::dataWorldTransformToVisualizerWorld(*transform);
             }
         }
@@ -3675,6 +3886,7 @@ namespace lfs::vis {
         // Set this as the current camera for GT comparison
         if (rendering_manager) {
             rendering_manager->setCurrentCameraId(event.cam_id);
+            rendering_manager->setCurrentCameraViewIndex(effective_view_index);
         }
 
         if (auto* trainer_mgr = services().trainerOrNull(); trainer_mgr && trainer_mgr->getTrainer()) {
@@ -4444,7 +4656,8 @@ namespace lfs::vis {
         }
     }
 
-    glm::vec3 InputController::unprojectScreenPoint(double x, double y, float fallback_distance) const {
+    glm::vec3 InputController::unprojectScreenPoint(double x, double y, float fallback_distance,
+                                                    const bool use_visible_depth) const {
         auto* const rendering = services().renderingOrNull();
         const auto interaction = rendering
                                      ? rendering->resolveViewerPanel(
@@ -4473,7 +4686,9 @@ namespace lfs::vis {
         const int sample_y = static_cast<int>(local_y);
         float depth = -1.0f;
         const bool wipe = rendering->isSplitWipeActive();
-        if (wipe) {
+        if (use_visible_depth) {
+            depth = rendering->getDepthAtPixel(sample_x, sample_y, interaction->panel);
+        } else if (wipe) {
             // Wipe depth uses full viewport coordinates and one output slot per side.
             const glm::ivec2 rendered_size{interaction->render_width, interaction->render_height};
             const glm::ivec2 pixel{local_x * rendered_size.x / interaction->width,
@@ -4492,7 +4707,7 @@ namespace lfs::vis {
                     .panel = interaction->panel,
                 });
         }
-        if (depth <= 0.0f && !wipe) {
+        if (depth <= 0.0f && !wipe && !use_visible_depth) {
             depth = rendering->getDepthAtPixel(sample_x, sample_y, interaction->panel);
         }
 
@@ -4503,6 +4718,9 @@ namespace lfs::vis {
                 return world;
             }
         }
+
+        if (!std::isfinite(fallback_distance))
+            return glm::vec3(Viewport::INVALID_WORLD_POS);
 
         const glm::vec3 fallback_world =
             projection_viewport.unprojectPixel(
@@ -4544,6 +4762,14 @@ namespace lfs::vis {
             local_y,
             rendering->getFocalLengthMm());
         return {camera_pos, world_dir};
+    }
+
+    input::Action InputController::dragActionForPointer(const input::MouseButton button, const int modifiers) const {
+        return bindings_.getActionForDrag(getCurrentToolMode(), button, modifiers, held_keys_);
+    }
+
+    input::Action InputController::scrollActionForPointer(const int modifiers) const {
+        return bindings_.getActionForScroll(getCurrentToolMode(), modifiers, held_keys_);
     }
 
     input::ToolMode InputController::getCurrentToolMode() const {

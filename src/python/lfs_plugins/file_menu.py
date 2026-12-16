@@ -81,15 +81,21 @@ def _resolve_slam_capture(path: str) -> str:
 def _open_dataset_import_checked(path: str) -> None:
     from .import_panels import open_new_project_panel
 
-    if lf.is_dataset_path(path):
+    # The import panel validates temporal manifests on its existing worker.
+    if lf._has_temporal_capture_manifest(path) or lf.is_dataset_path(path):
         if not open_new_project_panel(path):
             raise RuntimeError("dataset import dialog is unavailable")
         return
     resolved_capture = _resolve_slam_capture(path)
     if resolved_capture:
-        from .slam_panel import open_video
+        from .capture import open_capture, use_legacy_windows
 
-        open_video(resolved_capture)
+        if use_legacy_windows():
+            from .slam_panel import open_video
+
+            open_video(resolved_capture)
+        else:
+            open_capture(resolved_capture)
         return
     raise _ImportRejected(
         "dataset format was not recognized",
@@ -241,15 +247,19 @@ def format_recent_project_entry(path: str, tr) -> tuple[str, str]:
     return template.format(name=name, parent=parent), path
 
 
+def new_project_with_confirmation() -> None:
+    confirm_discard_work_then(
+        lf.ui.tr("menu.file.new_project"),
+        lambda stop_training: _new_project(True, stop_training),
+    )
+
+
 class NewProjectOperator(Operator):
     label = "menu.file.new_project"
     description = "Start a blank, unsaved project"
 
     def execute(self, context) -> set:
-        confirm_discard_work_then(
-            lf.ui.tr("menu.file.new_project"),
-            lambda stop_training: _new_project(True, stop_training),
-        )
+        new_project_with_confirmation()
         return {"FINISHED"}
 
 
@@ -334,15 +344,23 @@ class ImportDatasetOperator(Operator):
 
 class ImportSlamCaptureOperator(Operator):
     label = "menu.file.video_or_mcap"
-    description = "Import a video (.mp4, .insv, .osv) or .mcap capture into Camera Tracking"
+    description = "Import video(s) (.mp4, .insv, .osv) or an .mcap capture into Capture"
 
     def execute(self, context) -> set:
-        picker = getattr(lf.ui, "open_slam_capture_file_dialog", lf.ui.open_video_file_dialog)
-        path = picker()
-        if path:
+        from .capture import open_capture, pick_capture_paths, use_legacy_windows
+
+        picked = pick_capture_paths()
+        if not picked:
+            return {"FINISHED"}
+        target = picked if len(picked) > 1 else picked[0]
+        label_path = picked[0]
+        if use_legacy_windows():
             from .slam_panel import open_video
 
-            if not _run_import(path, lambda: open_video(path)):
+            if not _run_import(label_path, lambda: open_video(target)):
+                return {"CANCELLED"}
+        else:
+            if not _run_import(label_path, lambda: open_capture(target)):
                 return {"CANCELLED"}
         return {"FINISHED"}
 
@@ -453,22 +471,32 @@ class Mesh2SplatOperator(Operator):
 
 class ExtractVideoFramesOperator(Operator):
     label = "menu.file.extract_video_frames"
-    description = "Extract frames from a video file"
+    description = "Extract frames from a video or capture in Capture"
 
     def execute(self, context) -> set:
-        lf.ui.set_panel_enabled("native.video_extractor", True)
+        from .capture import open_for_extraction, use_legacy_windows
+
+        if use_legacy_windows():
+            lf.ui.set_panel_enabled("native.video_extractor", True)
+        else:
+            open_for_extraction()
         return {"FINISHED"}
 
 
 class CameraTrackingOperator(Operator):
     label = "menu.file.camera_tracking"
-    description = "Track a calibrated video with a live camera and map preview"
+    description = "Track a calibrated capture with a live camera and map preview"
 
     def execute(self, context) -> set:
-        lf.ui.set_panel_enabled("lfs.slam", True)
-        activate = getattr(lf.ui, "activate_bottom_dock_tab", None)
-        if callable(activate):
-            activate("lfs.slam")
+        from .capture import open_capture, use_legacy_windows
+
+        if use_legacy_windows():
+            lf.ui.set_panel_enabled("lfs.slam", True)
+            activate = getattr(lf.ui, "activate_bottom_dock_tab", None)
+            if callable(activate):
+                activate("lfs.slam")
+        else:
+            open_capture()
         return {"FINISHED"}
 
 
@@ -608,12 +636,16 @@ def _show_stop_training_confirmation(
     )
 
 
-def _show_load_file_confirmation(paths, is_dataset: bool, replace: bool, user_batch: bool = False) -> None:
+def _show_load_file_confirmation(paths, is_dataset: bool, replace: bool,
+                                 user_batch: bool = False, continue_load=None) -> None:
     title = lf.ui.tr(
         "load_dataset_popup.save_title" if is_dataset else "unsaved_work.title"
     )
 
     def _proceed(stop_training: bool) -> None:
+        if continue_load is not None:
+            continue_load(stop_training)
+            return
         if not is_dataset:
             lf.load_files(paths, discard_changes=True, replace=replace,
                           stop_training=stop_training, _user_batch=user_batch)
@@ -648,6 +680,15 @@ def _can_compact_project() -> bool:
 
 def _can_publish_scene() -> bool:
     return _project_has_path() or bool(getattr(lf, "has_scene", lambda: False)())
+
+
+def _export_video() -> None:
+    if not lf.ui.show_sequencer_export():
+        lf.ui.message_dialog(
+            lf.ui.tr("menu.file.export_menu"),
+            lf.ui.tr("scene.temporal_operation_unavailable"),
+            "warning",
+        )
 
 
 def _can_export_collision() -> bool:
@@ -1006,6 +1047,7 @@ class FileMenu:
                     label=lf.ui.tr("menu.file.export_collision"),
                     enabled=_can_export_collision(),
                 ),
+                menu_action(lf.ui.tr("menu.file.export_video"), _export_video),
                 menu_operator(ExportConfigOperator, label=lf.ui.tr("menu.file.configuration")),
             ]),
             menu_submenu(

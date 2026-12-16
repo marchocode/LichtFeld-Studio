@@ -18,6 +18,7 @@ from .types import Panel
 from .rendering_defaults import RenderingDefaultsSection, vignette_value, set_vignette_value
 from .ui import PanelStateBinding, RuntimeState
 from .panels import panel_class
+from . import mask_overlay_preferences
 from .marketplace_preferences import (
     read_preferences as read_marketplace_preferences,
     reset_preferences as reset_marketplace_preferences,
@@ -253,8 +254,16 @@ class PreferencesPanel(Panel):
             self._set_viewport_toolbar_position_index,
         )
         model.bind("scale_idx", self._scale_index, self._set_scale_index)
+        model.bind("mask_overlay_color_idx", self._mask_overlay_color_index,
+                   self._set_mask_overlay_color_index)
         model.bind("native_floating_windows", lf.ui.get_native_floating_windows,
                    lambda value: lf.ui.set_native_floating_windows(bool(value)))
+        from .capture import preferences as capture_prefs
+        model.bind_func("slam_work_directory", capture_prefs.slam_work_directory)
+        model.bind_event("browse_slam_work_directory", lambda *_: self._choose_slam_work_directory())
+        model.bind_event("reset_slam_work_directory", lambda *_: self._choose_slam_work_directory(reset=True))
+        model.bind("use_legacy_capture_windows", capture_prefs.use_legacy_windows,
+                   lambda value: capture_prefs.set_use_legacy_windows(bool(value)))
         model.bind(
             "scene_upscaler_idx",
             self._scene_upscaler_index,
@@ -383,6 +392,7 @@ class PreferencesPanel(Panel):
         model.bind_record_list("viewport_chrome_styles")
         model.bind_record_list("viewport_toolbar_positions")
         model.bind_record_list("scales")
+        model.bind_record_list("mask_overlay_colors")
         model.bind_record_list("scene_upscalers")
         model.bind_record_list("scene_upscaler_presets")
         model.bind_record_list("languages")
@@ -591,6 +601,13 @@ class PreferencesPanel(Panel):
             ],
         )
         self._handle.update_record_list(
+            "mask_overlay_colors",
+            [
+                {"index": str(index), "label": lf.ui.tr(f"preferences.mask_overlay_color_{color}")}
+                for index, color in enumerate(mask_overlay_preferences.COLORS)
+            ],
+        )
+        self._handle.update_record_list(
             "scales",
             [
                 {
@@ -757,6 +774,19 @@ class PreferencesPanel(Panel):
             lf.ui.set_viewport_toolbar_position(
                 self.VIEWPORT_TOOLBAR_POSITION_OPTIONS[index][0]
             )
+            self._refresh_selection()
+
+    @staticmethod
+    def _mask_overlay_color_index():
+        return str(mask_overlay_preferences.COLORS.index(mask_overlay_preferences.get_color()))
+
+    def _set_mask_overlay_color_index(self, value):
+        try:
+            index = int(value)
+        except (TypeError, ValueError):
+            return
+        if 0 <= index < len(mask_overlay_preferences.COLORS):
+            mask_overlay_preferences.set_color(mask_overlay_preferences.COLORS[index])
             self._refresh_selection()
 
     def _scale_index(self):
@@ -1286,6 +1316,16 @@ class PreferencesPanel(Panel):
             return
         self._notify_project_manager_preferences_changed()
         self._refresh_selection()
+
+    def _choose_slam_work_directory(self, reset=False):
+        from .capture import preferences as capture_prefs
+
+        directory = "" if reset else lf.ui.open_folder_dialog(
+            lf.ui.tr("capture.slam_work_directory"), capture_prefs.slam_work_directory(),
+        )
+        if reset or directory:
+            capture_prefs.set_slam_work_directory(directory)
+            self._handle.dirty("slam_work_directory")
 
     def _on_browse_project_location(self, _handle, _event, _args):
         start = self._project_location or lf.ui.get_default_project_location()
@@ -1930,6 +1970,7 @@ class PreferencesPanel(Panel):
             lf.ui.set_viewport_chrome_style("translucent")
             lf.ui.set_viewport_toolbar_position("centered")
             lf.ui.set_ui_scale(0.0)
+            mask_overlay_preferences.set_color(mask_overlay_preferences.DEFAULT)
             lf.ui.set_scene_reconstruction("native", "native")
             lf.ui.reset_scene_reconstruction_preferences()
             self._sync_scene_upscaler_preset_records()
@@ -1959,6 +2000,9 @@ class PreferencesPanel(Panel):
         elif section == "interface":
             lf.ui.clear_startup_sidebar()
             lf.ui.set_native_floating_windows(False)
+            from .capture import preferences as capture_prefs
+            capture_prefs.set_use_legacy_windows(False)
+            capture_prefs.set_slam_work_directory("")
             if not self._mcp_safe_mode:
                 lf.ui.set_scene_graph_selection_markers(False)
                 lf.ui.set_splat_drag_preferences({"format": "ply", "sh_degree": 3, "up_axis": -2})
@@ -1986,7 +2030,10 @@ class PreferencesPanel(Panel):
             self._handle.dirty("viewport_chrome_idx")
             self._handle.dirty("viewport_toolbar_position_idx")
             self._handle.dirty("scale_idx")
+            self._handle.dirty("mask_overlay_color_idx")
             self._handle.dirty("native_floating_windows")
+            self._handle.dirty("use_legacy_capture_windows")
+            self._handle.dirty("slam_work_directory")
             self._handle.dirty("scene_upscaler_idx")
             self._handle.dirty("scene_upscaler_preset_idx")
             self._handle.dirty("scene_upscaler_has_preset")

@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -81,7 +82,7 @@ namespace lfs::slam::engine {
         SE3 pose_cw;
         size_t features = 0;
         size_t inliers = 0;
-        std::array<size_t, 2> sensor_inliers{0, 0};
+        std::vector<size_t> sensor_inliers{0, 0};
         double rmse_px = 0.0;
         double motion_track_ms = 0.0;
         double local_map_search_ms = 0.0;
@@ -103,6 +104,13 @@ namespace lfs::slam::engine {
         // Track a prepared frame (with observations + quantized RootSIFT + spatial grids).
         TrackingMetrics processFrame(FrameData& frame);
 
+        // Transition to a new independent video clip inside the same unified map.
+        // Non-blocking: allows pending async mapping/loop work from the previous clip to
+        // continue draining in the background while immediately resetting foreground
+        // continuity without clearing the map, and optionally registering a monocular
+        // calibration for the new clip (returning its camera index in CameraModel).
+        uint8_t beginNewClip(uint32_t clip_id, const Calibration* mono_calibration = nullptr);
+
         // Drain async local mapping & loop closing threads, enrich spatial covisibility,
         // optionally refine rig calibration on the full map, and run bounded Global BA.
         BaStats finish(const std::function<void()>& on_progress = {},
@@ -110,6 +118,26 @@ namespace lfs::slam::engine {
 
         // Update the active camera model (e.g., after post-SLAM rig refinement) and re-unproject KF bearings.
         void updateCameraModel(const CameraModel& camera);
+
+        // Optional neural global place descriptor + metric depth prior callback (DA3METRIC-LARGE).
+        // Invoked on the tracking thread only when creating a keyframe (`need_depth=true`)
+        // or relocalizing while lost (`need_depth=false`).
+        struct NeuralPriorOutput {
+            PlaceDatabase::NeuralSignature place_desc{};
+            bool has_place = false;
+            int depth_w = 0;
+            int depth_h = 0;
+            float canonical_to_metric = 1.0f;
+            int encoder_width = 0, encoder_height = 0;
+            std::vector<float> depth_m; // [depth_h * depth_w] metric depth in meters (0 = invalid/edge).
+        };
+        using NeuralPlaceFn = std::function<bool(uint64_t frame_id, bool need_depth, NeuralPriorOutput& out)>;
+        [[nodiscard]] bool needsInitializerImage(uint64_t id) const {
+            return (status_ == TrackingStatus::Initializing && initializer_.hasReference() &&
+                    initializer_.referenceFrame().frame_id == id) ||
+                   (submap_initializer_.hasReference() && submap_initializer_.referenceFrame().frame_id == id);
+        }
+        void setNeuralPlaceCallback(NeuralPlaceFn fn) { neural_place_fn_ = std::move(fn); }
 
         // Stop background threads immediately.
         void stopWorkers();
@@ -121,10 +149,21 @@ namespace lfs::slam::engine {
         [[nodiscard]] LiveMatchSnapshot liveMatches() const;
         [[nodiscard]] std::vector<LoopReceipt> loopReceipts() const;
 
+        struct GpsMetricReport {
+            bool valid = false;
+            bool rescaled = false;
+            double scale_applied = 1.0;
+            double median_err_m = 0.0;
+            double span_m = 0.0;
+            double time_offset_s = 0.0;
+            std::map<uint32_t, double> clip_time_offsets;
+        };
+
         [[nodiscard]] size_t localBaRuns() const { return local_ba_runs_.load(std::memory_order_relaxed); }
         [[nodiscard]] size_t loopChecks() const { return loop_checks_.load(std::memory_order_relaxed); }
         [[nodiscard]] size_t loopCandidates() const { return loop_candidates_.load(std::memory_order_relaxed); }
         [[nodiscard]] size_t loopClosures() const { return loop_closures_.load(std::memory_order_relaxed); }
+        [[nodiscard]] const GpsMetricReport& lastGpsMetricReport() const { return last_gps_metric_report_; }
 
     private:
         struct LocalMapCandidate {
@@ -150,9 +189,13 @@ namespace lfs::slam::engine {
                            TrackingMetrics& metrics,
                            const std::optional<PositionPrior>& pos_prior = std::nullopt,
                            bool wide_gps_search = false);
-        bool relocalize(FrameData& frame, TrackingMetrics& metrics, bool* matched_recent = nullptr);
+        bool relocalize(FrameData& frame, TrackingMetrics& metrics, bool* matched_recent = nullptr,
+                        uint32_t* matched_kf_id = nullptr);
         bool stepIsPlausible(const SE3& pose_cw, const SE3& predicted_cw, bool imu_rot) const;
         void runEarlyMonoIntrinsicsCalibration();
+        bool runEarlyViMetricRescale();
+        bool runEarlyStereoMetricRescale();
+        void triangulateKeyframeStereo(const std::shared_ptr<Keyframe>& kf, FrameData* frame_to_sync = nullptr);
         bool shouldInsertKeyframe(const FrameData& frame, size_t inliers) const;
         void insertKeyframe(FrameData& frame);
         void buildLiveMatches(const FrameData& frame, uint32_t ref_kf_id,
@@ -162,6 +205,8 @@ namespace lfs::slam::engine {
         void mappingLoop();
         void processKeyframeMapping(uint32_t kf_id);
         void triangulateWithNeighbors(uint32_t kf_id);
+        void seedMonocularDepthLandmarks(uint32_t kf_id);
+        void applyNeuralPriorToKeyframe(Keyframe& kf, const NeuralPriorOutput& prior) const;
         void fuseWithNeighbors(uint32_t kf_id);
         void runLocalBA(uint32_t kf_id);
         void runLiveGpsGlobalBA();
@@ -186,15 +231,23 @@ namespace lfs::slam::engine {
         void checkRelocBridge(const RelocBridgeJob& job);
         void applyLoopClosure(uint32_t curr_kf_id, uint32_t cand_kf_id, const Sim3& S_curr_from_cand,
                               uint32_t raw_matches, uint32_t opt_inliers, uint32_t proj_matches,
-                              bool correct_poses = true, uint32_t anchor_kf_id = 0);
+                              bool correct_poses = true, uint32_t anchor_kf_id = 0,
+                              std::optional<uint64_t> expected_warp_epoch = std::nullopt);
         size_t applyDeferredLoopSeeds(const std::vector<DeferredLoopSeed>& seeds);
 
         void pauseMapper();
         void resumeMapper();
-        void drainOrdered();
+        void pauseLoopCloser();
+        void resumeLoopCloser();
+        void pauseWorkers();
+        void resumeWorkers();
         size_t enrichSpatialCovisibility(bool allow_pnp_bridge = true,
-                                         std::vector<DeferredLoopSeed>* loop_seeds = nullptr);
-        size_t repairOutlierKeyframes();
+                                         std::vector<DeferredLoopSeed>* loop_seeds = nullptr,
+                                         double reproj_gate_px = 3.5);
+        size_t repairOutlierKeyframes(bool post_ba_chord_repair = false);
+        size_t retriangulateAndFilterMap();
+        BaStats refineSoftRigPerSensorPoses(double budget_seconds, bool refine_intrinsics = true,
+                                            double outlier_chi2 = 5.991);
 
         CameraModel camera_;
         EngineConfig config_;
@@ -202,15 +255,22 @@ namespace lfs::slam::engine {
 
         SlamMap map_;
         Initializer initializer_;
+        Initializer submap_initializer_;
 
         TrackingStatus status_ = TrackingStatus::Initializing;
         FrameData curr_frame_;
         FrameData prev_frame_;
         bool has_prev_frame_ = false;
-        SE3 velocity_; // T_curr_from_prev
+        Eigen::Matrix<double, 6, 1> velocity_twist_ = Eigen::Matrix<double, 6, 1>::Zero(); // SE(3) twist per second
+        double last_velocity_dt_ = 1.0 / 30.0;
         bool has_velocity_ = false;
         uint64_t velocity_epoch_ = 0;
         uint32_t last_kf_id_ = 0;
+        uint32_t last_kf_clip_id_ = 0;
+        uint32_t current_clip_id_ = 0;
+        bool clip_started_empty_map_ = true;
+        bool clip_reloc_active_ = false;
+        bool probation_from_clip_reloc_ = false;
         double last_kf_time_ = -1.0;
         size_t frames_since_kf_ = 0;
         uint32_t last_tracked_ref_kf_ = 0;
@@ -234,6 +294,7 @@ namespace lfs::slam::engine {
             std::vector<uint32_t> cand_group;
             int streak = 1;
             double log_scale = 0.0;
+            Sim3 world_warp; // T_cand_wc * S_cur_from_cand^{-1} * T_cur_cw
         };
         mutable std::mutex receipt_mutex_;
         std::vector<LoopReceipt> loop_receipts_;
@@ -249,6 +310,7 @@ namespace lfs::slam::engine {
         bool mapper_pause_req_ = false;
         bool mapper_paused_ = false;
         bool mapper_busy_ = false;
+        int mapper_pause_depth_ = 0;
         std::jthread mapper_thread_;
 
         // Async loop closing queue.
@@ -265,7 +327,10 @@ namespace lfs::slam::engine {
         };
         std::optional<ConfirmedPose> last_confirmed_;
         bool loop_stop_ = false;
+        bool loop_pause_req_ = false;
+        bool loop_paused_ = false;
         bool loop_busy_ = false;
+        int loop_pause_depth_ = 0;
         std::jthread loop_thread_;
 
         std::atomic<size_t> local_ba_runs_{0};
@@ -273,19 +338,33 @@ namespace lfs::slam::engine {
         std::atomic<size_t> loop_candidates_{0};
         std::atomic<size_t> loop_closures_{0};
         size_t last_live_gps_ba_kfs_ = 0;
+        size_t last_gps_dt_search_kfs_ = 0;
 
         // Cached GPS/gimbal alignment anchors (guarded by map_.mutex) for live tracking & recovery.
         struct CachedGpsAnchor {
             bool valid = false;
+            bool uses_gps_track = false;
             double scale = 1.0;
             Eigen::Matrix3d R_map_from_enu = Eigen::Matrix3d::Identity();
             Eigen::Vector3d t_map = Eigen::Vector3d::Zero();
+            double time_offset_s = 0.0;
+            std::vector<std::pair<uint32_t, double>> clip_time_offsets;
             double median_err_m = 0.0;
             double span_m = 0.0;
             [[nodiscard]] Eigen::Vector3d mapCenter(const Eigen::Vector3d& p_enu) const {
                 return scale * (R_map_from_enu * p_enu) + t_map;
             }
+            [[nodiscard]] double timeOffsetFor(const uint32_t clip_id, const FrameMotion& motion) const {
+                if (!motion.gps_track)
+                    return 0.0;
+                for (const auto& [cid, dt] : clip_time_offsets) {
+                    if (cid == clip_id)
+                        return dt;
+                }
+                return 0.0;
+            }
         };
+        GpsMetricReport last_gps_metric_report_;
         struct CachedGimbalAnchor {
             bool valid = false;
             Eigen::Matrix3d R_map_from_enu = Eigen::Matrix3d::Identity();
@@ -297,6 +376,55 @@ namespace lfs::slam::engine {
         CachedGpsAnchor live_gps_anchor_;
         CachedGimbalAnchor live_gimbal_anchor_;
         bool early_mono_calibrated_ = false;
+        int early_mono_calib_passes_ = 0;
+        double early_mono_initial_fx_ = 0.0;
+        std::unordered_set<uint32_t> atlas_submap_roots_;
+        NeuralPlaceFn neural_place_fn_;
+        std::atomic<bool> mono_metric_scale_initialized_{false};
+        std::atomic<bool> early_vi_rescaled_{false};
+        size_t next_early_vi_kf_attempt_ = 25;
+        std::atomic<bool> early_stereo_scale_confirmed_{false};
+        int early_stereo_rescale_passes_ = 0;
+        std::atomic<bool> early_stereo_warned_{false};
+        [[nodiscard]] bool shouldDeferCrossSensorWideRig() const {
+            return camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10 &&
+                   camera_.hasOverlappingRigSensors() &&
+                   !early_stereo_scale_confirmed_.load(std::memory_order_acquire) &&
+                   !early_stereo_warned_.load(std::memory_order_acquire) &&
+                   !early_vi_rescaled_.load(std::memory_order_acquire);
+        }
+        struct LiveViState {
+            bool valid = false;
+            uint32_t clip_id = 0;
+            std::shared_ptr<const ImuMeasurements> imu_src;
+            double timeshift_s = 0.0;
+            double gyro_med_deg = 0.15;
+            Eigen::Matrix3d R_rig_imu = Eigen::Matrix3d::Identity();
+            Eigen::Vector3d gyro_bias = Eigen::Vector3d::Zero();
+            Eigen::Vector3d accel_bias = Eigen::Vector3d::Zero();
+            Eigen::Vector3d gravity_world = Eigen::Vector3d(0.0, 0.0, -9.80665);
+        };
+        LiveViState live_vi_state_;
     };
+
+    namespace detail {
+        [[nodiscard]] double fixedDepthScale(double measured, double relative_mad, double gauge);
+        [[nodiscard]] std::vector<uint32_t> recoveryCandidates(
+            const std::vector<PlaceDatabase::Candidate>& neural, const std::vector<PlaceDatabase::Candidate>& visual,
+            const std::vector<uint32_t>& recent);
+        [[nodiscard]] std::vector<int> spatialDepthSeeds(const std::array<int, 80>& cells, size_t budget);
+
+        struct LoopScaleInterval {
+            int lo_idx = 0;
+            int hi_idx = 0;
+            double abs_log_s = 0.0;
+        };
+
+        // Computes the cumulative per-node |log(scale)| envelope across deferred loop seeds.
+        // Parallel seeds covering overlapping trajectory spans share a single cluster max so
+        // redundant corridor edges do not inflate the bound; only distinct sequential/chained
+        // loops with significant scale drift (> 1.35x) sum their maxima (capped at log(64)).
+        [[nodiscard]] double computeCompoundLoopScaleBound(std::vector<LoopScaleInterval> intervals);
+    } // namespace detail
 
 } // namespace lfs::slam::engine

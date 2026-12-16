@@ -38,6 +38,8 @@ namespace lfs::slam {
         double tx = 0.0, ty = 0.0, tz = 0.0;
         double k1 = 0.0, k2 = 0.0, k3 = 0.0, p1 = 0.0, p2 = 0.0;
         int width = 0, height = 0, lens_type = 0;
+        // V6 uses a different distortion model. Preserve the native coefficient order.
+        std::optional<std::array<double, 13>> distortion_v6;
     };
 
     struct InsvCalibrationProfile {
@@ -52,6 +54,10 @@ namespace lfs::slam {
         // Serial data is deliberately represented only as presence.  The
         // reader never emits serial numbers or credentials.
         bool serial_number_present = false;
+        // In-process 64-bit hash identifying the physical camera body, derived
+        // from serial bytes (hashed and discarded) plus camera type and
+        // embedded calibration profiles. Never serialized or logged.
+        std::optional<uint64_t> body_fingerprint;
         std::string camera_type;
         std::string firmware_version;
         std::optional<uint64_t> creation_time_raw;

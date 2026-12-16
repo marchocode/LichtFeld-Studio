@@ -316,6 +316,51 @@ EXPECTED_NUMBER_ROWS = {
         1.0,
         False,
     ),
+    "flat_init_ratio": (
+        "training_params.flat_init_ratio",
+        "training.tooltip.flat_init_ratio",
+        3,
+        0.01,
+        0.001,
+        1.0,
+        False,
+    ),
+    "flat_init_tangent_scale": (
+        "training_params.flat_init_tangent_scale",
+        "training.tooltip.flat_init_tangent_scale",
+        2,
+        0.05,
+        0.1,
+        4.0,
+        False,
+    ),
+    "max_flatness_ratio": (
+        "training_params.max_flatness_ratio",
+        "training.tooltip.max_flatness_ratio",
+        3,
+        0.01,
+        0.0,
+        0.99,
+        False,
+    ),
+    "max_elongation_ratio": (
+        "training_params.max_elongation_ratio",
+        "training.tooltip.max_elongation_ratio",
+        2,
+        0.5,
+        0.0,
+        100.0,
+        False,
+    ),
+    "lidar_solid_opacity": (
+        "training_params.lidar_solid_opacity",
+        "training.tooltip.lidar_solid_opacity",
+        3,
+        0.05,
+        0.0,
+        10.0,
+        False,
+    ),
     "init_num_pts": (
         "training.init.num_points",
         "training.tooltip.num_points",
@@ -564,6 +609,14 @@ EXPECTED_CHECKBOX_ROWS = {
         "training_params.use_depth_loss",
         "training.tooltip.use_depth_loss",
     ),
+    "use_lidar_priors": (
+        "training_params.use_lidar_priors",
+        "training.tooltip.use_lidar_priors",
+    ),
+    "lidar_solid_field": (
+        "training_params.lidar_solid_field",
+        "training.tooltip.lidar_solid_field",
+    ),
     "depth_auto_generate": (
         "training_params.depth_auto_generate",
         "training.tooltip.depth_auto_generate",
@@ -576,6 +629,10 @@ EXPECTED_CHECKBOX_ROWS = {
         "training_params.normal_auto_generate",
         "training.tooltip.normal_auto_generate",
     ),
+    "flat_init": (
+        "training_params.flat_init",
+        "training.tooltip.flat_init",
+    ),
     "enable_sparsity": (
         "training_params.sparsity",
         "training.tooltip.sparsity",
@@ -583,6 +640,10 @@ EXPECTED_CHECKBOX_ROWS = {
     "gut": ("training_params.gut", "training.tooltip.gut"),
     "undistort": ("training_params.undistort", "training.tooltip.undistort"),
     "mip_filter": ("training_params.mip_filter", "training.tooltip.mip_filter"),
+    "export_sky_shell": (
+        "training_params.export_sky_shell",
+        "training.tooltip.export_sky_shell",
+    ),
     "ppisp": ("training_params.ppisp", "training.tooltip.ppisp"),
     "ppisp_exposure_from_exif": (
         "training_params.ppisp_exposure_from_exif",
@@ -742,13 +803,13 @@ def test_full_migration_inventory_and_schema_are_exact(lf):
     assert property_view.NUMBER_PROPS == tuple(EXPECTED_NUMBER_ROWS)
     assert property_view.BOOL_PROPS == tuple(EXPECTED_CHECKBOX_ROWS)
     assert property_view.SELECT_PROPS == tuple(EXPECTED_SELECT_ROWS)
-    assert len(property_view.MIGRATED_PROP_IDS) == 87
-    assert len(set(property_view.MIGRATED_PROP_IDS)) == 87
+    assert len(property_view.MIGRATED_PROP_IDS) == 96
+    assert len(set(property_view.MIGRATED_PROP_IDS)) == 96
 
     group_info = lf.ui.property_group_info("optimization")
     resolved_runs = property_view.resolve_runs(group_info)
     rendered = tuple(prop for run in resolved_runs for prop in run.prop_ids)
-    assert len(EXPECTED_RENDERED_PROP_IDS) == 119
+    assert len(EXPECTED_RENDERED_PROP_IDS) == 128
     assert len(rendered) == len(set(rendered)) == len(EXPECTED_RENDERED_PROP_IDS)
     assert set(rendered) == EXPECTED_RENDERED_PROP_IDS
 
@@ -765,6 +826,7 @@ def test_auto_advanced_roster_and_exclusions_follow_declaration_order(lf):
         "lambda_dssim",
         "init_opacity",
         "depth_loss_mode",
+        "training_profile",
         "strategy",
         "ppisp_controller_activation_step",
         "bg_modulation",
@@ -1535,3 +1597,17 @@ def test_run_templates_render_every_row_kind_they_contain():
                 or (len(kinds) == 1 and "row.kind" not in block and re.search(widget_of[kind], block))
                 for opening, block in blocks
             ), (run.id, kind)
+
+
+def test_export_sky_shell_row_is_conditional_checkbox_below_bg_mode():
+    run_ids = [run.id for run in property_view.RUNS]
+    bg_idx = run_ids.index("bg_mode")
+    assert run_ids[bg_idx + 1] == "bg_skysphere_shell"
+    shell_run = property_view.RUNS[bg_idx + 1]
+    assert shell_run.prop_ids == ("export_sky_shell",)
+    assert shell_run.visibility_condition_id == "dep_bg_skysphere"
+    assert "export_sky_shell" in property_view.BOOL_PROPS
+    rml = TRAINING_RML.read_text(encoding="utf-8")
+    assert 'data-if="dep_bg_skysphere"' in rml
+    ((_, shell_block),) = _run_template_blocks(rml, "bg_skysphere_shell")
+    assert '<input type="checkbox"' in shell_block

@@ -74,7 +74,7 @@ namespace lfs::vis {
     enum class EnvironmentBackgroundMode {
         SolidColor = 0,
         Equirectangular = 1,
-        Skybox = 2,
+        Skysphere = 2,
     };
 
     inline constexpr std::string_view kDefaultEnvironmentMapPath =
@@ -298,6 +298,23 @@ namespace lfs::vis {
         }
     };
 
+    inline constexpr float default_chromatic_shift = 0.05f;
+    inline constexpr float max_chromatic_shift = 0.8f;
+    inline constexpr float default_chromatic_edge_bias = 75.0f;
+    inline constexpr glm::vec3 default_haze_color{0.78f, 0.80f, 0.82f};
+
+    constexpr bool hasCameraAtmosphere(const auto& settings) {
+        return settings.haze_enabled && settings.haze_strength > 0.0f;
+    }
+
+    constexpr bool cameraEffectsNeedDepth(const auto& settings) {
+        return settings.depth_of_field || hasCameraAtmosphere(settings);
+    }
+
+    constexpr bool hasChromaticAberration(const auto& settings) {
+        return settings.chromatic_aberration_enabled && settings.chromatic_shift > 0.0f;
+    }
+
     struct RenderSettings {
         enum class CameraMetricsMode {
             Off = 0,
@@ -307,6 +324,40 @@ namespace lfs::vis {
 
         // Core rendering settings
         float focal_length_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
+        bool haze_enabled = false;
+        int haze_mode = 0;
+        float haze_strength = 100.0f;
+        float haze_visibility = 20.0f;
+        float haze_start = 0.0f;
+        float haze_variation = 30.0f;
+        float haze_scale = 100.0f;
+        float haze_turbulence = 45.0f;
+        float haze_direction = 0.0f;
+        float haze_speed = 0.0f;
+        // Wind displacement in units of atmosphere range, including a paused view.
+        double haze_offset_x = 0.0;
+        double haze_offset_z = 0.0;
+        glm::vec3 haze_color = default_haze_color;
+        bool chromatic_aberration_enabled = false;
+        float chromatic_shift = default_chromatic_shift;
+        float chromatic_edge_bias = default_chromatic_edge_bias;
+        bool chromatic_reverse = false;
+        bool depth_of_field = false;
+        float focus_distance = 5.0f;
+        float aperture_fstop = 4.0f;
+        float lens_scene_units_per_meter = 1.0f;
+        bool focus_point_locked = false;
+        bool show_focus_point = true;
+        glm::vec3 focus_point{0.0f};
+
+        [[nodiscard]] float focusDistanceForView(const glm::mat4& view) const {
+            if (focus_point_locked) {
+                const float depth = -(view * glm::vec4(focus_point, 1.0f)).z;
+                if (std::isfinite(depth) && depth > 0.0f)
+                    return depth;
+            }
+            return focus_distance;
+        }
         float scaling_modifier = 1.0f;
         bool antialiasing = false;
         bool mip_filter = false;
@@ -329,10 +380,11 @@ namespace lfs::vis {
         float selection_outline_threshold = 0.5f;
         bool selection_outline_holes = true;
         glm::vec3 selection_outline_color{0.0f, 0.604f, 0.733f};
-        bool desaturate_unselected = false;     // Desaturate unselected PLYs when one is selected
-        bool desaturate_cropping = false;       // Desaturate outside crop box/ellipsoid instead of hiding
-        bool hide_outside_depth_box = false;    // Hide gaussians outside the selection depth box
-        bool crop_filter_for_selection = false; // Use crop box/ellipsoid as selection filter
+        bool isolate_selected_gaussians = false; // Viewport preview only.
+        bool desaturate_unselected = false;      // Desaturate unselected PLYs when one is selected
+        bool desaturate_cropping = false;        // Desaturate outside crop box/ellipsoid instead of hiding
+        bool hide_outside_depth_box = false;     // Hide gaussians outside the selection depth box
+        bool crop_filter_for_selection = false;  // Use crop box/ellipsoid as selection filter
 
         // Appearance correction (PPISP)
         bool apply_appearance_correction = false;
@@ -537,7 +589,7 @@ namespace lfs::vis {
         if (settings.environment_mode == EnvironmentBackgroundMode::Equirectangular) {
             return !settings.environment_map_path.empty();
         }
-        if (settings.environment_mode == EnvironmentBackgroundMode::Skybox) {
+        if (settings.environment_mode == EnvironmentBackgroundMode::Skysphere) {
             return has_learned_skybox;
         }
         return false;

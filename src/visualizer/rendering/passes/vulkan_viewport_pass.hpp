@@ -6,6 +6,8 @@
 
 #include "core/export.hpp"
 #include "rendering/scene_upscaler_registry.hpp"
+#include "rendering/screen_overlay_renderer.hpp"
+#include "vulkan_camera_effects_pass.hpp"
 #include "vulkan_depth_blit_pass.hpp"
 #include "vulkan_environment_pass.hpp"
 #include "vulkan_mesh_pass.hpp"
@@ -140,10 +142,7 @@ namespace lfs::vis {
         VkImageView external_scene_image_view = VK_NULL_HANDLE;
         VkImageLayout external_scene_image_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         std::uint64_t external_scene_image_generation = 0;
-        // Interactive resize deliberately keeps the last complete interop image
-        // until the render extent settles. Do not replace that binding with an
-        // incompletely prepared image during the deferral window.
-        bool preserve_scene_image_binding = false;
+        std::uint64_t scene_source_generation = 0;
         SceneUpscalerBackend scene_upscaler = SceneUpscalerBackend::Native;
 
         bool grid_enabled = false;
@@ -162,6 +161,7 @@ namespace lfs::vis {
         float vignette_radius = 0.75f;
         float vignette_softness = 0.5f;
 
+        std::optional<lfs::rendering::SurfaceHoverOverlay> surface_hover;
         std::vector<VulkanViewportOverlayVertex> overlay_triangles;
         std::vector<VulkanViewportShapeOverlayVertex> shape_overlay_triangles;
         std::vector<VulkanViewportShapeOverlayVertex> ui_shape_overlay_triangles;
@@ -190,6 +190,15 @@ namespace lfs::vis {
         bool mesh_depth_grayscale = false;
         std::vector<VulkanMeshDrawItem> mesh_items;
         std::vector<VulkanMeshViewportPanel> mesh_panels;
+        CameraDepthOfField camera_dof;
+        bool camera_effects_enabled = false;
+        bool camera_dof_depth_ready = false;
+        bool* camera_effects_recorded = nullptr;
+        const VulkanContext::Frame* camera_effects_frame = nullptr;
+        [[nodiscard]] bool needsComposedSceneCapture() const {
+            return !mesh_items.empty() ||
+                   (camera_effects_frame && (camera_dof.needsDepth() || camera_dof.chromatic.x != 0.0f));
+        }
         // Set only for a requested scene capture. Invoked after scene geometry and
         // before world/UI overlays are recorded into the window.
         bool (*record_scene_capture)(void*, VkCommandBuffer) = nullptr;
@@ -234,6 +243,7 @@ namespace lfs::vis {
                     const VulkanViewportPassParams& params);
         [[nodiscard]] SceneUpscalerSelection sceneUpscalerSelection() const;
         void discardImportMesh(uint64_t mesh_id);
+        void releaseOffscreenResources(std::size_t frame_slot);
         void shutdown();
 
     private:

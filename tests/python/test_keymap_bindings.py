@@ -16,6 +16,7 @@ import pytest
 TOOL_MODE_NAMES = (
     "EDITOR",
     "IMAGE_PREVIEW",
+    "CAPTURE",
     "GLOBAL",
     "SELECTION",
     "TRANSLATE",
@@ -34,6 +35,11 @@ ACTION_NAMES = (
     "IMAGE_PREVIEW_DELETE",
     "IMAGE_PREVIEW_GENERATE",
     "IMAGE_PREVIEW_REMOVE_POINT",
+    "CAPTURE_TOGGLE_TIMELINE",
+    "CAPTURE_TOGGLE_MASK_OVERLAY",
+    "CAPTURE_MASK_BRUSH",
+    "CAPTURE_MASK_ERASE",
+    "CAPTURE_EXCLUDE_SPAN",
     "TOGGLE_LEFT_DOCK",
     "TOGGLE_RIGHT_DOCK",
     "TOGGLE_BOTTOM_DOCK",
@@ -132,6 +138,8 @@ ACTION_NAMES = (
     "PREVIOUS_SIDEBAR_CATEGORY",
     "REMOVE_LAST_POINT",
     "APPLY_ALIGNMENT",
+    "ALIGN_PREVIOUS_PAIR",
+    "ALIGN_NEXT_PAIR",
     "INSERT_CROP_POLYGON_VERTEX",
     "REMOVE_CROP_POLYGON_VERTEX",
     "TOOL_SCALE_DISTANCE",
@@ -651,6 +659,7 @@ def test_keymap_builds_profile_and_mode_records(keymap_bindings_module):
         {"index": "8", "label": "Mode VR"},
         {"index": "9", "label": "Mode EDITOR"},
         {"index": "10", "label": "Mode IMAGE_PREVIEW"},
+        {"index": "11", "label": "Mode CAPTURE"},
     ]
 
 

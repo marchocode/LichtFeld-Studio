@@ -6,6 +6,7 @@
 #include "control/command_api.hpp"
 #include "core/camera.hpp"
 #include "core/camera_lens_geometry.hpp"
+#include "core/camera_views.hpp"
 #include "core/cuda_error.hpp"
 #include "core/environment.hpp"
 #include "core/event_bridge/command_center_bridge.hpp"
@@ -120,6 +121,7 @@
 #include <fstream>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -146,8 +148,40 @@ namespace lfs::vis::gui {
         return renderer ? renderer->previewTextureStatus(source) : PreviewTextureStatus::Unknown;
     }
     RmlUIManager::InputDispatchResult GuiManager::dispatchInputEvent(const SDL_Event& event) {
-        if (auto* window = rmlui_manager_.mainWindow())
-            rml_menu_bar_.onWindowPointerEvent(event, SDL_GetWindowID(window));
+        const bool startup_blocks_input =
+            isStartupLoadPending() && !isModalWindowOpen() &&
+            (!rml_modal_overlay_ || !rml_modal_overlay_->hasPendingRequest());
+        if (auto* window = rmlui_manager_.mainWindow()) {
+            const auto window_id = SDL_GetWindowID(window);
+            rml_menu_bar_.onWindowPointerEvent(event, window_id);
+            if (!startup_blocks_input || event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+                rml_menu_bar_.cancelStartupWindowControlPress();
+            } else if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+                       event.button.windowID == window_id && event.button.button == SDL_BUTTON_LEFT) {
+                const auto scale = input::windowPixelScale(window);
+                if (rml_menu_bar_.handleStartupWindowControlPointer(
+                        event.button.x * scale.x, event.button.y * scale.y,
+                        event.type == SDL_EVENT_MOUSE_BUTTON_DOWN))
+                    return {.consumed = true};
+            }
+        } else if (!startup_blocks_input) {
+            rml_menu_bar_.cancelStartupWindowControlPress();
+        }
+        if (startup_blocks_input) {
+            switch (event.type) {
+            case SDL_EVENT_MOUSE_MOTION:
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            case SDL_EVENT_MOUSE_BUTTON_UP:
+            case SDL_EVENT_MOUSE_WHEEL:
+            case SDL_EVENT_KEY_DOWN:
+            case SDL_EVENT_KEY_UP:
+            case SDL_EVENT_TEXT_INPUT:
+            case SDL_EVENT_TEXT_EDITING:
+                return {.consumed = true};
+            default:
+                break;
+            }
+        }
         return rmlui_manager_.dispatchInputEvent(event);
     }
 
@@ -1124,6 +1158,7 @@ namespace lfs::vis::gui {
             if (!overlay) {
                 return;
             }
+            params.surface_hover = overlay->consumeSurfaceHover();
             const auto commands = overlay->consumeCommands();
             for (const auto& command : commands) {
                 switch (command.type) {
@@ -1666,13 +1701,8 @@ namespace lfs::vis::gui {
                                     const VulkanGuidePanelTarget& panel,
                                     const RenderSettings& settings,
                                     const SceneManager& scene_manager) {
-            const auto overlay = getSlamLiveOverlayData();
+            const auto overlay = getSlamLiveOverlayData(scene_manager.getScene());
             if (!overlay.active || !overlay.options.show_overlays)
-                return;
-            const auto& scene = scene_manager.getScene();
-            const auto root_uuid = core::Uuid::from_string(overlay.root_uuid);
-            const auto* root_node = root_uuid ? scene.getNodeByUuid(*root_uuid) : nullptr;
-            if (!root_node || !scene.isNodeEffectivelyVisible(root_node->id))
                 return;
 
             const float unit = std::max(0.15f, overlay.scale_unit);
@@ -1705,14 +1735,10 @@ namespace lfs::vis::gui {
             }
 
             // 2. Active tracked 3D sparse SLAM sighting rays + delicate glowing emerald landmark sparks.
-            if (overlay.options.show_sighting_rays && overlay.has_sighting_origin) {
+            if (overlay.options.show_sighting_rays) {
                 const glm::vec4 ray_col(0.16f, 0.96f, 0.62f, 0.24f);
-                const bool per_ray_origin =
-                    overlay.sighting_ray_origins.size() == overlay.sighting_ray_targets.size();
-                for (size_t i = 0; i < overlay.sighting_ray_targets.size(); ++i) {
-                    const glm::vec3 origin = per_ray_origin ? overlay.sighting_ray_origins[i]
-                                                            : overlay.sighting_origin;
-                    addProjectedOverlayLine(params, panel, settings, origin, overlay.sighting_ray_targets[i],
+                for (const auto& ray : overlay.sighting_rays) {
+                    addProjectedOverlayLine(params, panel, settings, ray.origin, ray.target,
                                             ray_col, 1.05f, true);
                 }
             }
@@ -2401,11 +2427,8 @@ namespace lfs::vis::gui {
                     const float radius = unit * 0.25f + ring.max_radius * p;
                     const float alpha = std::pow(1.0f - p, 1.3f) * 0.95f;
                     const glm::vec4 rcol(0.18f, 0.98f, 0.62f, alpha);
-                    const glm::vec3 up = glm::normalize(ring.up);
-                    const glm::vec3 ref = std::abs(up.y) < 0.9f ? glm::vec3(0.0f, 1.0f, 0.0f)
-                                                                : glm::vec3(1.0f, 0.0f, 0.0f);
-                    const glm::vec3 u = glm::normalize(glm::cross(up, ref));
-                    const glm::vec3 v = glm::normalize(glm::cross(up, u));
+                    const glm::vec3 u(0.0f, 0.0f, -1.0f);
+                    const glm::vec3 v(-1.0f, 0.0f, 0.0f);
                     constexpr int kSegs = 48;
                     glm::vec3 prev = ring.center + u * radius;
                     for (int s = 1; s <= kSegs; ++s) {
@@ -3402,6 +3425,8 @@ namespace lfs::vis::gui {
             std::vector<std::shared_ptr<const lfs::core::Camera>> cameras;
             std::vector<int> uids;
             std::vector<int> all_uid_list;
+            std::array<std::unordered_map<std::string, int>, 2> recent_temporal_uids;
+            std::unordered_map<std::string, int> displayed_thumbnail_by_view;
             std::vector<glm::mat4> models;
             std::vector<glm::vec3> positions;
             std::vector<CameraFrustumStyle> styles;
@@ -3796,11 +3821,13 @@ namespace lfs::vis::gui {
             thumbnail_cache.beginFrame();
             const std::uint64_t camera_list_generation = scene.cameraListGeneration();
             const std::uint64_t scene_render_generation = scene.renderGeneration();
-            const bool camera_data_changed =
-                cache.scene != &scene ||
-                cache.camera_list_generation != camera_list_generation ||
-                cache.scene_render_generation != scene_render_generation ||
-                cache.frustum_scale != settings.camera_frustum_scale;
+            const auto temporal_camera_frame = scene.temporalCameraFrame();
+            const bool dataset_changed = cache.scene != &scene ||
+                                         cache.camera_list_generation != camera_list_generation;
+            const bool temporal_frame_changed = cache.key.temporal_camera_frame != temporal_camera_frame;
+            const bool camera_data_changed = dataset_changed || temporal_frame_changed ||
+                                             cache.scene_render_generation != scene_render_generation ||
+                                             cache.frustum_scale != settings.camera_frustum_scale;
             auto& frustum_cache = cameraFrustumCache();
             const int hovered_camera_id = rendering_manager.getHoveredCameraId();
             const auto selection_generation = static_cast<std::uint64_t>(scene_manager.selectionState().generation());
@@ -3809,7 +3836,7 @@ namespace lfs::vis::gui {
                                       : nullptr;
             const std::uint64_t loss_generation = trainer ? trainer->cameraLossColorGeneration() : 0;
 
-            if (camera_data_changed) {
+            if (dataset_changed) {
                 const auto all_cameras_snapshot = scene.getAllCamerasCached();
                 const auto& all_cameras = *all_cameras_snapshot;
                 std::unordered_set<int> scene_camera_uids;
@@ -3819,6 +3846,14 @@ namespace lfs::vis::gui {
                         scene_camera_uids.insert(camera->uid());
                 }
 
+                thumbnail_cache.beginDataset(&scene, camera_list_generation);
+                thumbnail_cache.pruneTo(scene_camera_uids);
+                cache.displayed_thumbnail_by_view.clear();
+                for (auto& recent : cache.recent_temporal_uids)
+                    recent.clear();
+            }
+
+            if (camera_data_changed) {
                 const auto cameras_snapshot = scene.getVisibleCamerasCached();
                 const auto& cameras = *cameras_snapshot;
                 frustum_cache.begin(scene, scene_render_generation, settings.camera_frustum_scale);
@@ -3861,8 +3896,6 @@ namespace lfs::vis::gui {
                 cache.camera_list_generation = camera_list_generation;
                 cache.scene_render_generation = scene_render_generation;
                 cache.frustum_scale = settings.camera_frustum_scale;
-                thumbnail_cache.beginDataset(&scene, camera_list_generation);
-                thumbnail_cache.pruneTo(scene_camera_uids);
             }
 
             const bool priority_changed = camera_data_changed || !cache.valid ||
@@ -3905,6 +3938,38 @@ namespace lfs::vis::gui {
                 thumbnail_cache.resolvePlacements(cache.uids,
                                                   cache.thumbnail_indices,
                                                   cache.thumbnail_placements);
+                if (temporal_camera_frame) {
+                    for (size_t i = 0; i < cache.cameras.size(); ++i) {
+                        const auto& camera = cache.cameras[i];
+                        if (!camera || !camera->capture_seconds())
+                            continue;
+                        if (cache.thumbnail_indices[i] >= 0) {
+                            cache.displayed_thumbnail_by_view.insert_or_assign(camera->image_name(), camera->uid());
+                            continue;
+                        }
+                        // Keep sampling the last uploaded image of this view until
+                        // the current observation is available in the atlas.
+                        const auto use_ready_thumbnail = [&](const int uid) {
+                            if (const auto placement = thumbnail_cache.placement(uid)) {
+                                cache.thumbnail_placements[i] = *placement;
+                                cache.thumbnail_indices[i] = static_cast<int>(i);
+                                cache.displayed_thumbnail_by_view.insert_or_assign(camera->image_name(), uid);
+                                return true;
+                            }
+                            return false;
+                        };
+                        for (const auto& recent : cache.recent_temporal_uids) {
+                            const auto previous = recent.find(camera->image_name());
+                            if (previous != recent.end() && use_ready_thumbnail(previous->second))
+                                break;
+                        }
+                        if (cache.thumbnail_indices[i] < 0) {
+                            const auto previous = cache.displayed_thumbnail_by_view.find(camera->image_name());
+                            if (previous != cache.displayed_thumbnail_by_view.end())
+                                (void)use_ready_thumbnail(previous->second);
+                        }
+                    }
+                }
                 cache.thumbnail_atlas_generation = thumbnail_atlas_generation;
             }
 
@@ -3912,6 +3977,7 @@ namespace lfs::vis::gui {
                 .scene_identity = reinterpret_cast<std::uintptr_t>(&scene),
                 .camera_list_generation = camera_list_generation,
                 .scene_render_generation = scene_render_generation,
+                .temporal_camera_frame = temporal_camera_frame,
                 .view_projection_hash = 0,
                 .hovered_camera_id = hovered_camera_id,
                 .selected_set_generation = selection_generation,
@@ -4336,7 +4402,25 @@ namespace lfs::vis::gui {
                         }
                     }
                 }
-                thumbnail_cache.pruneTo(needed_uids);
+                auto retained_uids = needed_uids;
+                if (temporal_camera_frame) {
+                    for (const auto& [_, uid] : cache.displayed_thumbnail_by_view)
+                        retained_uids.insert(uid);
+                    for (const auto& recent : cache.recent_temporal_uids) {
+                        for (const auto& [_, uid] : recent)
+                            retained_uids.insert(uid);
+                    }
+                    if (temporal_frame_changed) {
+                        cache.recent_temporal_uids[1] = std::move(cache.recent_temporal_uids[0]);
+                        auto& current = cache.recent_temporal_uids[0];
+                        current.clear();
+                        for (const auto& camera : cache.cameras) {
+                            if (camera && camera->capture_seconds())
+                                current.emplace(camera->image_name(), camera->uid());
+                        }
+                    }
+                }
+                thumbnail_cache.pruneTo(retained_uids);
                 const std::vector<int> selected_uid_list(selected_uids.begin(), selected_uids.end());
                 const std::vector<int> needed_uid_list(needed_uids.begin(), needed_uids.end());
                 const auto thumbnail_order = cameraThumbnailRequestOrder(
@@ -4475,21 +4559,31 @@ namespace lfs::vis::gui {
                 const auto* gui = services().guiOrNull();
                 return gui && gui->gizmo().cropToolVolumeNodeId() == id;
             };
-            const auto selected_cropbox_is_visible = [&]() {
-                if (!scene_state || !scene_manager)
-                    return true;
-                const core::NodeId selected_id = scene_manager->getSelectedNodeCropBoxId();
-                return activeVolumeGuideVisible(gizmo.cropbox_affects_render, selected_id, scene_state->cropboxes);
+            // The pending outline belongs to the previewed volume, which need not be the selected one.
+            const auto previewed = [](const core::NodeId published, const core::NodeId selected) {
+                return published != core::NULL_NODE ? published : selected;
             };
-            const auto selected_ellipsoid_is_visible = [&]() {
+            const core::NodeId previewed_cropbox_id = previewed(
+                gizmo.cropbox_node_id, scene_manager ? scene_manager->getSelectedNodeCropBoxId() : core::NULL_NODE);
+            const core::NodeId previewed_ellipsoid_id = previewed(
+                gizmo.ellipsoid_node_id, scene_manager ? scene_manager->getSelectedNodeEllipsoidId() : core::NULL_NODE);
+            const core::NodeId previewed_polygon_id = previewed(
+                gizmo.crop_polygon_node_id,
+                scene_manager ? scene_manager->getSelectedNodeCropPolygonId() : core::NULL_NODE);
+            const auto previewed_cropbox_is_visible = [&]() {
                 if (!scene_state || !scene_manager)
                     return true;
-                const core::NodeId selected_id = scene_manager->getSelectedNodeEllipsoidId();
-                return activeVolumeGuideVisible(gizmo.ellipsoid_affects_render, selected_id, scene_state->ellipsoids);
+                return activeVolumeGuideVisible(gizmo.cropbox_affects_render, previewed_cropbox_id,
+                                                scene_state->cropboxes);
+            };
+            const auto previewed_ellipsoid_is_visible = [&]() {
+                if (!scene_state || !scene_manager)
+                    return true;
+                return activeVolumeGuideVisible(gizmo.ellipsoid_affects_render, previewed_ellipsoid_id,
+                                                scene_state->ellipsoids);
             };
 
-            if (gizmo.cropbox_active && selected_cropbox_is_visible() &&
-                (!scene_manager || !point_crop(scene_manager->getSelectedNodeCropBoxId()))) {
+            if (gizmo.cropbox_active && previewed_cropbox_is_visible() && !point_crop(previewed_cropbox_id)) {
                 appendProjectedBox(params, panel, settings,
                                    gizmo.cropbox_min,
                                    gizmo.cropbox_max,
@@ -4498,8 +4592,7 @@ namespace lfs::vis::gui {
                                    2.0f);
             }
 
-            if (gizmo.ellipsoid_active && selected_ellipsoid_is_visible() &&
-                (!scene_manager || !point_crop(scene_manager->getSelectedNodeEllipsoidId()))) {
+            if (gizmo.ellipsoid_active && previewed_ellipsoid_is_visible() && !point_crop(previewed_ellipsoid_id)) {
                 appendProjectedEllipsoid(params, panel, settings,
                                          gizmo.ellipsoid_radii,
                                          gizmo.ellipsoid_transform,
@@ -4509,8 +4602,8 @@ namespace lfs::vis::gui {
 
             const auto selected_polygon_id = scene_manager ? scene_manager->getSelectedNodeCropPolygonId()
                                                            : core::NULL_NODE;
-            if (gizmo.crop_polygon_active && !point_crop(selected_polygon_id) &&
-                (!scene_state || activeVolumeGuideVisible(gizmo.crop_polygon_affects_render, selected_polygon_id,
+            if (gizmo.crop_polygon_active && !point_crop(previewed_polygon_id) &&
+                (!scene_state || activeVolumeGuideVisible(gizmo.crop_polygon_affects_render, previewed_polygon_id,
                                                           scene_state->crop_polygons))) {
                 appendProjectedCropPolygon(params, panel, settings,
                                            gizmo.crop_polygon_vertices,
@@ -4550,7 +4643,7 @@ namespace lfs::vis::gui {
                 if (!cb.data || !cb.effectively_visible || (cb.node_id != selected_cropbox_id && !point_crop(cb.node_id))) {
                     continue;
                 }
-                const bool use_pending = gizmo.cropbox_active && cb.node_id == selected_cropbox_id && pending_belongs_to(cb.node_id);
+                const bool use_pending = gizmo.cropbox_active && cb.node_id == previewed_cropbox_id && pending_belongs_to(cb.node_id);
                 const glm::vec3 box_min = use_pending ? gizmo.cropbox_min : cb.data->min;
                 const glm::vec3 box_max = use_pending ? gizmo.cropbox_max : cb.data->max;
                 const glm::mat4 world_transform = use_pending ? gizmo.cropbox_transform : cb.world_transform;
@@ -4568,7 +4661,7 @@ namespace lfs::vis::gui {
                 if (!el.data || !el.effectively_visible || (el.node_id != selected_ellipsoid_id && !point_crop(el.node_id))) {
                     continue;
                 }
-                const bool use_pending = gizmo.ellipsoid_active && el.node_id == selected_ellipsoid_id && pending_belongs_to(el.node_id);
+                const bool use_pending = gizmo.ellipsoid_active && el.node_id == previewed_ellipsoid_id && pending_belongs_to(el.node_id);
                 const glm::vec3 radii = use_pending ? gizmo.ellipsoid_radii : el.data->radii;
                 const glm::mat4 world_transform = use_pending ? gizmo.ellipsoid_transform : el.world_transform;
                 const float flash = std::clamp(el.data->flash_intensity, 0.0f, 1.0f);
@@ -4584,7 +4677,7 @@ namespace lfs::vis::gui {
                     continue;
                 }
                 const float flash = std::clamp(polygon.data->flash_intensity, 0.0f, 1.0f);
-                const bool use_pending = gizmo.crop_polygon_active && polygon.node_id == selected_polygon_id && pending_belongs_to(polygon.node_id);
+                const bool use_pending = gizmo.crop_polygon_active && polygon.node_id == previewed_polygon_id && pending_belongs_to(polygon.node_id);
                 appendProjectedCropPolygon(params, panel, settings,
                                            use_pending ? gizmo.crop_polygon_vertices : polygon.data->vertices,
                                            use_pending ? gizmo.crop_polygon_half_depth : polygon.data->half_depth,
@@ -4704,6 +4797,11 @@ namespace lfs::vis::gui {
                         (kPivotDurationSec - time_since_set) * 1000.0f);
                     rendering_manager.setPivotAnimationEndTime(
                         std::chrono::steady_clock::now() + std::chrono::milliseconds(remaining_ms));
+                }
+                if (scene_manager && settings.focus_point_locked && settings.show_focus_point &&
+                    RenderingManager::viewportDepthOfFieldActive(settings, scene_manager) &&
+                    (panel.viewport->getViewMatrix() * glm::vec4(settings.focus_point, 1.0f)).z < 0.0f) {
+                    appendPivotShaderOverlay(params, panel, settings, settings.focus_point, 1.0f);
                 }
                 if (settings.show_pivot || pivot_animation_active) {
                     const float opacity = settings.show_pivot
@@ -5711,7 +5809,11 @@ namespace lfs::vis::gui {
         } catch (const std::exception& e) {
             LOG_WARN("Overlay font atlas: failed to resolve regular font path: {}", e.what());
         }
-        lfs::rendering::ScreenOverlayRenderer::setTextMeasureFn(&measureOverlayText);
+        // The Python extension and the visualizer both link the renderer statically.
+        // Store the metric provider on the same renderer used to draw the text.
+        if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr) {
+            rendering->getScreenOverlayRenderer()->setTextMeasureFn(&measureOverlayText);
+        }
     }
 
     void GuiManager::applyUiScale(float scale) {
@@ -5849,6 +5951,32 @@ namespace lfs::vis::gui {
         rmlui_manager_.setPreviewMemoryProvider([this](std::string_view key) {
             return async_tasks_.assistedMasking().sequencePreview(key);
         });
+        rmlui_manager_.setPreviewCameraUndistortResolver(
+            [this](const int cam_uid, const int view_index, const bool undistort)
+                -> std::optional<lfs::core::UndistortParams> {
+                auto* const scene_mgr = viewer_ ? viewer_->getSceneManager() : nullptr;
+                if (!scene_mgr)
+                    return std::nullopt;
+                const auto cam = scene_mgr->getScene().getCameraByUid(cam_uid);
+                if (!cam)
+                    return std::nullopt;
+                if (view_index >= 0) {
+                    const auto plan = lfs::core::plan_camera_views_default(*cam);
+                    if (static_cast<size_t>(view_index) < plan.size())
+                        return plan[static_cast<size_t>(view_index)].params;
+                    return std::nullopt;
+                }
+                if (view_index == lfs::core::events::cmd::kRawCameraViewIndex)
+                    return std::nullopt;
+                if (undistort) {
+                    const auto plan = lfs::core::plan_camera_views_default(*cam);
+                    if (!plan.empty())
+                        return plan[0].params;
+                    if (cam->is_undistort_precomputed())
+                        return cam->undistort_params();
+                }
+                return std::nullopt;
+            });
         initDevResourceHotReload();
 
         startup_overlay_.init(&rmlui_manager_);
@@ -6393,6 +6521,7 @@ namespace lfs::vis::gui {
             video_widget_->shutdown();
 
         rmlui_manager_.setPreviewMemoryProvider({});
+        rmlui_manager_.setPreviewCameraUndistortResolver({});
         async_tasks_.shutdown();
 
         const bool need_gil = lfs::python::get_main_thread_state() != nullptr;
@@ -6435,7 +6564,9 @@ namespace lfs::vis::gui {
 
         drag_drop_.shutdown();
         destroyCustomCursors();
-        lfs::rendering::ScreenOverlayRenderer::setTextMeasureFn({});
+        if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr) {
+            rendering->getScreenOverlayRenderer()->setTextMeasureFn({});
+        }
         g_overlay_atlas = {};
         // The process-wide camera cache owns device-local atlas pages. Dataset
         // camera thumbnails can span several pages, so release all of them while
@@ -6551,6 +6682,80 @@ namespace lfs::vis::gui {
                   PanelSpace::ViewportOverlay, 950);
     }
 
+    static CameraDepthOfField viewportOptics(const RenderSettings& settings, const glm::mat4& view) {
+        CameraDepthOfField effects{.focus_distance = settings.focusDistanceForView(view),
+                                   .pupil_radius = settings.depth_of_field
+                                                       ? settings.focal_length_mm * settings.lens_scene_units_per_meter /
+                                                             (2000.f * settings.aperture_fstop)
+                                                       : 0.0f,
+                                   .focal_length_mm = settings.focal_length_mm,
+                                   .near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
+                                   .far_plane = settings.depth_clip_enabled ? settings.depth_clip_far
+                                                                            : lfs::rendering::DEFAULT_FAR_PLANE,
+                                   .chromatic = hasChromaticAberration(settings)
+                                                    ? glm::vec2(settings.chromatic_shift * (settings.chromatic_reverse ? -0.01f : 0.01f),
+                                                                settings.chromatic_edge_bias * 0.01f)
+                                                    : glm::vec2(0.0f)};
+        if (hasCameraAtmosphere(settings)) {
+            const bool fog = settings.haze_mode == 1;
+            const auto pose = glm::inverse(view);
+            const auto rotation = glm::quat_cast(glm::mat3(pose));
+            const glm::vec3 wind{settings.haze_offset_x, 0.0, settings.haze_offset_z};
+            effects.air = {settings.haze_color, settings.haze_strength * (fog ? 0.01f : 0.0035f)};
+            effects.atmosphere = {settings.haze_start, (fog ? -1.0f : 1.0f) / settings.haze_visibility,
+                                  settings.haze_scale * 0.01f, settings.haze_turbulence * 0.01f};
+            effects.camera_rotation = {rotation.x, rotation.y, rotation.z, rotation.w};
+            effects.atmosphere_origin = {glm::vec3(pose[3]) / settings.haze_visibility - wind,
+                                         settings.haze_variation * 0.01f};
+        }
+        return effects;
+    }
+
+    static void bindViewportSceneLayers(VulkanViewportPassParams& params,
+                                        RenderingManager::VulkanMeshFrame& mesh_frame) {
+        params.mesh_view_projection = mesh_frame.view_projection;
+        params.mesh_camera_position = mesh_frame.camera_position;
+        params.mesh_camera_backward = mesh_frame.camera_backward;
+        params.mesh_depth_view = mesh_frame.depth_view;
+        params.mesh_depth_view_min = mesh_frame.depth_view_min;
+        params.mesh_depth_view_max = mesh_frame.depth_view_max;
+        params.mesh_depth_grayscale = mesh_frame.depth_grayscale;
+        params.mesh_items = std::move(mesh_frame.items);
+        params.mesh_panels = std::move(mesh_frame.panels);
+        params.environment = std::move(mesh_frame.environment);
+        params.depth_blit = mesh_frame.depth_blit;
+        params.split_view = std::move(mesh_frame.split_view);
+    }
+
+    static void matchViewportOpticsDepth(VulkanViewportPassParams& params,
+                                         const RenderingManager::VulkanMeshFrame& mesh_frame) {
+        const bool has_scene_image = params.external_scene_image_view != VK_NULL_HANDLE ||
+                                     params.scene_image;
+        const bool matched_color = mesh_frame.dof_color_generation != 0 &&
+                                   (mesh_frame.dof_color_view != VK_NULL_HANDLE
+                                        ? params.external_scene_image_view == mesh_frame.dof_color_view &&
+                                              params.external_scene_image_generation == mesh_frame.dof_color_generation
+                                        : params.scene_image &&
+                                              params.scene_source_generation == mesh_frame.dof_color_generation);
+        const bool matched_depth = params.depth_blit.external_image_view != VK_NULL_HANDLE &&
+                                   !params.depth_blit.depth_is_ndc &&
+                                   params.depth_blit.external_image_view == mesh_frame.depth_blit.external_image_view &&
+                                   params.depth_blit.external_image_generation == mesh_frame.depth_blit.external_image_generation;
+        // The scene capture still reads the composed frame if depth is missing.
+        params.camera_dof_depth_ready = has_scene_image
+                                            ? matched_color && matched_depth
+                                            : params.depth_blit.external_image_view == VK_NULL_HANDLE;
+    }
+
+    void GuiManager::bindViewportScene(VulkanViewportPassParams& params, RenderingManager& rendering,
+                                       std::size_t frame_slot, bool export_locked) const {
+        auto mesh_frame = rendering.getVulkanMeshFrame();
+        bindViewportSceneLayers(params, mesh_frame);
+        // Bind interop after scene layers because split stitching reads split_view.
+        rendering.bindViewportInteropParams(params, frame_slot, export_locked);
+        matchViewportOpticsDepth(params, mesh_frame);
+    }
+
     VulkanViewportPassParams GuiManager::buildVulkanViewportParams(const VkExtent2D extent,
                                                                    const std::size_t frame_slot) const {
         const bool has_viewport_layout =
@@ -6569,6 +6774,11 @@ namespace lfs::vis::gui {
             const auto settings = rendering_manager->getSettings();
             params.scene_upscaler = sceneUpscalerBackendFromId(settings.scene_upscaler)
                                         .value_or(SceneUpscalerBackend::Native);
+            const auto* const scene = viewer_->getSceneManager();
+            params.camera_effects_enabled = cameraEffectsNeedDepth(settings) || hasChromaticAberration(settings);
+            if (!export_locked && RenderingManager::viewportCameraEffectsActive(settings, scene)) {
+                params.camera_dof = viewportOptics(settings, viewer_->getViewport().getViewMatrix());
+            }
             params.background_color = settings.background_color;
             params.grid_enabled =
                 settings.show_grid &&
@@ -6663,26 +6873,10 @@ namespace lfs::vis::gui {
 
         if (auto* const rendering_manager = viewer_ ? viewer_->getRenderingManager() : nullptr) {
             appendScreenOverlayCommandOverlays(params, rendering_manager->getScreenOverlayRenderer());
+            if (export_locked)
+                params.surface_hover.reset();
 
-            // Pull GPU mesh / environment frame populated by renderVulkanFrame.
-            // vulkan_viewport_pass rasterizes these on the GPU.
-            auto mesh_frame = rendering_manager->getVulkanMeshFrame();
-            params.mesh_view_projection = mesh_frame.view_projection;
-            params.mesh_camera_position = mesh_frame.camera_position;
-            params.mesh_camera_backward = mesh_frame.camera_backward;
-            params.mesh_depth_view = mesh_frame.depth_view;
-            params.mesh_depth_view_min = mesh_frame.depth_view_min;
-            params.mesh_depth_view_max = mesh_frame.depth_view_max;
-            params.mesh_depth_grayscale = mesh_frame.depth_grayscale;
-            params.mesh_items = std::move(mesh_frame.items);
-            params.mesh_panels = std::move(mesh_frame.panels);
-            params.environment = std::move(mesh_frame.environment);
-            params.depth_blit = std::move(mesh_frame.depth_blit);
-            params.split_view = std::move(mesh_frame.split_view);
-            // Late bind: interop-owned scene / depth-blit / split-view fields. Must
-            // run after params.split_view is populated (split stitching is gated on
-            // params.split_view.enabled).
-            rendering_manager->bindViewportInteropParams(params, frame_slot, export_locked);
+            bindViewportScene(params, *rendering_manager, frame_slot, export_locked);
         }
 
         // Use the same window-relative snapshot as cursor selection and hit tests.
@@ -6797,6 +6991,59 @@ namespace lfs::vis::gui {
         return params;
     }
 
+    namespace {
+        bool bindViewportFrameInterop(VulkanContext& context, const VulkanContext::Frame& frame,
+                                      ViewportInteropService& interop) {
+            // Interop image barriers must be recorded outside dynamic rendering (#1575).
+            const bool finished = context.finishActiveRendering(frame.command_buffer);
+            if (finished)
+                interop.recordFrameBarriers(frame.command_buffer, context);
+            const bool restarted = finished && context.restartActiveRendering(frame.command_buffer, frame);
+            const auto completion = interop.frameCompletion();
+            LOG_TIMER_THRESHOLD("gui_render.vksplat_completion_wait_submit", 0.25);
+            const bool synchronized = completion.semaphore == VK_NULL_HANDLE || completion.value == 0 ||
+                                      context.addFrameTimelineWait(completion.semaphore, completion.value,
+                                                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            return restarted && synchronized;
+        }
+    } // namespace
+
+    bool GuiManager::recordOffscreenViewport(VulkanContext& context, const VulkanContext::Frame& frame,
+                                             ViewportInteropService& interop, RenderingManager::VulkanMeshFrame mesh,
+                                             const RenderSettings& settings, const glm::mat4& view,
+                                             std::uint32_t render_scale) {
+        if (!bindViewportFrameInterop(context, frame, interop))
+            return false;
+        VulkanViewportPassParams params{};
+        params.frame_slot = frame.frame_slot;
+        params.viewport_size = {frame.extent.width, frame.extent.height};
+        params.framebuffer_scale = {1.f, 1.f};
+        params.background_color = settings.background_color;
+        params.camera_effects_frame = &frame;
+        params.camera_effects_enabled = cameraEffectsNeedDepth(settings) || hasChromaticAberration(settings);
+        params.camera_dof = viewportOptics(settings, view);
+        params.camera_dof.render_scale = static_cast<float>(render_scale);
+        bindViewportSceneLayers(params, mesh);
+        interop.bindViewportParams(params, frame.frame_slot, false, false);
+        matchViewportOpticsDepth(params, mesh);
+        if (params.camera_dof.needsDepth() && (!params.camera_dof_depth_ready || !context.sceneDepthSampleView(frame)))
+            return false;
+        if (!vulkan_viewport_pass_)
+            vulkan_viewport_pass_ = std::make_unique<VulkanViewportPass>();
+        if (!vulkan_viewport_pass_->init(context))
+            return false;
+        bool recorded = false;
+        params.camera_effects_recorded = &recorded;
+        vulkan_viewport_pass_->prepare(context, params);
+        vulkan_viewport_pass_->record(frame.command_buffer, frame.extent, params);
+        return recorded;
+    }
+
+    void GuiManager::releaseOffscreenViewportScratch(const std::size_t frame_slot) {
+        if (vulkan_viewport_pass_)
+            vulkan_viewport_pass_->releaseOffscreenResources(frame_slot);
+    }
+
     void GuiManager::recordVulkanViewport(VkCommandBuffer command_buffer,
                                           VkExtent2D extent,
                                           const VulkanViewportPassParams& params) {
@@ -6905,6 +7152,37 @@ namespace lfs::vis::gui {
             return;
         }
         side_dock_toggle_pending_.set(std::to_underlying(side), collapsed);
+        lfs::python::request_redraw();
+    }
+
+    void GuiManager::setBottomDockCollapsed(const bool collapsed) {
+        const bool current_target =
+            ui_visibility_resize_active_
+                ? ui_target_bottom_collapsed_
+                : (panel_layout_.isBottomDockCollapsed() !=
+                   side_dock_toggle_pending_.test(std::to_underlying(lfs::core::SideDock::Bottom)));
+        if (collapsed) {
+            rml_bottom_dock_.setVisible(false);
+        }
+        panel_layout_.setSideDockCollapsed(lfs::core::SideDock::Bottom, collapsed);
+        side_dock_toggle_pending_.reset(std::to_underlying(lfs::core::SideDock::Bottom));
+        if (ui_visibility_resize_active_)
+            ui_target_bottom_collapsed_ = collapsed;
+        if (current_target != collapsed) {
+            if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr) {
+                rendering->markDirty(DirtyFlag::VIEWPORT, FrameReason::ViewportResize,
+                                     "bottom_dock_collapse");
+            }
+        }
+        lfs::python::request_redraw();
+    }
+
+    void GuiManager::setBottomDockHeight(const float height, const int animate_ms) {
+        panel_layout_.setBottomDockHeight(height, animate_ms);
+        if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr) {
+            rendering->markDirty(DirtyFlag::VIEWPORT, FrameReason::ViewportResize,
+                                 "bottom_dock_height");
+        }
         lfs::python::request_redraw();
     }
 
@@ -7302,6 +7580,8 @@ namespace lfs::vis::gui {
             LOG_TIMER_THRESHOLD("gui_render.panel_setup.python_flush_callbacks", 0.25);
             if (!startup_plugin_preload_blocking_python && python::has_pending_graphics_callbacks())
                 python::flush_graphics_callbacks();
+            if (!startup_plugin_preload_blocking_python && python::bridge().tick_ui_callbacks)
+                python::bridge().tick_ui_callbacks();
         }
 
         bool modal_overlay_open = false;
@@ -7309,7 +7589,7 @@ namespace lfs::vis::gui {
         bool context_menu_open = false;
         bool startup_overlay_blocking = startup_overlay_.blocksUnderlayInput();
         bool startup_overlay_blocks_pointer = false;
-        bool block_underlay_input = startup_overlay_blocking;
+        bool block_underlay_input = isStartupBlockingInput();
         {
             LOG_TIMER_THRESHOLD("gui_render.panel_setup.frame_state", 0.25);
             rmlui_manager_.serviceEmojiFont();
@@ -7499,9 +7779,10 @@ namespace lfs::vis::gui {
             LOG_TIMER_THRESHOLD("gui_render.panel_setup.frame_input", 0.25);
             frame_input = buildPanelInputFromSDL(sdl_input);
             startup_overlay_input = frame_input;
-            if (modal_overlay_open || modal_overlay_pending || context_menu_open)
+            const bool startup_import_pending = isStartupLoadPending();
+            if (modal_overlay_open || modal_overlay_pending || context_menu_open || startup_import_pending)
                 startup_overlay_input = maskInputForBlockedUi(std::move(startup_overlay_input));
-            if (startup_overlay_blocking)
+            if (startup_overlay_blocking || startup_import_pending)
                 frame_input = maskInputForBlockedUi(std::move(frame_input));
             else if (startup_overlay_blocks_pointer || menu_blocks_underlay_pointer)
                 frame_input = maskPointerInputForUnderlay(std::move(frame_input));
@@ -7548,13 +7829,14 @@ namespace lfs::vis::gui {
             shell_regions.screen = {0.0f, 0.0f, screen_w, screen_h};
             shell_regions.menu = {0.0f, 0.0f, screen_w, menu_h};
 
-            if (show_main_panel_) {
+            const ScreenState shell_screen{.work_pos = {0.0f, panel_y}, .work_size = {screen_w, panel_h}};
+            if (rightDockRendered()) {
                 const float rpw = panel_layout_.getRightPanelWidth();
                 shell_regions.right_panel = {
                     screen_w - rpw,
                     panel_y,
                     rpw,
-                    panel_h,
+                    panel_layout_.computeSideDockHeight(lfs::core::SideDock::Right, show_main_panel_, ui_hidden_, shell_screen),
                 };
             }
 
@@ -7565,15 +7847,18 @@ namespace lfs::vis::gui {
                 status_bar_h,
             };
 
-            const ScreenState shell_screen{.work_pos = {0.0f, panel_y}, .work_size = {screen_w, panel_h}};
             const auto left = panel_layout_.computeLeftDockLayout(show_main_panel_, ui_hidden_, shell_screen);
+            const float left_h = panel_layout_.computeSideDockHeight(lfs::core::SideDock::Left, show_main_panel_, ui_hidden_, shell_screen);
             const bool dragging = panel_layout_.isLeftDockResizing() && frame_input.mouse_down[0];
             const bool over_left_edge =
-                PanelLayoutManager::leftDockResizeHovered(left, frame_input, panel_y, panel_h);
+                !panel_layout_.isBottomDockResizing() &&
+                !panel_layout_.isPositionOverBottomDockResizeEdge(
+                    frame_input.mouse_x, frame_input.mouse_y, show_main_panel_, ui_hidden_, shell_screen) &&
+                PanelLayoutManager::leftDockResizeHovered(left, frame_input, panel_y, left_h);
             if (!block_underlay_input && left.panel_width > 0.0f && (dragging || over_left_edge)) {
                 // Paint inside the dock separator; the pointer band also extends into the viewport.
                 shell_regions.left_resize = {left.edge_min_x, panel_y,
-                                             left.panel_x + left.panel_width - left.edge_min_x, panel_h};
+                                             left.panel_x + left.panel_width - left.edge_min_x, left_h};
                 shell_regions.left_resize_active = dragging;
             }
             rml_shell_frame_.render(shell_regions);
@@ -7686,6 +7971,13 @@ namespace lfs::vis::gui {
             };
             screen.any_item_active = rmlui_manager_.anyItemActive();
         }
+        const bool bottom_dock_animating = panel_layout_.tickBottomDockAnimation();
+        if (bottom_dock_animating) {
+            if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr) {
+                rendering->markDirty(DirtyFlag::VIEWPORT, FrameReason::ViewportResize,
+                                     "bottom_dock_anim");
+            }
+        }
         panel_layout_.enforceWidthConstraints(show_main_panel_, ui_hidden_, screen);
         viewport_layout_ = panel_layout_.computeViewportLayout(
             show_main_panel_, ui_hidden_, window_states_["python_console"], screen);
@@ -7695,7 +7987,11 @@ namespace lfs::vis::gui {
         const bool left_dock_rendered = panel_layout_.willRenderLeftDock(show_main_panel_, ui_hidden_, screen);
         const float bottom_dock_reserved_height =
             panel_layout_.computeBottomDockReservedHeight(show_main_panel_, ui_hidden_, screen);
+        const bool extend_left = panel_layout_.bottomDockExtendsTo(lfs::core::SideDock::Left);
+        const bool extend_right = panel_layout_.bottomDockExtendsTo(lfs::core::SideDock::Right);
         const bool ui_layout_changed =
+            extend_left != last_ui_layout_extend_left_ ||
+            extend_right != last_ui_layout_extend_right_ ||
             std::abs(screen.work_pos.x - last_ui_layout_work_pos_.x) > 0.5f ||
             std::abs(screen.work_pos.y - last_ui_layout_work_pos_.y) > 0.5f ||
             std::abs(screen.work_size.x - last_ui_layout_work_size_.x) > 0.5f ||
@@ -7751,6 +8047,8 @@ namespace lfs::vis::gui {
             last_ui_layout_scene_ratio_ = panel_layout_.getScenePanelRatio();
             last_ui_layout_python_console_w_ = panel_layout_.getPythonConsoleWidth();
             last_ui_layout_bottom_dock_h_ = bottom_dock_reserved_height;
+            last_ui_layout_extend_left_ = extend_left;
+            last_ui_layout_extend_right_ = extend_right;
             last_ui_layout_left_dock_w_ = panel_layout_.getLeftDockWidth();
             last_ui_layout_left_collapsed_ = panel_layout_.isLeftDockCollapsed();
             last_ui_layout_right_rendered_ = rightDockRendered();
@@ -7765,6 +8063,115 @@ namespace lfs::vis::gui {
             last_ui_layout_panel_visibility_revision_ = reg.visibility_revision();
         }
 
+        // Resolve bottom dock visibility and resize before laying out either side.
+        const bool right_resize_active = rml_right_panel_.isResizeInteractionActive();
+        const bool side_resize_active = right_resize_active ||
+                                        (panel_layout_.isResizeInteractionActive() && !panel_layout_.isBottomDockResizing());
+        PanelInputState masked_bottom_input;
+        if (side_resize_active)
+            masked_bottom_input = maskPointerInputForUnderlay(panel_input);
+        const auto& bottom_input = side_resize_active ? masked_bottom_input : panel_input;
+        const float bottom_dock_h = bottom_dock_reserved_height;
+        const auto bottom_dock_layout = panel_layout_.computeBottomDockHorizontalLayout(
+            show_main_panel_, ui_hidden_, screen);
+        const float bottom_dock_x = bottom_dock_layout.x;
+        const float bottom_dock_w = bottom_dock_layout.width;
+        const float bottom_dock_y =
+            screen.work_pos.y + screen.work_size.y - bottom_dock_h;
+        const float bottom_dock_grip_h = PanelLayoutManager::DOCK_GRIP_H * current_ui_scale_;
+        const bool pointer_over_bottom_dock =
+            panel_layout_.isBottomDockVisible() &&
+            pointInRect(bottom_input.mouse_x, bottom_input.mouse_y,
+                        glm::vec2{bottom_dock_x, bottom_dock_y},
+                        glm::vec2{bottom_dock_w, bottom_dock_h});
+        const bool pointer_over_bottom_dock_edge =
+            panel_layout_.isBottomDockExpanded() &&
+            bottom_dock_layout.containsResizePointer(bottom_input.mouse_x, bottom_input.mouse_y,
+                                                     bottom_dock_y, current_ui_scale_);
+        const bool pointer_targets_bottom_dock =
+            pointer_over_bottom_dock || pointer_over_bottom_dock_edge;
+        if (pointer_targets_bottom_dock &&
+            (hasMouseButtonClicked(sdl_input) || hasMouseButtonDown(sdl_input))) {
+            bottom_dock_pointer_live_capture_ = true;
+        }
+        const bool panel_layout_resize_active = panel_layout_.isResizingPanel();
+        const bool bottom_dock_pointer_activity =
+            hasPointerActivity(sdl_input) &&
+            (pointer_targets_bottom_dock || bottom_dock_pointer_live_capture_ ||
+             panel_layout_resize_active);
+        const bool bottom_dock_input_activity =
+            bottom_dock_pointer_activity ||
+            hasKeyboardActivity(sdl_input);
+        const auto make_bottom_dock_chrome = [&](const float height) {
+            return BottomDockLayout{
+                .pos = {bottom_dock_x, screen.work_pos.y + screen.work_size.y - height},
+                .size = {bottom_dock_w, height},
+                .grip_h = bottom_dock_grip_h,
+                .tab_bar_h = PanelLayoutManager::TAB_BAR_H * current_ui_scale_,
+                .separator_h = current_ui_scale_,
+            };
+        };
+        const auto bottom_dock_active_before_input = panel_layout_.getBottomDockActiveTab();
+        rml_bottom_dock_.setVisible(panel_layout_.isBottomDockExpanded());
+        if (panel_layout_.isBottomDockExpanded()) {
+            const auto bottom_dock_rml_layout = make_bottom_dock_chrome(bottom_dock_h);
+            if (reg.isPositionOverFloatingPanel(bottom_input.mouse_x, bottom_input.mouse_y))
+                rml_bottom_dock_.processInput(bottom_dock_rml_layout, maskInputForBlockedUi(bottom_input));
+            else
+                rml_bottom_dock_.processInput(bottom_dock_rml_layout, bottom_input);
+            if (rml_bottom_dock_.wantsInput())
+                guiFocusState().want_capture_mouse = true;
+            if (rml_bottom_dock_.wantsKeyboard())
+                guiFocusState().want_capture_keyboard = true;
+        }
+        const bool bottom_dock_active_tab_changed =
+            bottom_dock_active_before_input != panel_layout_.getBottomDockActiveTab();
+        const bool bottom_dock_requires_live_layout =
+            ui_layout_changed || panel_layout_resize_active || bottom_dock_animating ||
+            bottom_dock_registry_needs_animation || sequencer_ui_.needsAnimationFrame() ||
+            bottom_dock_input_activity || rml_bottom_dock_.needsAnimationFrame() ||
+            bottom_dock_active_tab_changed;
+        if (block_underlay_input || !bottom_dock_requires_live_layout) {
+            panel_layout_.renderBottomDockCached(draw_ctx, show_main_panel_, ui_hidden_,
+                                                 bottom_input, screen);
+        } else {
+            panel_layout_.renderBottomDock(draw_ctx, show_main_panel_, ui_hidden_,
+                                           bottom_input, screen);
+        }
+        rml_bottom_dock_.setVisible(panel_layout_.isBottomDockExpanded());
+        std::vector<TabSnapshot> bottom_dock_tab_snaps;
+        const auto& bottom_dock_tabs = panel_layout_.bottomDockTabs();
+        bottom_dock_tab_snaps.reserve(bottom_dock_tabs.size());
+        for (const auto& tab : bottom_dock_tabs) {
+            bottom_dock_tab_snaps.push_back({
+                .id = tab.id,
+                .label = tab.label,
+                .dom_id = makeRmlTabDomId(tab.id),
+                .closeable = true,
+            });
+        }
+        if (panel_layout_.isBottomDockExpanded()) {
+            // Resize input can change the height this frame; draw at the new edge.
+            auto bottom_dock_rml_layout = make_bottom_dock_chrome(
+                panel_layout_.computeBottomDockReservedHeight(show_main_panel_, ui_hidden_, screen));
+            bottom_dock_rml_layout.grip_hovered = panel_layout_.isBottomDockHoveringEdge();
+            bottom_dock_rml_layout.grip_active = panel_layout_.isBottomDockResizing();
+            rml_bottom_dock_.render(bottom_dock_rml_layout, bottom_dock_tab_snaps,
+                                    panel_layout_.getBottomDockActiveTab(),
+                                    bottom_input.screen_x, bottom_input.screen_y,
+                                    bottom_input.screen_w, bottom_input.screen_h);
+        }
+        if (!hasMouseButtonDown(sdl_input))
+            bottom_dock_pointer_live_capture_ = false;
+
+        const bool bottom_owns_resize =
+            panel_layout_.isBottomDockResizing() ||
+            (panel_layout_.isBottomDockHoveringEdge() &&
+             !left_dock_pointer_live_capture_ && !right_panel_pointer_live_capture_);
+        PanelInputState masked_side_input;
+        if (bottom_owns_resize)
+            masked_side_input = maskPointerInputForUnderlay(panel_input);
+        const auto& side_input = bottom_owns_resize ? masked_side_input : panel_input;
         bool right_panel_requires_live_layout = false;
         bool right_panel_active_tab_changed = false;
         bool right_panel_was_dirty = false;
@@ -7782,7 +8189,7 @@ namespace lfs::vis::gui {
         if (rightDockRendered()) {
             LOG_TIMER_THRESHOLD("gui_render.panel_setup.rml_right_panel", 0.25);
             const float rpw = panel_layout_.getRightPanelWidth();
-            const float ph = screen.work_size.y;
+            const float ph = panel_layout_.computeSideDockHeight(lfs::core::SideDock::Right, show_main_panel_, ui_hidden_, screen);
             const float splitter_h = PanelLayoutManager::SPLITTER_H * current_ui_scale_;
             const float tab_bar_w = PanelLayoutManager::RIGHT_TAB_BAR_W * current_ui_scale_;
             const float avail_h = ph - 16.0f;
@@ -7797,21 +8204,21 @@ namespace lfs::vis::gui {
             const float right_panel_edge_grab_w =
                 PanelLayoutManager::RIGHT_PANEL_RESIZE_EDGE_HALF_WIDTH * current_ui_scale_;
             const bool pointer_over_right_panel =
-                pointInRect(panel_input.mouse_x, panel_input.mouse_y,
+                pointInRect(side_input.mouse_x, side_input.mouse_y,
                             rp_layout.pos, rp_layout.size);
             const bool pointer_over_right_panel_edge =
-                panel_input.mouse_x >= rp_layout.pos.x - right_panel_edge_grab_w &&
-                panel_input.mouse_x < rp_layout.pos.x + right_panel_edge_grab_w &&
-                panel_input.mouse_y >= rp_layout.pos.y &&
-                panel_input.mouse_y < rp_layout.pos.y + rp_layout.size.y;
+                side_input.mouse_x >= rp_layout.pos.x - right_panel_edge_grab_w &&
+                side_input.mouse_x < rp_layout.pos.x + right_panel_edge_grab_w &&
+                side_input.mouse_y >= rp_layout.pos.y &&
+                side_input.mouse_y < rp_layout.pos.y + rp_layout.size.y;
             const bool float_blocks_rp = has_floating_panels &&
-                                         reg.isPositionOverFloatingPanel(panel_input.mouse_x, panel_input.mouse_y);
+                                         reg.isPositionOverFloatingPanel(side_input.mouse_x, side_input.mouse_y);
             // Keep a viewport drag captured by the viewport when it crosses
             // the resize edge, rather than starting panel hover or resize UI.
             const bool viewport_pointer_captured =
                 hasMouseButtonDown(sdl_input) && window_manager &&
                 window_manager->inputRouter().state().pointer_capture == input::InputTarget::Viewport &&
-                !(panel_input.mouse_clicked[0] && pointer_over_right_panel_edge);
+                !(side_input.mouse_clicked[0] && pointer_over_right_panel_edge);
             right_panel_resize_edge_was_hovered_ = !float_blocks_rp && !viewport_pointer_captured &&
                                                    pointer_over_right_panel_edge;
             constexpr float RIGHT_PANEL_PAD = 8.0f;
@@ -7823,32 +8230,20 @@ namespace lfs::vis::gui {
             const float tab_content_h = std::max(0.0f, content_top + avail_h - tab_content_y);
             right_panel_pointer_over_scene_header =
                 !pointer_over_right_panel_edge &&
-                pointInRect(panel_input.mouse_x, panel_input.mouse_y,
+                pointInRect(side_input.mouse_x, side_input.mouse_y,
                             glm::vec2{content_x, content_top},
                             glm::vec2{content_w, scene_h});
             right_panel_pointer_over_active_tab =
                 !pointer_over_right_panel_edge &&
-                pointInRect(panel_input.mouse_x, panel_input.mouse_y,
+                pointInRect(side_input.mouse_x, side_input.mouse_y,
                             glm::vec2{content_x + tab_bar_w, tab_content_y},
                             glm::vec2{std::max(0.0f, content_w - tab_bar_w), tab_content_h});
 
             if ((float_blocks_rp || viewport_pointer_captured) &&
-                !rml_right_panel_.isResizeInteractionActive()) {
-                PanelInputState masked_input = panel_input;
-                masked_input.mouse_x = -1.0e9f;
-                masked_input.mouse_y = -1.0e9f;
-                for (auto& v : masked_input.mouse_clicked)
-                    v = false;
-                for (auto& v : masked_input.mouse_released)
-                    v = false;
-                for (auto& v : masked_input.mouse_down)
-                    v = false;
-                masked_input.mouse_wheel = 0;
-                masked_input.mouse_wheel_x = 0;
-                masked_input.mouse_button_events.clear();
-                rml_right_panel_.processInput(rp_layout, masked_input);
+                !right_resize_active) {
+                rml_right_panel_.processInput(rp_layout, maskPointerInputForUnderlay(side_input));
             } else {
-                rml_right_panel_.processInput(rp_layout, panel_input);
+                rml_right_panel_.processInput(rp_layout, side_input);
             }
 
             // Unload after the click dispatch returns: unloading unregisters the plugin's panels.
@@ -7864,7 +8259,7 @@ namespace lfs::vis::gui {
                     LOG_WARN("Closing sidebar tab '{}' did not unload its plugin", id);
             }
 
-            if (rml_right_panel_.wantsInput() && !float_blocks_rp && !viewport_pointer_captured)
+            if (rml_right_panel_.wantsInput() && !float_blocks_rp && !viewport_pointer_captured && !bottom_owns_resize)
                 guiFocusState().want_capture_mouse = true;
             if (rml_right_panel_.wantsKeyboard())
                 guiFocusState().want_capture_keyboard = true;
@@ -7938,8 +8333,8 @@ namespace lfs::vis::gui {
                 right_panel_scene_header_live || right_panel_active_tab_live;
 
             rml_right_panel_.render(rp_layout, tab_snaps, panel_layout_.getActiveTab(),
-                                    panel_input.screen_x, panel_input.screen_y,
-                                    panel_input.screen_w, panel_input.screen_h);
+                                    side_input.screen_x, side_input.screen_y,
+                                    side_input.screen_w, side_input.screen_h);
         } else {
             right_panel_pointer_live_capture_ = false;
             right_panel_pointer_capture_region_ = RightPanelPointerRegion::None;
@@ -7951,123 +8346,30 @@ namespace lfs::vis::gui {
         }
         if (block_underlay_input || !right_panel_requires_live_layout) {
             panel_layout_.renderRightPanelCached(ctx, draw_ctx, show_main_panel_, ui_hidden_,
-                                                 window_states_, focus_panel_name_, panel_input, screen);
+                                                 window_states_, focus_panel_name_, side_input, screen);
         } else {
             panel_layout_.renderRightPanel(ctx, draw_ctx, show_main_panel_, ui_hidden_,
-                                           window_states_, focus_panel_name_, panel_input, screen,
+                                           window_states_, focus_panel_name_, side_input, screen,
                                            {
                                                .scene_header_live = right_panel_scene_header_live,
                                                .active_tab_live = right_panel_active_tab_live,
                                            });
         }
 
-        const float bottom_dock_h = bottom_dock_reserved_height;
-        const auto bottom_dock_layout = panel_layout_.computeBottomDockHorizontalLayout(
-            show_main_panel_, ui_hidden_, screen);
-        const float bottom_dock_x = bottom_dock_layout.x;
-        const float bottom_dock_w = bottom_dock_layout.width;
-        const float bottom_dock_y =
-            screen.work_pos.y + screen.work_size.y - bottom_dock_h;
-        const float bottom_dock_grip_h = PanelLayoutManager::DOCK_GRIP_H * current_ui_scale_;
-        const bool pointer_over_bottom_dock =
-            panel_layout_.isBottomDockVisible() &&
-            pointInRect(panel_input.mouse_x, panel_input.mouse_y,
-                        glm::vec2{bottom_dock_x, bottom_dock_y},
-                        glm::vec2{bottom_dock_w, bottom_dock_h});
-        const bool pointer_over_bottom_dock_edge =
-            panel_layout_.isBottomDockExpanded() &&
-            bottom_dock_layout.containsResizePointer(panel_input.mouse_x, panel_input.mouse_y,
-                                                     bottom_dock_y, current_ui_scale_);
-        const bool pointer_targets_bottom_dock =
-            pointer_over_bottom_dock || pointer_over_bottom_dock_edge;
-        if (pointer_targets_bottom_dock &&
-            (hasMouseButtonClicked(sdl_input) || hasMouseButtonDown(sdl_input))) {
-            bottom_dock_pointer_live_capture_ = true;
-        }
-        const bool panel_layout_resize_active = panel_layout_.isResizingPanel();
-        const bool bottom_dock_pointer_activity =
-            hasPointerActivity(sdl_input) &&
-            (pointer_targets_bottom_dock || bottom_dock_pointer_live_capture_ ||
-             panel_layout_resize_active);
-        const bool bottom_dock_input_activity =
-            bottom_dock_pointer_activity ||
-            hasKeyboardActivity(sdl_input);
-        const auto make_bottom_dock_chrome = [&](const float height) {
-            return BottomDockLayout{
-                .pos = {bottom_dock_x, screen.work_pos.y + screen.work_size.y - height},
-                .size = {bottom_dock_w, height},
-                .grip_h = bottom_dock_grip_h,
-                .tab_bar_h = PanelLayoutManager::TAB_BAR_H * current_ui_scale_,
-                .separator_h = current_ui_scale_,
-            };
-        };
-        const auto bottom_dock_active_before_input = panel_layout_.getBottomDockActiveTab();
-        rml_bottom_dock_.setVisible(panel_layout_.isBottomDockExpanded());
-        if (panel_layout_.isBottomDockExpanded()) {
-            const auto bottom_dock_rml_layout = make_bottom_dock_chrome(bottom_dock_h);
-            if (reg.isPositionOverFloatingPanel(panel_input.mouse_x, panel_input.mouse_y))
-                rml_bottom_dock_.processInput(bottom_dock_rml_layout, maskInputForBlockedUi(panel_input));
-            else
-                rml_bottom_dock_.processInput(bottom_dock_rml_layout, panel_input);
-            if (rml_bottom_dock_.wantsInput())
-                guiFocusState().want_capture_mouse = true;
-            if (rml_bottom_dock_.wantsKeyboard())
-                guiFocusState().want_capture_keyboard = true;
-        }
-        const bool bottom_dock_active_tab_changed =
-            bottom_dock_active_before_input != panel_layout_.getBottomDockActiveTab();
-        const bool bottom_dock_requires_live_layout =
-            ui_layout_changed || panel_layout_resize_active ||
-            bottom_dock_registry_needs_animation || sequencer_ui_.needsAnimationFrame() ||
-            bottom_dock_input_activity || rml_bottom_dock_.needsAnimationFrame() ||
-            bottom_dock_active_tab_changed;
-        if (block_underlay_input || !bottom_dock_requires_live_layout) {
-            panel_layout_.renderBottomDockCached(draw_ctx, show_main_panel_, ui_hidden_,
-                                                 panel_input, screen);
-        } else {
-            panel_layout_.renderBottomDock(draw_ctx, show_main_panel_, ui_hidden_,
-                                           panel_input, screen);
-        }
-        rml_bottom_dock_.setVisible(panel_layout_.isBottomDockExpanded());
-        std::vector<TabSnapshot> bottom_dock_tab_snaps;
-        const auto& bottom_dock_tabs = panel_layout_.bottomDockTabs();
-        bottom_dock_tab_snaps.reserve(bottom_dock_tabs.size());
-        for (const auto& tab : bottom_dock_tabs) {
-            bottom_dock_tab_snaps.push_back({
-                .id = tab.id,
-                .label = tab.label,
-                .dom_id = makeRmlTabDomId(tab.id),
-                .closeable = true,
-            });
-        }
-        if (panel_layout_.isBottomDockExpanded()) {
-            // Resize input can change the height this frame; draw at the new edge.
-            auto bottom_dock_rml_layout = make_bottom_dock_chrome(
-                panel_layout_.computeBottomDockReservedHeight(show_main_panel_, ui_hidden_, screen));
-            bottom_dock_rml_layout.grip_hovered = panel_layout_.isBottomDockHoveringEdge();
-            bottom_dock_rml_layout.grip_active = panel_layout_.isBottomDockResizing();
-            rml_bottom_dock_.render(bottom_dock_rml_layout, bottom_dock_tab_snaps,
-                                    panel_layout_.getBottomDockActiveTab(),
-                                    panel_input.screen_x, panel_input.screen_y,
-                                    panel_input.screen_w, panel_input.screen_h);
-        }
-        if (!hasMouseButtonDown(sdl_input))
-            bottom_dock_pointer_live_capture_ = false;
-
         // ── Left Dock ─────────────────────────────────────────────
         auto left_dock_layout = panel_layout_.computeLeftDockLayout(show_main_panel_, ui_hidden_, screen);
-        const float left_dock_h = screen.work_size.y;
+        const float left_dock_h = panel_layout_.computeSideDockHeight(lfs::core::SideDock::Left, show_main_panel_, ui_hidden_, screen);
         const bool pointer_over_left_dock =
             left_dock_layout.panel_width > 0.0f &&
-            pointInRect(panel_input.mouse_x, panel_input.mouse_y,
+            pointInRect(side_input.mouse_x, side_input.mouse_y,
                         glm::vec2{left_dock_layout.panel_x, screen.work_pos.y},
                         glm::vec2{left_dock_layout.panel_width, left_dock_h});
         const bool pointer_over_left_dock_edge =
             left_dock_layout.panel_width > 0.0f &&
-            panel_input.mouse_x >= left_dock_layout.edge_min_x &&
-            panel_input.mouse_x < left_dock_layout.edge_max_x &&
-            panel_input.mouse_y >= screen.work_pos.y &&
-            panel_input.mouse_y < screen.work_pos.y + left_dock_h;
+            side_input.mouse_x >= left_dock_layout.edge_min_x &&
+            side_input.mouse_x < left_dock_layout.edge_max_x &&
+            side_input.mouse_y >= screen.work_pos.y &&
+            side_input.mouse_y < screen.work_pos.y + left_dock_h;
         const bool pointer_targets_left_dock =
             pointer_over_left_dock || pointer_over_left_dock_edge;
         if (pointer_targets_left_dock &&
@@ -8087,10 +8389,10 @@ namespace lfs::vis::gui {
             left_dock_input_activity;
         if (block_underlay_input || !left_dock_requires_live_layout) {
             panel_layout_.renderLeftDockCached(draw_ctx, show_main_panel_, ui_hidden_,
-                                               panel_input, screen);
+                                               side_input, screen);
         } else {
             panel_layout_.renderLeftDock(draw_ctx, show_main_panel_, ui_hidden_,
-                                         panel_input, screen);
+                                         side_input, screen);
         }
         if (!hasMouseButtonDown(sdl_input))
             left_dock_pointer_live_capture_ = false;
@@ -8225,6 +8527,9 @@ namespace lfs::vis::gui {
             panel_layout_.isRightDockCollapsed(),
             dock_controls_available && panel_layout_.isBottomDockVisible(),
             panel_layout_.isBottomDockCollapsed());
+        const bool bottom_dock_expanded = panel_layout_.isBottomDockExpanded();
+        rml_viewport_overlay_.setDockCorners(bottom_dock_expanded && left_dock_rendered, extend_left,
+                                             bottom_dock_expanded && rightDockRendered(), extend_right);
         RmlViewportOverlay::SplitDividerOverlayState split_divider_state;
         if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr;
             rendering && rendering->isSplitViewActive()) {
@@ -8244,9 +8549,9 @@ namespace lfs::vis::gui {
                                  std::round(t.viewport.border_size * current_ui_scale_ * 4.0f));
                     split_divider_state.visible = true;
                     split_divider_state.x = std::round((*divider_x - screen.work_pos.x) - divider_width * 0.5f);
-                    split_divider_state.y = content_bounds.y;
+                    // The split follows the image horizontally, but its handle spans the viewport.
                     split_divider_state.width = divider_width;
-                    split_divider_state.height = content_bounds.height;
+                    split_divider_state.height = viewport_layout_.size.y;
                     auto info = rendering->getSplitViewInfo();
                     if (alignment) {
                         const auto& scene = viewer_->getSceneManager()->getScene();
@@ -8273,6 +8578,8 @@ namespace lfs::vis::gui {
             }
         }
         rml_viewport_overlay_.setSplitDividerOverlay(split_divider_state);
+        rml_viewport_overlay_.setSourceTransport(
+            sequencer_ui_, ui_hidden_ ? std::nullopt : sequencer_ui_.selectedPlySourceTransport());
         RmlViewportOverlay::LodStatsOverlayState lod_stats_state;
         if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr) {
             lod_stats_state = makeLodStatsOverlayState(rendering->getLodStats());
@@ -8308,7 +8615,7 @@ namespace lfs::vis::gui {
             published_gt_metrics_overlay_config_ = gt_metrics_config;
         }
         const auto update_vram_hud_overlay = [&]() {
-            if (!isVramHudOverlayVisible()) {
+            if (!isVramHudOverlayVisible() || viewer_->isPreparingStartupGpu()) {
                 perf_sampler_.stop();
                 if (perf_hud_visible_published_) {
                     app_store().perf_hud.set(AppStore::PerfHud{});
@@ -8320,11 +8627,12 @@ namespace lfs::vis::gui {
 
             const auto* rendering = viewer_->getRenderingManager();
             const bool idle = rendering && rendering->isFpsIdleFrame();
-            if (idle)
+            if (idle || viewer_->isPreparingTrainingPreview())
                 perf_sampler_.stop();
             else
                 perf_sampler_.start();
             const auto now = std::chrono::steady_clock::now();
+            rml_status_bar_.pollGpuMemoryQuery(now, viewer_);
             if (!vram_hud_sample_policy::shouldPublish(perf_hud_visible_published_,
                                                        last_hud_expanded_ != perf_hud_expanded_,
                                                        now,
@@ -8335,7 +8643,7 @@ namespace lfs::vis::gui {
 
             {
                 RmlViewportOverlay::VramHudOverlayState overlay;
-                const auto memory = queryGpuMemory();
+                const auto memory = cachedGpuMemory();
                 auto perf_snapshot = std::make_shared<AppStore::PerfHudSnapshot>();
                 perf_snapshot->vram_process_bytes = memory.process_used;
                 perf_snapshot->vram_used_bytes = memory.total_used;
@@ -8360,13 +8668,14 @@ namespace lfs::vis::gui {
                 auto& profiler = lfs::diagnostics::VramProfiler::instance();
                 if (profiler.enabled()) {
                     LOG_TIMER("gui_render.vram_hud_sample");
-                    profiler.sampleCudaMemory();
                     // Design trap 4: process memory + VMA must land BEFORE the
                     // single snapshot used for both the strip badge and Ledger tab.
-                    profiler.updateProcessMemory(memory.process_used,
-                                                 memory.total_used,
-                                                 memory.total,
-                                                 memory.device_name);
+                    if (memory.total != 0) {
+                        profiler.updateProcessMemory(memory.process_used,
+                                                     memory.total_used,
+                                                     memory.total,
+                                                     memory.device_name);
+                    }
                     if (auto* const wm = viewer_ ? viewer_->getWindowManager() : nullptr) {
                         if (auto* const vk = wm->getVulkanContext()) {
                             const auto rmlui_vma = rmlui_manager_.getVulkanRenderInterface()
@@ -8832,35 +9141,8 @@ namespace lfs::vis::gui {
                            vulkan_context->beginFrame(clear_value, frame);
             }
             if (begin_ok) {
-                if (rendering) {
-                    // #1575: GENERAL→READ_ONLY barriers + CUDA S2 waits on the frame
-                    // submit, before any sampling of interop images (slot B).
-                    // beginFrame opens dynamic rendering, while image layout
-                    // transitions are forbidden inside that scope. Bracket
-                    // the interop barrier recording with an explicit end/restart.
-                    if (!vulkan_context->finishActiveRendering(frame.command_buffer)) {
-                        LOG_ERROR("Unable to close dynamic rendering before viewport interop barriers: {}",
-                                  vulkan_context->lastError());
-                    }
-                    rendering->viewportInterop().recordFrameBarriers(frame.command_buffer,
-                                                                     *vulkan_context);
-                    if (!vulkan_context->restartActiveRendering(frame.command_buffer, frame)) {
-                        LOG_ERROR("Unable to restart dynamic rendering after viewport interop barriers: {}",
-                                  vulkan_context->lastError());
-                    }
-                    const auto completion = rendering->viewportInterop().frameCompletion();
-                    if (completion.semaphore != VK_NULL_HANDLE && completion.value != 0) {
-                        LOG_TIMER_THRESHOLD("gui_render.vksplat_completion_wait_submit", 0.25);
-                        // VkSplat color/split/depth outputs are first consumed only by
-                        // fragment sampling in the viewport pass graph. Earlier graphics
-                        // work can proceed while the async compute submission finishes.
-                        if (!vulkan_context->addFrameTimelineWait(completion.semaphore,
-                                                                  completion.value,
-                                                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)) {
-                            LOG_ERROR("Unable to wait on VkSplat frame completion timeline: {}",
-                                      vulkan_context->lastError());
-                        }
-                    }
+                if (rendering && !bindViewportFrameInterop(*vulkan_context, frame, rendering->viewportInterop())) {
+                    LOG_ERROR("Unable to bind viewport interop to the frame: {}", vulkan_context->lastError());
                 }
                 // Mark the due refresh consumed before buildVulkanViewportParams
                 // can re-arm the timer for a partial upload batch.
@@ -8869,9 +9151,12 @@ namespace lfs::vis::gui {
                 {
                     LOG_TIMER_THRESHOLD("gui_render.buildVulkanViewportParams", 0.25);
                     viewport_params = buildVulkanViewportParams(frame.extent, frame.frame_slot);
+                    viewport_params.camera_effects_frame = &frame;
                 }
                 if (auto* const window_manager = viewer_ ? viewer_->getWindowManager() : nullptr) {
                     const auto& input = window_manager->frameInput();
+                    drawn_pointer_in_viewport_ = !guiFocusState().want_capture_mouse &&
+                                                 isPositionInViewport(input.mouse_x, input.mouse_y);
                     drawn_viewport_gizmo_hover_ = gizmo_manager_.viewportGizmoPress()
                                                       ? -1
                                                       : gizmo_manager_.viewportGizmoHover(input.mouse_x, input.mouse_y);
@@ -8892,7 +9177,7 @@ namespace lfs::vis::gui {
                         VulkanContext* context;
                         const VulkanContext::Frame* frame;
                     } scene_capture_context{vulkan_context, &frame};
-                    const bool capture_armed = !viewport_params.mesh_items.empty() && viewer_ &&
+                    const bool capture_armed = viewport_params.needsComposedSceneCapture() && viewer_ &&
                                                viewer_->hasActiveSceneCaptureJob();
                     if (capture_armed) {
                         vulkan_context->requestSceneCapture();
@@ -9489,11 +9774,13 @@ namespace lfs::vis::gui {
             PanelLayoutManager::RIGHT_PANEL_RESIZE_EDGE_HALF_WIDTH * current_ui_scale_;
         return x >= panel_x - strip_half_w && x < panel_x + strip_half_w &&
                y >= last_ui_layout_work_pos_.y &&
-               y < last_ui_layout_work_pos_.y + last_ui_layout_work_size_.y;
+               y < last_ui_layout_work_pos_.y + panel_layout_.computeSideDockHeight(
+                                                    lfs::core::SideDock::Right, show_main_panel_, ui_hidden_,
+                                                    {.work_pos = last_ui_layout_work_pos_, .work_size = last_ui_layout_work_size_});
     }
 
     GuiHitTestResult GuiManager::hitTestPointer(const double x, const double y) const {
-        if (isCapturingInput() || isModalWindowOpen() || startup_overlay_.blocksUnderlayInput() ||
+        if (isCapturingInput() || isModalWindowOpen() || isStartupBlockingInput() ||
             (global_context_menu_ && global_context_menu_->isOpen())) {
             return {.blocks_pointer = true, .takes_keyboard_focus = true};
         }
@@ -9519,9 +9806,12 @@ namespace lfs::vis::gui {
             return {.blocks_pointer = true, .takes_keyboard_focus = true};
         }
 
-        // Match the resize edge geometry used by the panel before routing a
-        // press, without treating hover or wheel input as panel interaction.
-        if (isPositionOverRightPanelResizeEdge(x, y))
+        // Keep resize presses out of the viewport, including the part of the
+        // bottom edge that extends into either side dock.
+        if (isPositionOverRightPanelResizeEdge(x, y) ||
+            panel_layout_.isPositionOverBottomDockResizeEdge(
+                static_cast<float>(x), static_cast<float>(y), show_main_panel_, ui_hidden_,
+                {.work_pos = last_ui_layout_work_pos_, .work_size = last_ui_layout_work_size_}))
             return {.blocks_mouse_button = true};
 
         return {};
@@ -9532,7 +9822,7 @@ namespace lfs::vis::gui {
         const bool modal_open =
             isCapturingInput() ||
             isModalWindowOpen() ||
-            startup_overlay_.blocksUnderlayInput() ||
+            isStartupBlockingInput() ||
             (global_context_menu_ && global_context_menu_->isOpen()) ||
             rmlui_manager_.wantsModalKeyboardCapture() ||
             isViewportExportLocked() ||
@@ -9641,6 +9931,56 @@ namespace lfs::vis::gui {
             showWindow(e.window_name, e.show);
         });
 
+        cmd::ChooseVideoDropAction::when([this](const auto& e) {
+            if (asyncTasks().sceneReplacementPending()) {
+                auto event = e;
+                if (asyncTasks().deferUntilSceneReplacement([event = std::move(event)] { event.emit(); }))
+                    return;
+            }
+            const std::vector<std::filesystem::path> video_paths =
+                !e.paths.empty() ? e.paths : std::vector<std::filesystem::path>{e.path};
+            if (video_paths.empty() || video_paths.front().empty())
+                return;
+            const std::string extract = LOC("video_extractor.title");
+            const std::string track = LOC("slam.panel_title");
+            core::ModalRequest request;
+            request.title = video_paths.size() > 1
+                                ? LOCF("file_drop.open_videos", video_paths.size())
+                                : LOC("file_drop.open_video");
+            if (video_paths.size() == 1) {
+                request.body_rml = escapeRmlText(core::path_to_utf8(video_paths.front().filename()));
+            } else {
+                constexpr std::size_t MAX_DISPLAY = 5;
+                const std::size_t display_count = std::min(video_paths.size(), MAX_DISPLAY);
+                std::string body;
+                for (std::size_t i = 0; i < display_count; ++i) {
+                    body += std::format("<div class=\"content-row\">{}</div>",
+                                        escapeRmlText(core::path_to_utf8(video_paths[i].filename())));
+                }
+                if (video_paths.size() > MAX_DISPLAY) {
+                    body += std::format("<div class=\"content-row\">{}</div>",
+                                        escapeRmlText(LOCF("file_drop.and_more_videos", video_paths.size() - MAX_DISPLAY)));
+                }
+                request.body_rml = std::move(body);
+            }
+            request.buttons = {{extract, "primary"}, {track, "secondary"}, {LOC("common.cancel"), "secondary"}};
+            request.on_result = [video_paths, extract, track](const core::ModalResult& result) {
+                const auto primary = video_paths.front();
+                if (result.button_label == extract) {
+                    cmd::ShowVideoExtractor{
+                        .video_path = primary,
+                        .video_paths = video_paths.size() > 1 ? video_paths : std::vector<std::filesystem::path>{}}
+                        .emit();
+                } else if (result.button_label == track) {
+                    cmd::OpenSlamCapture{
+                        .path = primary,
+                        .paths = video_paths.size() > 1 ? video_paths : std::vector<std::filesystem::path>{}}
+                        .emit();
+                }
+            };
+            enqueueModal(std::move(request));
+        });
+
         cmd::ShowVideoExtractor::when([this](const auto& e) {
             auto& panels = PanelRegistry::instance();
             panels.set_panel_enabled("native.video_extractor", true);
@@ -9649,16 +9989,39 @@ namespace lfs::vis::gui {
                 LOG_ERROR("Video extractor widget is not available");
                 return;
             }
-            if (!video_widget_->openVideoPath(e.video_path)) {
-                LOG_WARN("Failed to open dropped video in extractor: {}",
-                         lfs::core::path_to_utf8(e.video_path));
+            const std::vector<std::filesystem::path> video_paths =
+                !e.video_paths.empty() ? e.video_paths : std::vector<std::filesystem::path>{e.video_path};
+            if (video_paths.size() > 1) {
+                if (!video_widget_->openVideoPaths(video_paths)) {
+                    LOG_WARN("Failed to open {} dropped videos in extractor (first: {})",
+                             video_paths.size(), lfs::core::path_to_utf8(video_paths.front()));
+                }
+            } else if (!video_paths.empty() && !video_paths.front().empty()) {
+                if (!video_widget_->openVideoPath(video_paths.front())) {
+                    LOG_WARN("Failed to open dropped video in extractor: {}",
+                             lfs::core::path_to_utf8(video_paths.front()));
+                }
             }
         });
 
-        cmd::OpenSlamCapture::when([](const auto& e) {
-            if (!lfs::python::open_slam_capture(e.path, e.auto_start)) {
-                LOG_WARN("Failed to open dropped capture in Camera Tracking: {}",
-                         lfs::core::path_to_utf8(e.path));
+        cmd::OpenSlamCapture::when([this](const auto& e) {
+            if (asyncTasks().sceneReplacementPending()) {
+                auto event = e;
+                if (asyncTasks().deferUntilSceneReplacement([event = std::move(event)] { event.emit(); }))
+                    return;
+            }
+            const std::vector<std::filesystem::path> capture_paths =
+                !e.paths.empty() ? e.paths : std::vector<std::filesystem::path>{e.path};
+            const bool ok = lfs::python::open_slam_capture(
+                capture_paths, e.auto_start, {}, e.calibration_path, e.mask_paths, true);
+            if (!ok) {
+                if (e.paths.size() > 1) {
+                    LOG_WARN("Failed to open {} dropped capture files in Capture (first: {})",
+                             e.paths.size(), lfs::core::path_to_utf8(e.paths.front()));
+                } else {
+                    LOG_WARN("Failed to open dropped capture in Capture: {}",
+                             lfs::core::path_to_utf8(e.path));
+                }
             }
         });
 
@@ -9681,6 +10044,16 @@ namespace lfs::vis::gui {
 
         ui::RevealPanel::when([this](const auto& event) {
             revealPanel(event.id);
+        });
+
+        ui::ToggleBottomDockCorner::when([this](const auto& event) {
+            if (!viewer_ || !show_main_panel_ || ui_hidden_ || !panel_layout_.isBottomDockExpanded() ||
+                !(event.side == lfs::core::SideDock::Left ? last_ui_layout_left_dock_rendered_
+                                                          : event.side == lfs::core::SideDock::Right && rightDockRendered()))
+                return;
+            panel_layout_.toggleBottomDockCorner(event.side);
+            viewer_->projectMarkSessionChapterCommitted("GUIL");
+            lfs::python::request_redraw();
         });
 
         ui::ToggleSideDock::when([this](const auto& event) {
@@ -9945,6 +10318,21 @@ namespace lfs::vis::gui {
         if (rml_menu_bar_.isOpen())
             return true;
 
+        // Point picking draws directly in the viewport overlay. Keep it current
+        // on idle pointer motion, including when the pointer leaves the viewport.
+        if (viewer_ && (drawn_pointer_in_viewport_ || isPositionInViewport(mouse_x, mouse_y))) {
+            if (const auto* alignment = op::modelAlignmentSession()) {
+                if (!alignment->preview)
+                    return true;
+            } else if (!ui_hidden_) {
+                const auto* align = viewer_->getAlignTool();
+                const auto* scale = viewer_->getScaleDistanceTool();
+                if ((align && align->isEnabled() && services().alignPointPick().getPickedPoints().size() < 3) ||
+                    (scale && scale->isEnabled() && services().scaleDistancePointPick().getPickedPoints().size() < 2))
+                    return true;
+            }
+        }
+
         // Gizmo hover is refreshed only when the gizmo is drawn. Wake both while
         // already hovered/using and when hovering into the viewport with an active
         // gizmo tool so hover highlights and first-click grabs work immediately,
@@ -9975,7 +10363,7 @@ namespace lfs::vis::gui {
             return false;
 
         const bool ui_popup_open = global_context_menu_ && global_context_menu_->isOpen();
-        if (isCapturingInput() || ui_popup_open || startup_overlay_.blocksUnderlayInput() || drag_drop_hovering_) {
+        if (isCapturingInput() || ui_popup_open || isStartupBlockingInput() || drag_drop_hovering_) {
             return true;
         }
 
@@ -9986,11 +10374,10 @@ namespace lfs::vis::gui {
             return true;
         }
 
-        const auto bottom_tabs = panel_layout_.bottomDockTabBarRect();
         if (panel_layout_.isBottomDockHoveringEdge() ||
-            (panel_layout_.isBottomDockExpanded() &&
-             DockHorizontalLayout{bottom_tabs.x, bottom_tabs.width}.containsResizePointer(
-                 mouse_x, mouse_y, panel_layout_.bottomDockTopY(), current_ui_scale_))) {
+            panel_layout_.isPositionOverBottomDockResizeEdge(
+                mouse_x, mouse_y, show_main_panel_, ui_hidden_,
+                {.work_pos = last_ui_layout_work_pos_, .work_size = last_ui_layout_work_size_})) {
             return true;
         }
 
@@ -10276,9 +10663,11 @@ namespace lfs::vis::gui {
             return true;
         if (rightDockRendered() && rml_right_panel_.needsAnimationFrame())
             return true;
+        if (panel_layout_.isBottomDockAnimating())
+            return true;
         if (rml_bottom_dock_.needsAnimationFrame())
             return true;
-        if (rml_status_bar_.animationFrameDue(now))
+        if (!ui_hidden_ && rml_status_bar_.animationFrameDue(now))
             return true;
         if (!python::is_plugin_preload_running() &&
             PanelRegistry::instance().needsAnimationFrameForVisiblePanels(
@@ -10334,13 +10723,14 @@ namespace lfs::vis::gui {
                 result += ',';
             result += right_panel_demand;
         }
+        add(panel_layout_.isBottomDockAnimating(), "bottom_dock_anim");
         if (const auto bottom_dock_demand = rml_bottom_dock_.animationDemandDescription();
             !bottom_dock_demand.empty()) {
             if (!result.empty())
                 result += ',';
             result += bottom_dock_demand;
         }
-        add(rml_status_bar_.animationFrameDue(now), "status_bar");
+        add(!ui_hidden_ && rml_status_bar_.animationFrameDue(now), "status_bar");
 
         if (!python::is_plugin_preload_running()) {
             const auto panel_sources = PanelRegistry::instance().describeAnimationDemand(
@@ -10368,7 +10758,7 @@ namespace lfs::vis::gui {
             .active_main_tab = panel_layout_.getActiveTab(),
             .ui_visible = !ui_hidden_,
             .right_panel_visible = rightDockRendered(),
-            .bottom_dock_visible = panel_layout_.isBottomDockVisible(),
+            .bottom_dock_visible = panel_layout_.isBottomDockExpanded(),
             .left_dock_visible = panel_layout_.isLeftDockVisible(),
         };
     }
@@ -10412,8 +10802,8 @@ namespace lfs::vis::gui {
 
         result = min_delay(result, rml_viewport_overlay_.nextScheduledUpdateDelay(),
                            "viewport_overlay");
-        result = min_delay(result, rml_status_bar_.secondsUntilAnimationFrame(now),
-                           "status_bar");
+        if (!ui_hidden_)
+            result = min_delay(result, rml_status_bar_.secondsUntilAnimationFrame(now), "status_bar");
 
         if (camera_thumbnail_refresh_pending_.load(std::memory_order_acquire)) {
             const auto due_ns = camera_thumbnail_refresh_due_ns_.load(std::memory_order_acquire);
@@ -10432,6 +10822,14 @@ namespace lfs::vis::gui {
 
     bool GuiManager::isViewportExportLocked() const {
         return (async_tasks_.isExporting() && !async_tasks_.isDragExport()) || async_tasks_.isExportingVideo();
+    }
+
+    bool GuiManager::isStartupBlockingInput() const {
+        return startup_overlay_.blocksUnderlayInput() || isStartupLoadPending();
+    }
+
+    bool GuiManager::isStartupLoadPending() const {
+        return viewer_ && viewer_->startupBlocksInput();
     }
 
     void GuiManager::setStartupPluginLoadState(const bool started,

@@ -72,6 +72,7 @@ namespace lfs::vis {
         [[nodiscard]] bool resetPersistentWindowState();
 
         void showWindow();
+        void hideWindow();
         void updateWindowSize(const char* reason = "manual",
                               ResizeIntent intent = ResizeIntent::Exact);
         void pollEvents();
@@ -79,7 +80,7 @@ namespace lfs::vis {
         bool shouldClose() const;
         void requestClose() { should_close_ = true; }
         void cancelClose();
-        void wakeEventLoop();
+        static void wakeEventLoop();
         void refreshResizeCursor();
         [[nodiscard]] unsigned manualResizeEdgeMask() const;
 
@@ -174,12 +175,14 @@ namespace lfs::vis {
         glm::ivec2 titlebar_drag_window_offset_{0, 0};
         ResizeEdge manual_resize_edge_ = ResizeEdge::NoEdge;
         glm::ivec2 manual_resize_start_global_{0, 0};
+        std::optional<glm::ivec2> manual_resize_release_global_;
         glm::ivec2 manual_resize_start_pos_{0, 0};
         glm::ivec2 manual_resize_start_size_{0, 0};
         bool is_borderless_maximized_ = false;
         glm::ivec2 borderless_restore_pos_{0, 0};
         glm::ivec2 borderless_restore_size_{1280, 720};
         std::optional<PersistentWindowState> initial_window_state_;
+        std::optional<PersistentWindowState> hidden_window_state_;
         bool should_close_ = false;
 
         static void* callback_handler_;
@@ -195,6 +198,7 @@ namespace lfs::vis {
         void updateResizeCursor(int x, int y);
         void beginManualResize(ResizeEdge edge);
         void updateManualResize();
+        void releaseManualResize();
         void finishManualResize();
         void suppressFrameInputForManualResize();
         void pinFrameInputForValueDrag();
@@ -206,7 +210,7 @@ namespace lfs::vis {
         [[nodiscard]] bool isSdlMaximized() const;
         void saveBorderlessRestoreGeometry();
         void normalizeNativeMaximize(const char* reason);
-        void maximizeBorderless(const char* reason, bool save_restore_geometry);
+        bool maximizeBorderless(const char* reason, bool save_restore_geometry);
         void restoreMaximized(const char* reason);
         void restoreMaximizedForTitlebarDrag();
         void updateManualTitlebarMove();

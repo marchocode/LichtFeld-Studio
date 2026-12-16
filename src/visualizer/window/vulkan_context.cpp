@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -53,6 +54,27 @@
 
 namespace lfs::vis {
     namespace {
+        enum class CaptureByteOrder { Rgba,
+                                      Bgra };
+
+        constexpr std::optional<CaptureByteOrder> captureByteOrder(const VkFormat format) {
+            switch (format) {
+            case VK_FORMAT_R8G8B8A8_UNORM:
+            case VK_FORMAT_R8G8B8A8_SRGB:
+                return CaptureByteOrder::Rgba;
+            case VK_FORMAT_B8G8R8A8_UNORM:
+            case VK_FORMAT_B8G8R8A8_SRGB:
+                return CaptureByteOrder::Bgra;
+            case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+            case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+                // R occupies the least significant byte of the packed word.
+                if constexpr (std::endian::native == std::endian::little)
+                    return CaptureByteOrder::Rgba;
+                return std::nullopt;
+            default:
+                return std::nullopt;
+            }
+        }
 #ifdef _WIN32
         constexpr VkExternalMemoryHandleTypeFlagBits kExternalMemoryHandleType =
             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
@@ -93,6 +115,12 @@ namespace lfs::vis {
             const int grow_x = requested_width - static_cast<int>(current_extent.width);
             const int grow_y = requested_height - static_cast<int>(current_extent.height);
             return std::max({0, grow_x, grow_y});
+        }
+
+        [[nodiscard]] bool hasResizeHeadroom(const int width, const int height, const VkExtent2D extent) {
+            return positiveResizeDelta(width, height, extent) == 0 &&
+                   (extent.width > static_cast<std::uint32_t>(width) ||
+                    extent.height > static_cast<std::uint32_t>(height));
         }
 
         [[nodiscard]] std::uint32_t addResizeHeadroom(const std::uint32_t requested,
@@ -987,10 +1015,53 @@ namespace lfs::vis {
         return true;
     }
 
+    void VulkanContext::prepareManualFramebufferResize() {
+        if (!kUseResizeHeadroom || transparent_surface_ || !framebufferFitsSwapchainExtent()) {
+            return;
+        }
+        if (swapchain_present_scaling_enabled_) {
+            // A new drag supersedes a deferred return to the exact extent.
+            // Keep any immediate rebuild already required by acquire/present.
+            if (!framebuffer_resize_allow_headroom_) {
+                framebuffer_resize_deferred_ = false;
+                framebuffer_resize_requires_recreate_ = false;
+            }
+            framebuffer_resize_allow_headroom_ = true;
+            framebuffer_resize_exact_after_interactive_ = false;
+            return;
+        }
+
+        const auto support = querySwapchainSupport(physical_device_);
+        if (!chooseResizeSwapchainExtent(support.capabilities, choosePresentMode(support.present_modes),
+                                         framebuffer_width_, framebuffer_height_, true)
+                 .present_scaling) {
+            return;
+        }
+
+        // Geometry stays put until a frame with prepared padding has been presented.
+        // On a slow or unavailable presentation path, fall back to ordinary resizing.
+        manual_resize_prepare_until_ = std::chrono::steady_clock::now() + kSwapchainResizeGrowMaxLatency;
+        framebuffer_resize_allow_headroom_ = true;
+        framebuffer_resize_exact_after_interactive_ = false;
+        framebuffer_resize_deferred_ = false;
+        framebuffer_resize_requires_recreate_ = false;
+        framebuffer_resized_ = true;
+    }
+
+    bool VulkanContext::manualFramebufferResizePreparationPending() const {
+        return rendererTerminalState() == RendererTerminalState::Running &&
+               std::chrono::steady_clock::now() < manual_resize_prepare_until_;
+    }
+
     void VulkanContext::notifyFramebufferResized(const int width,
                                                  const int height,
                                                  const ResizeIntent intent) {
         const bool exact_resize = intent == ResizeIntent::Exact;
+        const bool manual_resize = intent == ResizeIntent::ManualInteractive;
+        if (exact_resize) {
+            manual_resize_prepare_until_ = {};
+            framebuffer_resize_allow_headroom_ = false;
+        }
         const bool exact_extent_mismatch =
             exact_resize &&
             swapchain_ != VK_NULL_HANDLE &&
@@ -1015,12 +1086,18 @@ namespace lfs::vis {
         }
 
         framebuffer_resize_exact_after_interactive_ =
-            !exact_resize &&
+            !exact_resize && !manual_resize &&
             (kRecreateExactAfterInteractiveResize ||
              (framebuffer_resize_allow_headroom_ && kRecreateExactAfterResizeHeadroom));
         const bool requires_recreate =
             framebufferResizeRequiresSwapchainRecreate() || exact_extent_mismatch;
-        if (requires_recreate) {
+        if (manual_resize && swapchain_present_scaling_enabled_ && !framebufferFitsSwapchainExtent()) {
+            // If the drag outgrows the reserved image, resume painting at the
+            // new extent without waiting for a quiet interval.
+            framebuffer_resize_deferred_ = false;
+            framebuffer_resize_requires_recreate_ = false;
+            framebuffer_resized_ = true;
+        } else if (requires_recreate) {
             deferSwapchainResizeRecreate(requires_recreate, framebuffer_resize_allow_headroom_);
         } else {
             framebuffer_resize_deferred_ = false;
@@ -1041,6 +1118,17 @@ namespace lfs::vis {
         return endFrame();
     }
 
+    void VulkanContext::resetFrameTimelineWaits() {
+        {
+            const std::lock_guard lock(timeline_value_tracker_mutex_);
+            for (auto& entry : frame_timeline_wait_cursors_) {
+                entry.second.submit_rejected();
+            }
+        }
+        frame_timeline_waits_.clear();
+        frame_timeline_waits_valid_ = true;
+    }
+
     bool VulkanContext::beginFrame(const VkClearValue& clear_value, Frame& frame) {
         if (rendererTerminalState() != RendererTerminalState::Running)
             return false;
@@ -1055,14 +1143,7 @@ namespace lfs::vis {
                 active_image_index_,
                 active_acquire_index_));
         }
-        {
-            const std::lock_guard lock(timeline_value_tracker_mutex_);
-            for (auto& entry : frame_timeline_wait_cursors_) {
-                entry.second.submit_rejected();
-            }
-        }
-        frame_timeline_waits_.clear();
-        frame_timeline_waits_valid_ = true;
+        resetFrameTimelineWaits();
         // Do not reset immediate_submits_this_frame_ here: prepareFrame runs before
         // beginFrame and is the primary source of steady-state immediates (#1575).
         frame = {};
@@ -1186,6 +1267,8 @@ namespace lfs::vis {
                 return false;
             }
         }
+
+        retireCaptureStaging(current_frame);
 
         uint32_t image_index = 0;
         bool acquire_suboptimal = false;
@@ -1366,36 +1449,6 @@ namespace lfs::vis {
                                         depthStencilAspectMask(),
                                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
-        VkRenderingAttachmentInfo color_attachment{};
-        color_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        color_attachment.imageView = swapchain_image_views_[image_index];
-        color_attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        color_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        color_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        color_attachment.clearValue = clear_value;
-
-        VkClearValue depth_clear{};
-        depth_clear.depthStencil = {1.0f, 0};
-
-        VkRenderingAttachmentInfo depth_attachment{};
-        depth_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        depth_attachment.imageView = depth_stencil.view;
-        depth_attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        depth_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        depth_attachment.clearValue = depth_clear;
-
-        VkRenderingInfo rendering_info{};
-        rendering_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-        rendering_info.renderArea.offset = {0, 0};
-        rendering_info.renderArea.extent = render_extent;
-        rendering_info.layerCount = 1;
-        rendering_info.colorAttachmentCount = 1;
-        rendering_info.pColorAttachments = &color_attachment;
-        rendering_info.pDepthAttachment = &depth_attachment;
-        rendering_info.pStencilAttachment = &depth_attachment;
-        vkCmdBeginRendering(command_buffer, &rendering_info);
-
         frame.image_index = image_index;
         frame.frame_slot = current_frame;
         frame.command_buffer = command_buffer;
@@ -1406,9 +1459,97 @@ namespace lfs::vis {
         frame.depth_stencil_image_view = depth_stencil.view;
         frame.extent = render_extent;
         frame_active_ = true;
-        frame_rendering_active_ = true;
+        offscreen_frame_ = false;
+        beginFrameRendering(frame, &clear_value);
         last_error_.clear();
         return true;
+    }
+
+    bool VulkanContext::beginOffscreenFrame(const VkExtent2D extent, const VkClearValue& clear_value, Frame& frame) {
+        if (frame_active_ || rendererTerminalState() != RendererTerminalState::Running || swapchain_ == VK_NULL_HANDLE)
+            return fail("Cannot begin an offscreen frame while the Vulkan context is busy or unavailable");
+        if (!waitForCurrentFrameSlot() ||
+            !waitForRetiredFrameSubmitSerial(offscreen_last_submit_) ||
+            !prepareOffscreenTargets(extent))
+            return false;
+
+        const auto slot = frame_index_;
+        auto result = vkResetCommandPool(device_, command_pools_[slot], 0);
+        if (result != VK_SUCCESS)
+            return setVkFailure("Unable to reset the offscreen frame command pool", result);
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        result = vkBeginCommandBuffer(command_buffers_[slot], &begin);
+        if (result != VK_SUCCESS)
+            return setVkFailure("Unable to begin the offscreen frame command buffer", result);
+
+        retireCaptureStaging(slot);
+        active_frame_index_ = slot;
+        active_image_index_ = 0;
+        resetFrameTimelineWaits();
+        frame = offscreen_target_;
+        frame.frame_slot = slot;
+        frame.command_buffer = command_buffers_[slot];
+        image_barriers_.transitionImage(frame.command_buffer, frame.swapchain_image, swapchain_epoch_,
+                                        VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        image_barriers_.transitionImage(frame.command_buffer, frame.depth_stencil_image, swapchain_epoch_,
+                                        depthStencilAspectMask(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        frame_active_ = true;
+        offscreen_frame_ = true;
+        beginFrameRendering(frame, &clear_value);
+        return true;
+    }
+
+    bool VulkanContext::validateOffscreenCapture(const bool require_depth) const {
+        if ((require_depth && !depth_sampling_supported_) || swapchain_ == VK_NULL_HANDLE || !captureByteOrder(swapchain_format_)) {
+            LOG_WARN("Camera effects cannot be exported with the current Vulkan configuration (format={}, depth sampling={})",
+                     vkFormatToString(swapchain_format_), depth_sampling_supported_);
+            return false;
+        }
+        return true;
+    }
+
+    bool VulkanContext::fitsOffscreenCaptureAttachments(const VkExtent2D extent) const {
+        if (physical_device_ == VK_NULL_HANDLE || allocator_ == VK_NULL_HANDLE)
+            return false;
+        VkPhysicalDeviceMemoryProperties memory{};
+        vkGetPhysicalDeviceMemoryProperties(physical_device_, &memory);
+        std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets{};
+        vmaGetHeapBudgets(allocator_, budgets.data());
+
+        // Minimum device-local storage for the composed color and its post-process
+        // copy, depth/stencil, and splat color and depth. This is a lower bound:
+        // VkSplat pixel state adds 16 bytes per raster pixel and readback needs
+        // another 4 bytes per capture pixel in host-visible staging. Scratch
+        // depends on the scene and backend; allocation failures are handled there.
+        const std::uint64_t depth_bytes = depth_stencil_format_ == VK_FORMAT_D32_SFLOAT_S8_UINT ? 8 : 4;
+        const std::uint64_t required = static_cast<std::uint64_t>(extent.width) * extent.height * (16 + depth_bytes);
+        bool has_budget = false;
+        for (std::uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
+            if (!(memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) || budgets[i].budget == 0)
+                continue;
+            has_budget = true;
+            if (budgets[i].budget >= budgets[i].usage && budgets[i].budget - budgets[i].usage >= required)
+                return true;
+        }
+        return !has_budget;
+    }
+
+    void VulkanContext::discardOffscreenFrame() {
+        // Submit recorded barriers and commands so the interop bookkeeping and
+        // image lifetimes follow the same frame fence even on capture failure.
+        if (offscreen_frame_ && frame_active_) {
+            if (rendererTerminalState() == RendererTerminalState::Running) {
+                (void)endFrame();
+            } else {
+                frame_active_ = false;
+                frame_rendering_active_ = false;
+                resetFrameTimelineWaits();
+            }
+        }
+        offscreen_frame_ = false;
+        if (waitForRetiredFrameSubmitSerial(offscreen_last_submit_))
+            destroyOffscreenTargets();
     }
 
     bool VulkanContext::finishActiveRendering(const VkCommandBuffer command_buffer) {
@@ -1436,32 +1577,39 @@ namespace lfs::vis {
             return fail("Cannot restart Vulkan rendering with incomplete frame attachments");
         }
 
-        VkRenderingAttachmentInfo color_attachment{};
-        color_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        color_attachment.imageView = frame.swapchain_image_view;
-        color_attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        color_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        color_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-
-        VkRenderingAttachmentInfo depth_attachment{};
-        depth_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        depth_attachment.imageView = frame.depth_stencil_image_view;
-        depth_attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        depth_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-
-        VkRenderingInfo rendering_info{};
-        rendering_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-        rendering_info.renderArea.offset = {0, 0};
-        rendering_info.renderArea.extent = frame.extent;
-        rendering_info.layerCount = 1;
-        rendering_info.colorAttachmentCount = 1;
-        rendering_info.pColorAttachments = &color_attachment;
-        rendering_info.pDepthAttachment = &depth_attachment;
-        rendering_info.pStencilAttachment = &depth_attachment;
-        vkCmdBeginRendering(command_buffer, &rendering_info);
-        frame_rendering_active_ = true;
+        beginFrameRendering(frame, nullptr);
         return true;
+    }
+
+    void VulkanContext::beginFrameRendering(const Frame& frame, const VkClearValue* clear_value) {
+        const auto load = clear_value ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        color.imageView = frame.swapchain_image_view;
+        color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color.loadOp = load;
+        color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        if (clear_value)
+            color.clearValue = *clear_value;
+
+        VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        depth.imageView = frame.depth_stencil_image_view;
+        depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        depth.loadOp = load;
+        depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        depth.clearValue.depthStencil = {1.0f, 0};
+
+        VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        // A live clear also covers the swapchain padding exposed during resize.
+        rendering.renderArea.extent = clear_value && !offscreen_frame_ && swapchain_present_scaling_enabled_
+                                          ? swapchain_extent_
+                                          : frame.extent;
+        rendering.layerCount = 1;
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachments = &color;
+        rendering.pDepthAttachment = &depth;
+        rendering.pStencilAttachment = &depth;
+        vkCmdBeginRendering(frame.command_buffer, &rendering);
+        frame_rendering_active_ = true;
     }
 
     bool VulkanContext::endFrame() {
@@ -1478,19 +1626,33 @@ namespace lfs::vis {
                 active_image_index_));
         }
 
-        if (!drainCompletedImmediateSubmits()) {
+        const bool present = !offscreen_frame_;
+        const auto reject_frame = [&] {
             frame_active_ = false;
             frame_rendering_active_ = false;
-            framebuffer_resized_ = true;
+            if (present) {
+                framebuffer_resized_ = true;
+            } else {
+                offscreen_frame_ = false;
+                // The rejected commands never applied their recorded layout transitions.
+                // The next offscreen frame clears both attachments before use.
+                image_barriers_.registerImage(offscreen_target_.swapchain_image, swapchain_epoch_,
+                                              VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+                image_barriers_.registerImage(offscreen_target_.depth_stencil_image, swapchain_epoch_,
+                                              depthStencilAspectMask(), VK_IMAGE_LAYOUT_UNDEFINED);
+            }
+            resetFrameTimelineWaits();
+        };
+
+        if (!drainCompletedImmediateSubmits()) {
+            reject_frame();
             return false;
         }
 
         const std::size_t current_frame = active_frame_index_;
         if (current_frame >= kFramesInFlight || current_frame >= command_buffers_.size() ||
             current_frame >= in_flight_.size() || current_frame >= frame_submit_serials_.size()) {
-            frame_active_ = false;
-            frame_rendering_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return fail(std::format(
                 "endFrame active frame slot is outside a per-frame array (active_frame_index={}, frames_in_flight={}, command_buffers={}, fences={}, submit_serials={})",
                 current_frame,
@@ -1499,13 +1661,11 @@ namespace lfs::vis {
                 in_flight_.size(),
                 frame_submit_serials_.size()));
         }
-        if (active_image_index_ >= swapchain_images_.size() ||
-            active_image_index_ >= swapchain_images_in_flight_.size() ||
-            active_image_index_ >= render_finished_.size() ||
-            active_acquire_index_ >= image_available_.size()) {
-            frame_active_ = false;
-            frame_rendering_active_ = false;
-            framebuffer_resized_ = true;
+        if (present && (active_image_index_ >= swapchain_images_.size() ||
+                        active_image_index_ >= swapchain_images_in_flight_.size() ||
+                        active_image_index_ >= render_finished_.size() ||
+                        active_acquire_index_ >= image_available_.size())) {
+            reject_frame();
             return fail(std::format(
                 "endFrame active swapchain indices are outside their arrays (active_image_index={}, images={}, image_fences={}, render_finished={}, active_acquire_index={}, acquire_semaphores={})",
                 active_image_index_,
@@ -1516,16 +1676,12 @@ namespace lfs::vis {
                 image_available_.size()));
         }
         if (!frame_timeline_waits_valid_) {
-            frame_active_ = false;
-            frame_rendering_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return false;
         }
         VkCommandBuffer command_buffer = command_buffers_[current_frame];
         if (command_buffer == VK_NULL_HANDLE) {
-            frame_active_ = false;
-            frame_rendering_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return fail(std::format(
                 "endFrame requires a recorded command buffer (frame_slot={}, command_buffer={:#x}, image_index={}, rendering_active={})",
                 current_frame,
@@ -1534,20 +1690,19 @@ namespace lfs::vis {
                 frame_rendering_active_));
         }
         if (!finishActiveRendering(command_buffer)) {
-            frame_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return false;
         }
-        image_barriers_.transitionImage(command_buffer,
-                                        swapchain_images_[active_image_index_],
-                                        swapchain_epoch_,
-                                        VK_IMAGE_ASPECT_COLOR_BIT,
-                                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        if (present)
+            image_barriers_.transitionImage(command_buffer,
+                                            swapchain_images_[active_image_index_],
+                                            swapchain_epoch_,
+                                            VK_IMAGE_ASPECT_COLOR_BIT,
+                                            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 
         VkResult result = vkEndCommandBuffer(command_buffer);
         if (result != VK_SUCCESS) {
-            frame_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return setVkFailure(std::format(
                                     "vkEndCommandBuffer failed for the active frame (frame_slot={}, command_buffer={:#x}, image_index={}, result={}({}))",
                                     current_frame,
@@ -1563,15 +1718,15 @@ namespace lfs::vis {
         // Wait on the same semaphore that beginFrame passed to vkAcquireNextImageKHR — not
         // image_available_[current_frame]. The acquire-rotation index is independent of
         // the frame slot; a per-frame-slot wait would race with reuse on >2-image swapchains.
-        wait_semaphores.push_back(image_available_[active_acquire_index_]);
-
         std::vector<VkPipelineStageFlags> wait_stages;
         wait_stages.reserve(1 + frame_timeline_waits_.size());
-        wait_stages.push_back(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-
         std::vector<std::uint64_t> wait_values;
         wait_values.reserve(1 + frame_timeline_waits_.size());
-        wait_values.push_back(0);
+        if (present) {
+            wait_semaphores.push_back(image_available_[active_acquire_index_]);
+            wait_stages.push_back(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+            wait_values.push_back(0);
+        }
         for (const auto& wait : frame_timeline_waits_) {
             if (wait.semaphore == VK_NULL_HANDLE) {
                 continue;
@@ -1586,29 +1741,22 @@ namespace lfs::vis {
         timeline_submit_info.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
         timeline_submit_info.waitSemaphoreValueCount = static_cast<std::uint32_t>(wait_values.size());
         timeline_submit_info.pWaitSemaphoreValues = wait_values.data();
-        timeline_submit_info.signalSemaphoreValueCount = 1;
+        timeline_submit_info.signalSemaphoreValueCount = present ? 1u : 0u;
         timeline_submit_info.pSignalSemaphoreValues = &signal_value;
 
         VkSubmitInfo submit_info{};
         submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        submit_info.pNext = wait_values.size() > 1 ? &timeline_submit_info : nullptr;
+        submit_info.pNext = !frame_timeline_waits_.empty() ? &timeline_submit_info : nullptr;
         submit_info.waitSemaphoreCount = static_cast<std::uint32_t>(wait_semaphores.size());
         submit_info.pWaitSemaphores = wait_semaphores.data();
         submit_info.pWaitDstStageMask = wait_stages.data();
         submit_info.commandBufferCount = 1;
         submit_info.pCommandBuffers = &command_buffer;
-        submit_info.signalSemaphoreCount = 1;
-        if (active_image_index_ >= render_finished_.size()) {
-            frame_active_ = false;
-            framebuffer_resized_ = true;
-            return fail(std::format("Missing render-finished semaphore for swapchain image {}",
-                                    active_image_index_));
-        }
-        const VkSemaphore render_finished = render_finished_[active_image_index_];
-        if (render_finished == VK_NULL_HANDLE ||
-            image_available_[active_acquire_index_] == VK_NULL_HANDLE) {
-            frame_active_ = false;
-            framebuffer_resized_ = true;
+        submit_info.signalSemaphoreCount = present ? 1u : 0u;
+        const VkSemaphore render_finished = present ? render_finished_[active_image_index_] : VK_NULL_HANDLE;
+        if (present && (render_finished == VK_NULL_HANDLE ||
+                        image_available_[active_acquire_index_] == VK_NULL_HANDLE)) {
+            reject_frame();
             return fail(std::format(
                 "endFrame submission requires valid acquire and render-finished semaphores (image_index={}, render_finished={:#x}, acquire_index={}, image_available={:#x})",
                 active_image_index_,
@@ -1616,12 +1764,11 @@ namespace lfs::vis {
                 active_acquire_index_,
                 vkHandleValue(image_available_[active_acquire_index_])));
         }
-        submit_info.pSignalSemaphores = &render_finished;
+        submit_info.pSignalSemaphores = present ? &render_finished : nullptr;
 
         VkFence frame_fence = in_flight_[current_frame];
         if (frame_fence == VK_NULL_HANDLE) {
-            frame_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return fail(std::format(
                 "endFrame submission requires a non-null frame fence (frame_slot={}, fence={:#x}, image_index={}, prior_submit_id={})",
                 current_frame,
@@ -1635,8 +1782,7 @@ namespace lfs::vis {
             wait_semaphores.size() != wait_values.size() ||
             timeline_submit_info.waitSemaphoreValueCount != submit_info.waitSemaphoreCount ||
             timeline_submit_info.signalSemaphoreValueCount != submit_info.signalSemaphoreCount) {
-            frame_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return fail(std::format(
                 "endFrame submit arrays disagree with VkSubmitInfo counts (wait_handles={}, wait_stages={}, wait_values={}, submit_wait_count={}, timeline_wait_count={}, submit_signal_count={}, timeline_signal_count={}, command_buffer_count={}, command_buffer_pointer={:#x})",
                 wait_semaphores.size(),
@@ -1652,15 +1798,14 @@ namespace lfs::vis {
         const std::uint64_t submit_id = ++frame_submit_serial_;
         result = vkResetFences(device_, 1, &frame_fence);
         if (result != VK_SUCCESS) {
-            frame_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             const bool fence_recovered = result != VK_ERROR_DEVICE_LOST &&
                                          replaceFrameFenceSignaled(current_frame);
             return setVkFailure(std::format("vkResetFences(frame slot {}, submit_id {}) failed: {}",
                                             current_frame,
                                             submit_id,
                                             vkResultToString(result)) +
-                                    (fence_recovered ? "; frame fence replaced and swapchain retirement scheduled"
+                                    (fence_recovered ? "; frame fence replaced"
                                                      : "; frame fence recovery failed"),
                                 result);
         }
@@ -1686,11 +1831,9 @@ namespace lfs::vis {
         }
         frame_timeline_waits_.clear();
         if (result != VK_SUCCESS) {
-            frame_active_ = false;
-            // The acquire semaphore was signaled but never consumed, and the acquired image cannot
-            // be returned directly. Retire the swapchain before another acquire; replace the reset
-            // frame fence now so recreation cannot block forever waiting on an unsignaled fence.
-            framebuffer_resized_ = true;
+            // Replace the reset fence so the next frame can reuse the slot.
+            // Live frames also need to retire the unconsumed swapchain acquisition.
+            reject_frame();
             const bool fence_recovered = result != VK_ERROR_DEVICE_LOST &&
                                          replaceFrameFenceSignaled(current_frame);
             return setVkFailure(std::format("vkQueueSubmit(frame slot {}, submit_id {}, image {}) failed: {}",
@@ -1698,12 +1841,19 @@ namespace lfs::vis {
                                             submit_id,
                                             active_image_index_,
                                             vkResultToString(result)) +
-                                    (fence_recovered ? "; frame fence replaced and swapchain retirement scheduled"
+                                    (fence_recovered ? "; frame fence replaced"
                                                      : "; frame fence recovery failed"),
                                 result);
         }
         frame_submit_serials_[current_frame] = submit_id;
         last_successful_frame_submit_serial_ = submit_id;
+        if (!present) {
+            offscreen_last_submit_ = submit_id;
+            frame_active_ = false;
+            offscreen_frame_ = false;
+            frame_index_ = (current_frame + 1) % kFramesInFlight;
+            return true;
+        }
         if (active_image_index_ < swapchain_images_in_flight_.size()) {
             swapchain_images_in_flight_[active_image_index_] = frame_fence;
         }
@@ -1716,8 +1866,7 @@ namespace lfs::vis {
         present_info.pSwapchains = &swapchain_;
         present_info.pImageIndices = &active_image_index_;
         if (present_queue_ == VK_NULL_HANDLE || swapchain_ == VK_NULL_HANDLE) {
-            frame_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return fail(std::format(
                 "endFrame presentation requires a valid queue and swapchain (present_queue={:#x}, swapchain={:#x}, image_index={}, wait_semaphore={:#x})",
                 vkHandleValue(present_queue_),
@@ -1755,7 +1904,16 @@ namespace lfs::vis {
                                 result);
         }
 
+        manual_resize_prepare_until_ = {};
         return true;
+    }
+
+    void VulkanContext::retireCaptureStaging(const std::size_t frame_slot) {
+        auto& pending = capture_waiting_for_fence_[frame_slot];
+        if (pending.buffer != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(allocator_, pending.buffer, pending.allocation);
+            pending = {};
+        }
     }
 
     void VulkanContext::destroySceneCaptureStaging() {
@@ -1765,6 +1923,50 @@ namespace lfs::vis {
                              scene_capture_staging_.allocation);
         }
         scene_capture_staging_ = {};
+    }
+
+    VkImageView VulkanContext::sceneDepthSampleView(const Frame& frame) {
+        if (!depth_sampling_supported_ || !frame_active_ || frame.frame_slot != active_frame_index_)
+            return VK_NULL_HANDLE;
+        if (offscreen_frame_)
+            return offscreen_target_.sampled_depth_view;
+        auto& resource = depth_stencil_resources_.at(frame.frame_slot);
+        if (resource.depth_sample_view == VK_NULL_HANDLE) {
+            VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            view.image = resource.image;
+            view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            view.format = depth_stencil_format_;
+            view.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            VkImageView sampled = VK_NULL_HANDLE;
+            if (vkCreateImageView(device_, &view, nullptr, &sampled) != VK_SUCCESS)
+                return VK_NULL_HANDLE;
+            resource.depth_sample_view = sampled;
+        }
+        return resource.depth_sample_view;
+    }
+
+    void VulkanContext::copyComposedSceneColor(const Frame& frame, VkRect2D rect, VkImage destination) {
+        const VkCommandBuffer cmd = frame.command_buffer;
+        image_barriers_.transitionImage(cmd, frame.swapchain_image, swapchain_epoch_,
+                                        VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkImageCopy copy{};
+        copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.dstSubresource = copy.srcSubresource;
+        copy.srcOffset = {rect.offset.x, rect.offset.y, 0};
+        copy.extent = {rect.extent.width, rect.extent.height, 1};
+        vkCmdCopyImage(cmd, frame.swapchain_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        image_barriers_.transitionImage(cmd, frame.swapchain_image, swapchain_epoch_,
+                                        VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    }
+
+    void VulkanContext::transitionSceneDepthForSampling(const Frame& frame, bool sampling) {
+        const VkImage image = offscreen_frame_ ? offscreen_target_.depth_stencil_image
+                                               : depth_stencil_resources_.at(frame.frame_slot).image;
+        image_barriers_.transitionImage(frame.command_buffer, image,
+                                        swapchain_epoch_, depthStencilAspectMask(),
+                                        sampling ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                 : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     }
 
     bool VulkanContext::recordSceneCapture(const VkCommandBuffer command_buffer,
@@ -1840,9 +2042,9 @@ namespace lfs::vis {
             return fail_capture("Full-window capture requires an active Vulkan GUI frame");
         if (device_ == VK_NULL_HANDLE || allocator_ == VK_NULL_HANDLE)
             return fail_capture("Full-window capture requires initialized Vulkan resources");
-        if ((swapchain_image_usage_ & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0)
+        if (!offscreen_frame_ && (swapchain_image_usage_ & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0)
             return fail_capture("The Vulkan swapchain does not support transfer-source readback");
-        if (active_image_index_ >= swapchain_images_.size())
+        if (!offscreen_frame_ && active_image_index_ >= swapchain_images_.size())
             return fail_capture(std::format(
                 "Full-window capture active image index is outside the swapchain (active_image_index={}, swapchain_image_count={})",
                 active_image_index_,
@@ -1858,18 +2060,13 @@ namespace lfs::vis {
                     : 0));
         }
 
-        const bool bgra =
-            swapchain_format_ == VK_FORMAT_B8G8R8A8_UNORM ||
-            swapchain_format_ == VK_FORMAT_B8G8R8A8_SRGB;
-        const bool rgba =
-            swapchain_format_ == VK_FORMAT_R8G8B8A8_UNORM ||
-            swapchain_format_ == VK_FORMAT_R8G8B8A8_SRGB;
-        if (!bgra && !rgba) {
+        const auto byte_order = captureByteOrder(swapchain_format_);
+        if (!byte_order) {
             return fail_capture(std::format("Full-window capture does not support swapchain format {}",
                                             vkFormatToString(swapchain_format_)));
         }
 
-        const auto extent = framebufferExtent();
+        const auto extent = offscreen_frame_ ? offscreen_target_.extent : framebufferExtent();
         if (extent.width == 0 || extent.height == 0)
             return fail_capture("Cannot capture a zero-sized Vulkan swapchain");
 
@@ -1960,7 +2157,7 @@ namespace lfs::vis {
         }
 
         if (!scene_before_overlays) {
-            const VkImage image = swapchain_images_[active_image_index_];
+            const VkImage image = offscreen_frame_ ? offscreen_target_.swapchain_image : swapchain_images_[active_image_index_];
             image_barriers_.transitionImage(command_buffer,
                                             image,
                                             swapchain_epoch_,
@@ -1985,15 +2182,21 @@ namespace lfs::vis {
                                    &copy_region);
         }
 
+        const auto capture_slot = active_frame_index_;
+        const auto previous_submit = lastSuccessfulFrameSubmitSerial();
         if (!endFrame()) {
             const std::string error = last_error_.empty() ? "Vulkan frame submission failed during window capture"
                                                           : last_error_;
-            (void)deviceWaitIdle();
-            destroy_staging();
+            if (previous_submit == lastSuccessfulFrameSubmitSerial()) {
+                destroy_staging();
+            } else {
+                // Presentation can fail after the copy has been submitted.
+                capture_waiting_for_fence_[capture_slot] = {staging_buffer, staging_allocation};
+            }
             return std::unexpected(error);
         }
         if (!waitForSubmittedFrames()) {
-            destroy_staging();
+            capture_waiting_for_fence_[capture_slot] = {staging_buffer, staging_allocation};
             return std::unexpected(last_error_.empty() ? "Timed out waiting for window capture readback"
                                                        : last_error_);
         }
@@ -2016,10 +2219,16 @@ namespace lfs::vis {
         WindowCapture capture;
         capture.width = static_cast<int>(extent.width);
         capture.height = static_cast<int>(extent.height);
-        capture.rgba.resize(static_cast<std::size_t>(byte_size));
+        try {
+            capture.rgba.resize(static_cast<std::size_t>(byte_size));
+        } catch (...) {
+            vmaUnmapMemory(allocator_, staging_allocation);
+            destroy_staging();
+            throw;
+        }
 
         const auto* src = static_cast<const std::uint8_t*>(mapped);
-        if (rgba) {
+        if (*byte_order == CaptureByteOrder::Rgba) {
             std::memcpy(capture.rgba.data(), src, capture.rgba.size());
         } else {
             for (std::size_t i = 0; i < capture.rgba.size(); i += 4) {
@@ -2032,6 +2241,8 @@ namespace lfs::vis {
 
         vmaUnmapMemory(allocator_, staging_allocation);
         destroy_staging();
+        if (offscreen_last_submit_ == lastSuccessfulFrameSubmitSerial())
+            destroyOffscreenTargets();
         last_error_.clear();
         return capture;
     }
@@ -3256,6 +3467,18 @@ namespace lfs::vis {
             return std::nullopt;
         }
         return scaling_capabilities;
+    }
+
+    VulkanContext::SwapchainExtentChoice VulkanContext::chooseResizeSwapchainExtent(
+        const VkSurfaceCapabilitiesKHR& capabilities, const VkPresentModeKHR present_mode,
+        const int width, const int height, const bool allow_headroom) const {
+        const auto scaling = allow_headroom ? queryPresentScalingCapabilities(present_mode) : std::nullopt;
+        const auto extent = chooseSwapchainExtent(capabilities, width, height, allow_headroom,
+                                                  scaling ? &*scaling : nullptr);
+        if (scaling && !hasResizeHeadroom(width, height, extent)) {
+            return {chooseSwapchainExtent(capabilities, width, height, false, nullptr), false};
+        }
+        return {extent, scaling.has_value()};
     }
 
     VkExtent2D VulkanContext::chooseSwapchainExtent(const VkSurfaceCapabilitiesKHR& capabilities,
@@ -4686,16 +4909,8 @@ namespace lfs::vis {
         // away from the surface, which is the headroom path. Requesting it for an
         // exact-extent swapchain gains nothing and makes NVIDIA run a scaled-image setup
         // that fails ("Failed to initialize scaled swapchain images") on every recreate.
-        std::optional<VkSurfacePresentScalingCapabilitiesEXT> present_scaling_capabilities;
-        if (add_resize_headroom) {
-            present_scaling_capabilities = queryPresentScalingCapabilities(present_mode);
-        }
-        const bool use_present_scaling = present_scaling_capabilities.has_value();
-        const VkExtent2D extent = chooseSwapchainExtent(support.capabilities,
-                                                        framebuffer_width,
-                                                        framebuffer_height,
-                                                        add_resize_headroom,
-                                                        use_present_scaling ? &*present_scaling_capabilities : nullptr);
+        const auto [extent, use_present_scaling] = chooseResizeSwapchainExtent(
+            support.capabilities, present_mode, framebuffer_width, framebuffer_height, add_resize_headroom);
         if (extent.width == 0 || extent.height == 0) {
             // Surface reports zero extent (window minimized); skip creation and retry next frame.
             last_error_.clear();
@@ -4946,6 +5161,16 @@ namespace lfs::vis {
         image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
         image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         image_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        VkImageFormatProperties sampling_properties{};
+        depth_sampling_supported_ =
+            vkGetPhysicalDeviceImageFormatProperties(physical_device_, depth_stencil_format_, VK_IMAGE_TYPE_2D,
+                                                     VK_IMAGE_TILING_OPTIMAL,
+                                                     image_info.usage | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+                                                     &sampling_properties) == VK_SUCCESS &&
+            swapchain_extent_.width <= sampling_properties.maxExtent.width &&
+            swapchain_extent_.height <= sampling_properties.maxExtent.height;
+        if (depth_sampling_supported_)
+            image_info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
         image_info.samples = VK_SAMPLE_COUNT_1_BIT;
         image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
@@ -5022,6 +5247,90 @@ namespace lfs::vis {
                                           VK_IMAGE_LAYOUT_UNDEFINED);
         }
         return true;
+    }
+
+    bool VulkanContext::prepareOffscreenTargets(const VkExtent2D extent) {
+        if (extent.width == offscreen_target_.extent.width && extent.height == offscreen_target_.extent.height &&
+            offscreen_color_allocation_ != VK_NULL_HANDLE)
+            return true;
+        destroyOffscreenTargets();
+
+        const auto create = [&](VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect,
+                                VkImage& image, VmaAllocation& allocation, VkImageView& view) {
+            VkImageFormatProperties limits{};
+            if (extent.width == 0 || extent.height == 0 ||
+                vkGetPhysicalDeviceImageFormatProperties(physical_device_, format, VK_IMAGE_TYPE_2D,
+                                                         VK_IMAGE_TILING_OPTIMAL, usage, 0, &limits) != VK_SUCCESS ||
+                extent.width > limits.maxExtent.width || extent.height > limits.maxExtent.height)
+                return false;
+            VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            info.imageType = VK_IMAGE_TYPE_2D;
+            info.format = format;
+            info.extent = {extent.width, extent.height, 1};
+            info.mipLevels = 1;
+            info.arrayLayers = 1;
+            info.samples = VK_SAMPLE_COUNT_1_BIT;
+            info.tiling = VK_IMAGE_TILING_OPTIMAL;
+            info.usage = usage;
+            VmaAllocationCreateInfo alloc{};
+            alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+            if (vmaCreateImage(allocator_, &info, &alloc, &image, &allocation, nullptr) != VK_SUCCESS)
+                return false;
+            VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            view_info.image = image;
+            view_info.format = format;
+            view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            view_info.subresourceRange = {aspect, 0, 1, 0, 1};
+            return vkCreateImageView(device_, &view_info, nullptr, &view) == VK_SUCCESS;
+        };
+
+        auto& target = offscreen_target_;
+        const auto depth_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                 (depth_sampling_supported_ ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u);
+        if (!create(swapchain_format_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                    VK_IMAGE_ASPECT_COLOR_BIT, target.swapchain_image, offscreen_color_allocation_, target.swapchain_image_view) ||
+            !create(depth_stencil_format_, depth_usage, depthStencilAspectMask(),
+                    target.depth_stencil_image, offscreen_depth_allocation_, target.depth_stencil_image_view)) {
+            destroyOffscreenTargets();
+            return fail("Unable to allocate the offscreen viewport color or depth attachment");
+        }
+        if (depth_sampling_supported_) {
+            VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            view.image = target.depth_stencil_image;
+            view.format = depth_stencil_format_;
+            view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            view.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(device_, &view, nullptr, &target.sampled_depth_view) != VK_SUCCESS) {
+                destroyOffscreenTargets();
+                return fail("Unable to create the offscreen viewport sampled depth view");
+            }
+        }
+        image_barriers_.registerImage(target.swapchain_image, swapchain_epoch_, VK_IMAGE_ASPECT_COLOR_BIT,
+                                      VK_IMAGE_LAYOUT_UNDEFINED);
+        image_barriers_.registerImage(target.depth_stencil_image, swapchain_epoch_, depthStencilAspectMask(),
+                                      VK_IMAGE_LAYOUT_UNDEFINED);
+        target.extent = extent;
+        return true;
+    }
+
+    void VulkanContext::destroyOffscreenTargets() {
+        auto& target = offscreen_target_;
+        for (auto view : {target.sampled_depth_view, target.depth_stencil_image_view, target.swapchain_image_view}) {
+            if (view != VK_NULL_HANDLE)
+                vkDestroyImageView(device_, view, nullptr);
+        }
+        if (offscreen_depth_allocation_) {
+            image_barriers_.forgetImage(target.depth_stencil_image, swapchain_epoch_);
+            vmaDestroyImage(allocator_, target.depth_stencil_image, offscreen_depth_allocation_);
+            offscreen_depth_allocation_ = VK_NULL_HANDLE;
+        }
+        if (offscreen_color_allocation_) {
+            image_barriers_.forgetImage(target.swapchain_image, swapchain_epoch_);
+            vmaDestroyImage(allocator_, target.swapchain_image, offscreen_color_allocation_);
+            offscreen_color_allocation_ = VK_NULL_HANDLE;
+        }
+        target = {};
+        offscreen_last_submit_ = 0;
     }
 
     bool VulkanContext::createCommandPool() {
@@ -5335,12 +5644,20 @@ namespace lfs::vis {
         }
 
         destroySceneCaptureStaging();
+        for (std::size_t slot = 0; slot < capture_waiting_for_fence_.size(); ++slot) {
+            retireCaptureStaging(slot);
+        }
+        destroyOffscreenTargets();
 
         for (DepthStencilResource& resource : depth_stencil_resources_) {
             const auto resource_index = static_cast<std::size_t>(&resource - depth_stencil_resources_.data());
             recordCurrentVulkanBytes("vulkan.swapchain.depth_stencil",
                                      std::format("frame#{}", resource_index),
                                      0);
+            if (resource.depth_sample_view != VK_NULL_HANDLE) {
+                vkDestroyImageView(device_, resource.depth_sample_view, nullptr);
+                resource.depth_sample_view = VK_NULL_HANDLE;
+            }
             if (resource.view != VK_NULL_HANDLE) {
                 vkDestroyImageView(device_, resource.view, nullptr);
                 resource.view = VK_NULL_HANDLE;

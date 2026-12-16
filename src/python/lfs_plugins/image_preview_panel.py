@@ -4,7 +4,7 @@
 
 import time
 import weakref
-from math import gcd
+from math import gcd, isfinite
 from html import escape
 from _lfs_path_io import Path
 from typing import Optional
@@ -15,9 +15,11 @@ from . import rml_widgets as w
 from .types import Panel
 from .panels import panel_class
 from .utils import refresh_scene_sidecars
-from .preview_geometry import THUMB_ROW_DP, visible_thumbnail_range, view_to_source, source_to_view
+from .preview_geometry import (FILMSTRIP_WIDTH_DP, clamp_filmstrip_width, thumbnail_row_dp,
+                               visible_thumbnail_range, view_to_source, source_to_view)
 from .preview_metadata import PreviewMetadata, SourceChangedError
-from .preview_masking import FrameMaskEditor, MaskApply
+from .preview_masking import FrameMaskEditor, MaskApply, PERSON_DESCRIPTION
+from . import mask_overlay_preferences
 from .bert_tokenizer import BertTokenizer
 from .default_reset import LabelDefaultReset
 from .ui import RuntimeState
@@ -41,7 +43,7 @@ ZOOM_MAX = 10.0
 PRECISE_SCROLL_STEP = 32.0
 THUMB_MAX_PX = 256
 SEMANTIC_CATEGORIES = {
-    "person": "person", "car": "car", "bicycle": "bicycle", "motorcycle": "motorcycle",
+    "person": PERSON_DESCRIPTION, "car": "car", "bicycle": "bicycle", "motorcycle": "motorcycle",
     "bus": "bus", "truck": "truck", "boat": "boat", "dog": "dog", "cat": "cat",
     "plant": "potted plant", "chair": "chair", "bottle": "bottle",
     "backpack": "backpack", "suitcase": "suitcase", "sky": "sky",
@@ -76,6 +78,7 @@ class ImagePreviewPanel(Panel):
         self._mask_paths: list[Optional[Path]] = []
         self._camera_uids: list[int] = []
         self._camera_nodes: dict[int, tuple[int, str]] = {}
+        self._camera_view_index: int = -1
         self._unbound_camera_generation: int | None = None
         self._current_index = 0
 
@@ -83,6 +86,8 @@ class ImagePreviewPanel(Panel):
         self._fit_to_window = True
         self._show_info = True
         self._show_filmstrip = True
+        self._filmstrip_width = FILMSTRIP_WIDTH_DP
+        self._filmstrip_resize = None
         self._show_overlay = False
         self._show_help = False
         self._show_semantic_options = False
@@ -119,6 +124,7 @@ class ImagePreviewPanel(Panel):
         self._sam_direction_options = None
         self._sam_syncing_selection = False
         self._mask_inverted = False
+        self._mask_overlay_color = None
         self._metadata = PreviewMetadata()
         self._metadata_required = False
         self._metadata_validated = set()
@@ -163,8 +169,12 @@ class ImagePreviewPanel(Panel):
         self._reactive_unsubscribers = []
         self._pending_view_chrome = None
         if _pending_open is not None:
-            self.open(*_pending_open)
+            pending = _pending_open
             _pending_open = None
+            if isinstance(pending, dict):
+                self.open(*pending["args"], **pending["kwargs"])
+            else:
+                self.open(*pending)
 
     def capture_chrome(self):
         return {
@@ -175,6 +185,7 @@ class ImagePreviewPanel(Panel):
             "pan_y": float(self._pan_y),
             "rotation_quadrants": int(self._rotation_quadrants),
             "show_filmstrip": bool(self._show_filmstrip),
+            "filmstrip_width": float(self._filmstrip_width),
             "show_info": bool(self._show_info),
             "show_overlay": bool(self._show_overlay),
         }
@@ -187,11 +198,13 @@ class ImagePreviewPanel(Panel):
         self._pan_y = 0.0
         self._rotation_quadrants = 0
         self._show_filmstrip = True
+        self._filmstrip_width = FILMSTRIP_WIDTH_DP
         self._show_info = True
         self._show_overlay = False
         self._pending_view_chrome = payload if isinstance(payload, dict) else None
         if self._pending_view_chrome:
             self._apply_view_chrome(self._pending_view_chrome)
+        self._dirty_filmstrip_size()
         self._mark_dirty()
 
     def _apply_view_chrome(self, payload):
@@ -216,6 +229,10 @@ class ImagePreviewPanel(Panel):
             self._rotation_quadrants = int(rotation) % 4
         if "show_filmstrip" in payload:
             self._show_filmstrip = bool(payload.get("show_filmstrip"))
+        width = payload.get("filmstrip_width")
+        if isinstance(width, (int, float)) and not isinstance(width, bool) and isfinite(width):
+            self._filmstrip_width = clamp_filmstrip_width(width)
+            self._dirty_filmstrip_size()
         if "show_info" in payload:
             self._show_info = bool(payload.get("show_info"))
         if "show_overlay" in payload:
@@ -224,7 +241,18 @@ class ImagePreviewPanel(Panel):
     def _get_title(self) -> str:
         if self._image_paths:
             dirname = self._image_paths[0].parent.name
-            return f"{dirname} \u00b7 {self._current_index + 1:,} / {len(self._image_paths):,}"
+            base = f"{dirname} \u00b7 {self._current_index + 1:,} / {len(self._image_paths):,}"
+            cam_uid = self._current_camera_uid()
+            if cam_uid >= 0 and not self._mask_editor.enabled:
+                getter = getattr(lf.ui, "get_camera_view_label", None)
+                if callable(getter):
+                    try:
+                        view_label = getter(cam_uid, self._camera_view_index)
+                    except Exception:
+                        view_label = ""
+                    if view_label:
+                        return f"{base} \u00b7 {view_label}"
+            return base
         return lf.ui.tr("image_preview.title")
 
     def on_bind_model(self, ctx):
@@ -242,6 +270,9 @@ class ImagePreviewPanel(Panel):
         model.bind_event("remove_semantic_category", lambda _h, _e, args: self._sam_remove_category(args[0]) if args else None)
         model.bind_func("filmstrip_top_spacer_height", lambda: f"{self._filmstrip_top_spacer:.1f}dp")
         model.bind_func("filmstrip_bottom_spacer_height", lambda: f"{self._filmstrip_bottom_spacer:.1f}dp")
+        model.bind_func("filmstrip_width", lambda: f"{self._filmstrip_width:.1f}dp")
+        model.bind_func("thumb_row_height", lambda: f"{self._thumb_row_dp():.1f}dp")
+        model.bind_func("thumb_item_height", lambda: f"{self._thumb_row_dp() - 10.0:.1f}dp")
         self._handle = model.get_handle()
         self._filmstrip_range = None
 
@@ -255,6 +286,7 @@ class ImagePreviewPanel(Panel):
         self._sam_semantic_ui_state = None
         self._layout_show_info = None
         self._layout_show_filmstrip = None
+        self._mask_overlay_color = None
         self._reset_preview()
         self._displayed_index = -1
         self._preview_state = "loading" if self._image_paths else "empty"
@@ -339,6 +371,13 @@ class ImagePreviewPanel(Panel):
             filmstrip.add_event_listener("scroll", self._on_filmstrip_scroll)
             filmstrip.add_event_listener("mousedown", self._on_filmstrip_interaction)
 
+        resize_handle = doc.get_element_by_id("filmstrip-resize")
+        if resize_handle:
+            resize_handle.add_event_listener("mousedown", self._on_filmstrip_resize_start)
+            resize_handle.add_event_listener("dblclick", self._on_filmstrip_resize_reset)
+        doc.add_event_listener("mousemove", self._on_filmstrip_resize_move)
+        doc.add_event_listener("mouseup", self._on_filmstrip_resize_end)
+
         for element_id in ("sidebar", "sam-controls", "metadata-info", "sam-status"):
             scrollable = doc.get_element_by_id(element_id)
             if scrollable:
@@ -378,10 +417,15 @@ class ImagePreviewPanel(Panel):
             if controls_state != self._sam_controls_state:
                 self._sam_controls_state = controls_state
                 self._dirty = True
-        if (not self._color_picker_active and not self._fit_to_window and self._image_paths and self._hover_image
+        if self._filmstrip_resize is not None and not lf.ui.is_mouse_button_down(0):
+            # The button was released outside the window, so no mouseup reached the document.
+            self._filmstrip_resize = None
+        if (self._filmstrip_resize is None and not self._color_picker_active and not self._fit_to_window
+                and self._image_paths and self._hover_image
                 and (not self._mask_editor.enabled or self._mask_editor.tool == "pan")):
             lf.ui.set_mouse_cursor_hand()
 
+        self._sync_mask_overlay_color(doc)
         self._update_filmstrip(doc, bool(self._image_paths))
 
         current_params = self._get_training_params()
@@ -441,6 +485,7 @@ class ImagePreviewPanel(Panel):
         self._handle = None
         self._doc = None
         self._filmstrip_range = None
+        self._filmstrip_resize = None
         self._reset_preview()
 
     def _subscribe_reactive_state(self):
@@ -450,6 +495,9 @@ class ImagePreviewPanel(Panel):
         self._reactive_unsubscribers = [
             RuntimeState.scene_generation.subscribe(self._on_scene_generation_changed),
             RuntimeState.language_generation.subscribe(lambda _value: self._mark_dirty()),
+            # The panel only updates when dirty, so a color picked in
+            # Preferences would not show until something else changed.
+            mask_overlay_preferences.subscribe(self._mark_dirty),
         ]
 
     def _on_scene_generation_changed(self, _value):
@@ -498,7 +546,8 @@ class ImagePreviewPanel(Panel):
 
     def open(self, image_paths: list[Path], mask_paths: list[Optional[Path]],
              start_index: int, camera_uids: list[int] | None = None,
-             camera_nodes: dict[int, tuple[int, str]] | None = None, assisted: bool = False, weights: str = "", sequence=None):
+             camera_nodes: dict[int, tuple[int, str]] | None = None, assisted: bool = False, weights: str = "", sequence=None,
+             view_index: int = -1):
         if sequence and self._sam_sequence and sequence["run"] == self._sam_sequence["run"]:
             self._mask_editor.enabled = assisted
             self._mark_dirty()
@@ -548,6 +597,7 @@ class ImagePreviewPanel(Panel):
         self._path_revision_cache = {p: v for p, v in self._path_revision_cache.items() if p in live_paths}
         self._camera_uids = list(camera_uids) if camera_uids is not None else [-1] * len(image_paths)
         self._camera_nodes = dict(camera_nodes) if camera_nodes is not None else {}
+        self._camera_view_index = int(view_index)
         self._unbound_camera_generation = (
             RuntimeState.scene_generation.value
             if camera_nodes is None and any(uid >= 0 for uid in self._camera_uids)
@@ -670,13 +720,19 @@ class ImagePreviewPanel(Panel):
     def _action_go_to_camera_view(self):
         node = self._current_camera_node(resolve_unbound=True)
         if node is not None:
-            lf.ui.go_to_camera_view(node.camera_uid)
+            if self._camera_view_index != -1:
+                lf.ui.go_to_camera_view(node.camera_uid, self._camera_view_index)
+            else:
+                lf.ui.go_to_camera_view(node.camera_uid)
 
     def _action_open_in_gt_compare(self):
         node = self._current_camera_node(resolve_unbound=True)
         if node is None:
             return
-        lf.ui.go_to_camera_view(node.camera_uid)
+        if self._camera_view_index != -1:
+            lf.ui.go_to_camera_view(node.camera_uid, self._camera_view_index)
+        else:
+            lf.ui.go_to_camera_view(node.camera_uid)
         if not lf.ui.is_gt_comparison_active():
             lf.ui.toggle_gt_comparison()
 
@@ -802,9 +858,10 @@ class ImagePreviewPanel(Panel):
         rf, mw, ud = self._last_training_params[:3]
         revision = self._path_revision_cache.get(str(path), "missing")
         width, height, _ = dimensions or self._image_info_cache.get(str(path), (0, 0, 0))
+        face_param = f"&face={self._camera_view_index}" if (thumb == 0 and self._camera_view_index != -1) else ""
         return (f"preview://cam={cam_uid}&thumb={thumb}&w={width}&h={height}"
                 f"&rf={rf}&mw={mw}&pmw={preview_mw}"
-                f"&ud={1 if ud else 0}&rev={revision}&refresh={self._refresh_revision}"
+                f"&ud={1 if ud else 0}{face_param}&rev={revision}&refresh={self._refresh_revision}"
                 f"{'&mode=mask' if mask_overlay else ''}&path={_encode_rml_path(path)}")
 
     def _on_filmstrip_click(self, event):
@@ -988,11 +1045,28 @@ class ImagePreviewPanel(Panel):
     def _get_rotation_degrees(self) -> int:
         return (self._rotation_quadrants % 4) * 90
 
+    def _get_display_dimensions(self, path: Path) -> tuple[int, int, int]:
+        w, h, c = self._get_image_info(path)
+        if w <= 0 or h <= 0 or self._mask_editor.enabled:
+            return (w, h, c)
+        cam_uid = self._current_camera_uid()
+        if cam_uid < 0:
+            return (w, h, c)
+        getter = getattr(lf.ui, "get_camera_view_dimensions", None)
+        if callable(getter):
+            try:
+                dw, dh = getter(cam_uid, self._camera_view_index, bool(self._last_training_params[2]))
+                if dw > 0 and dh > 0:
+                    return (dw, dh, c)
+            except Exception:
+                pass
+        return (w, h, c)
+
     def _get_image_layout(self, path: Path, viewport=None):
         if viewport is None:
             viewport = self._doc.get_element_by_id("image-viewport") if self._doc else None
 
-        w, h, _ = self._get_image_info(path)
+        w, h, _ = self._get_display_dimensions(path)
         if not viewport or w <= 0 or h <= 0:
             return None
 
@@ -1060,6 +1134,21 @@ class ImagePreviewPanel(Panel):
         source_max = max(layout["width"], layout["height"])
         target = min(source_max, source_max * layout["scale"] * layout["dp_ratio"] * 1.25)
         return max(512, (int(target) + 255) // 256 * 256)
+
+    def _sync_mask_overlay_color(self, doc):
+        # Preferences can change the color while the preview is open. A class on
+        # #main-area picks the color for the mask overlay, the SAM overlay and
+        # the filmstrip masks; with no class the theme's accent applies.
+        area = doc.get_element_by_id("main-area") if doc else None
+        if area is None:
+            return
+        color = mask_overlay_preferences.get_color()
+        if color == self._mask_overlay_color:
+            return
+        for known in mask_overlay_preferences.COLORS:
+            if known != mask_overlay_preferences.DEFAULT:
+                area.set_class(mask_overlay_preferences.css_class(known), known == color)
+        self._mask_overlay_color = color
 
     def _set_decorator(self, element, cache_key: str, decorator: str):
         if not element:
@@ -1210,11 +1299,68 @@ class ImagePreviewPanel(Panel):
         self._ensure_selection_visible = False
         self._filmstrip_follow_selection = False
 
+    def _thumb_row_dp(self):
+        return thumbnail_row_dp(self._filmstrip_width)
+
+    def _thumb_px(self, ratio):
+        # Decode wider thumbnails at a larger size so they stay sharp, in two
+        # steps so dragging the filmstrip does not reload them on every pixel.
+        needed = (self._filmstrip_width - 12.0) * ratio
+        return THUMB_MAX_PX if needed <= THUMB_MAX_PX else THUMB_MAX_PX * 2
+
+    def _set_filmstrip_width(self, width):
+        width = clamp_filmstrip_width(width)
+        if abs(width - self._filmstrip_width) < 0.5:
+            return
+        self._filmstrip_width = width
+        self._dirty_filmstrip_size()
+        self._mark_dirty()
+
+    def _dirty_filmstrip_size(self):
+        # The DOM size bindings and the virtual-scroll math must change together.
+        if self._handle:
+            for name in ("filmstrip_width", "thumb_row_height", "thumb_item_height"):
+                self._handle.dirty(name)
+        # Keep the current frame in view while the rows change height.
+        self._ensure_selection_visible = True
+        self._layout_pending = True
+
+    def _on_filmstrip_resize_start(self, event):
+        try:
+            if int(event.get_parameter("button", "0")) != 0:
+                return
+            start_x = float(event.get_parameter("mouse_x", "0"))
+        except (TypeError, ValueError):
+            return
+        self._filmstrip_resize = (start_x, self._filmstrip_width, max(1.0, lf.ui.get_ui_scale()))
+        event.stop_propagation()
+
+    def _on_filmstrip_resize_move(self, event):
+        if self._filmstrip_resize is None:
+            return
+        try:
+            mouse_x = float(event.get_parameter("mouse_x", "0"))
+        except (TypeError, ValueError):
+            return
+        start_x, start_width, ratio = self._filmstrip_resize
+        self._set_filmstrip_width(start_width + (mouse_x - start_x) / ratio)
+
+    def _on_filmstrip_resize_end(self, _event):
+        self._filmstrip_resize = None
+
+    def _on_filmstrip_resize_reset(self, event):
+        self._filmstrip_resize = None
+        self._set_filmstrip_width(FILMSTRIP_WIDTH_DP)
+        event.stop_propagation()
+
     def _update_filmstrip(self, doc, has_images: bool):
         filmstrip = doc.get_element_by_id("filmstrip")
         if not filmstrip or not self._handle:
             return
         filmstrip.set_attribute("class", "" if self._show_filmstrip else "hidden")
+        resize_handle = doc.get_element_by_id("filmstrip-resize")
+        if resize_handle:
+            resize_handle.set_attribute("class", "" if self._show_filmstrip else "hidden")
         if not self._show_filmstrip:
             self._sam_release_thumbnails()
             self._filmstrip_range = None
@@ -1232,17 +1378,21 @@ class ImagePreviewPanel(Panel):
         self._filmstrip_viewport_height = height
         top = max(0.0, float(filmstrip.scroll_top))
         actual_top = top
-        item_top = self._current_index * THUMB_ROW_DP * ratio
-        item_bottom = item_top + THUMB_ROW_DP * ratio
+        row_dp = self._thumb_row_dp()
+        thumb_px = self._thumb_px(ratio)
+        item_top = self._current_index * row_dp * ratio
+        item_bottom = item_top + row_dp * ratio
         if self._ensure_selection_visible and count:
             if item_top < top:
                 top = item_top
             elif item_bottom > top + height:
                 top = item_bottom - height
-        lo, hi = visible_thumbnail_range(count, top, height, ratio)
-        key = (lo, hi, self._current_index,
+        lo, hi = visible_thumbnail_range(count, top, height, ratio, row_dp)
+        key = (lo, hi, self._current_index, row_dp, thumb_px,
                tuple((self._path_revision_cache.get(str(self._image_paths[i]), "missing"),
                       self._image_info_cache.get(str(self._image_paths[i]))) for i in range(lo, hi)),
+               tuple(i < len(self._mask_paths) and self._mask_paths[i] is not None for i in range(lo, hi)),
+               self._mask_inverted,
                self._refresh_revision, self._sam_sequence_revision if self._sam_sequence else None,
                self._mask_editor.enabled, self._mask_editor.show_proposal)
         if key == self._filmstrip_range:
@@ -1260,8 +1410,8 @@ class ImagePreviewPanel(Panel):
                     self._request_model_update()
             return
         self._filmstrip_range = key
-        self._filmstrip_top_spacer = lo * THUMB_ROW_DP
-        self._filmstrip_bottom_spacer = max(0, count - hi) * THUMB_ROW_DP
+        self._filmstrip_top_spacer = lo * row_dp
+        self._filmstrip_bottom_spacer = max(0, count - hi) * row_dp
         records = []
         mask_sources = set()
         for i in range(lo, hi):
@@ -1273,14 +1423,16 @@ class ImagePreviewPanel(Panel):
             if self._sam_sequence and self._mask_editor.enabled and self._mask_editor.show_proposal and frame.get("revision"):
                 width, height, _ = self._image_info_cache.get(str(path), (0, 0, 0))
                 source = (f"preview://memory=sam:{self._sam_sequence['run']}:{i}:{frame['revision']}"
-                          f"&thumb={THUMB_MAX_PX}&w={width}&h={height}&mode=mask")
+                          f"&thumb={thumb_px}&w={width}&h={height}&mode=mask")
                 mask_sources.add(source)
                 mask_decorator = f"image({source} contain)"
             badge = " ✓" if frame.get("approved") else " !" if frame.get("revision") and not frame.get("reliable") and frame.get("matched_objects") != 0 else " ●" if frame.get("revision") else ""
             records.append({"index": i, "label": f"{i + 1:,}" + badge, "name": name,
                             "selected": i == self._current_index,
                             "mask_decorator": mask_decorator,
-                            "decorator": f"image({self._make_preview_url(path, uid, THUMB_MAX_PX)} contain)"})
+                            "has_mask": i < len(self._mask_paths) and self._mask_paths[i] is not None,
+                            "mask_inverted": self._mask_inverted,
+                            "decorator": f"image({self._make_preview_url(path, uid, thumb_px)} contain)"})
         self._handle.update_record_list("thumbs", records)
         self._sam_release_thumbnails(mask_sources)
         self._handle.dirty("filmstrip_top_spacer_height")
@@ -3015,36 +3167,58 @@ def _set_text(doc, element_id: str, text: str):
 
 def open_image_preview(image_paths: list[Path], mask_paths: list[Path],
                        start_index: int, camera_uids: list[int] | None = None,
-                       camera_nodes: dict[int, tuple[int, str]] | None = None, assisted: bool = False, weights: str = "", sequence=None):
+                       camera_nodes: dict[int, tuple[int, str]] | None = None, assisted: bool = False, weights: str = "", sequence=None,
+                       view_index: int = -1):
     global _pending_open
-    _pending_open = (image_paths, mask_paths, start_index, camera_uids, camera_nodes)
+    args = (image_paths, mask_paths, start_index, camera_uids, camera_nodes)
     if sequence is not None:
-        _pending_open += (assisted, weights, sequence)
+        args += (assisted, weights, sequence)
     elif assisted:
-        _pending_open += (True, weights)
+        args += (True, weights)
+    kwargs = {"view_index": int(view_index)} if view_index != -1 else {}
+    _pending_open = {"args": args, "kwargs": kwargs} if kwargs else args
     lf.ui.set_panel_enabled("lfs.image_preview", True)
     panel = lf.ui.get_panel_object("lfs.image_preview")
     pending = _pending_open
     if panel and pending is not None:
         _pending_open = None
-        panel.open(*pending)
+        if isinstance(pending, dict):
+            panel.open(*pending["args"], **pending["kwargs"])
+        else:
+            panel.open(*pending)
 
 
 def open_extracted_frame_preview(paths, weights="", sequence=None):
     open_image_preview([Path(path) for path in paths], [None] * len(paths), 0, assisted=True, weights=weights, sequence=sequence)
 
 
-def open_camera_preview_by_uid(cam_uid: int):
+def open_camera_preview_by_uid(cam_uid: int, view_index: int = -1):
     scene = lf.get_scene()
     if not scene:
         return
-    refresh_scene_sidecars(scene)
+    refreshed = refresh_scene_sidecars(scene)
+    panel = lf.ui.get_panel_object("lfs.image_preview")
+    if not refreshed and panel and lf.ui.is_panel_enabled("lfs.image_preview"):
+        identity = panel._camera_nodes.get(cam_uid)
+        if identity and cam_uid in panel._camera_uids:
+            bound = scene.get_node_by_id(identity[0])
+            if bound and bound.uuid == identity[1] and bound.camera_uid == cam_uid:
+                index = panel._camera_uids.index(cam_uid)
+                mask_path = Path(bound.mask_path) if bound.mask_path else None
+                if (bound.image_path and Path(bound.image_path) == panel._image_paths[index]
+                        and mask_path == panel._mask_paths[index]):
+                    view_changed = panel._camera_view_index != int(view_index)
+                    panel._camera_view_index = int(view_index)
+                    if index != panel._current_index:
+                        panel._go_to_image(index)
+                    elif view_changed:
+                        panel._reset_preview()
+                        panel._mark_dirty()
+                    return
+
     nodes = scene.get_nodes()
-    target = None
-    for node in nodes:
-        if node.type == lf.scene.NodeType.CAMERA and node.camera_uid == cam_uid:
-            target = node
-            break
+    target = next((node for node in nodes
+                   if node.type == lf.scene.NodeType.CAMERA and node.camera_uid == cam_uid), None)
     if not target or not target.image_path:
         return
 
@@ -3070,4 +3244,4 @@ def open_camera_preview_by_uid(cam_uid: int):
         camera_nodes[child.camera_uid] = (child.id, child.uuid)
 
     if image_paths:
-        open_image_preview(image_paths, mask_paths, start_index, camera_uids, camera_nodes)
+        open_image_preview(image_paths, mask_paths, start_index, camera_uids, camera_nodes, view_index=view_index)

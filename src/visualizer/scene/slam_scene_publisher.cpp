@@ -6,22 +6,30 @@
 
 #include "core/camera.hpp"
 #include "core/camera_lens_geometry.hpp"
+#include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/point_cloud.hpp"
 #include "core/scene.hpp"
+#include "gui/status_bar_slam.hpp"
 #include "ipc/view_context.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/camera_frustum_style.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "scene/scene_manager.hpp"
 #include "scene/slam_viewport_overlay.hpp"
+#include "visualizer/app_store.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <deque>
+#include <format>
 #include <limits>
 #include <map>
+#include <optional>
 #include <slam/session.hpp>
 #include <stdexcept>
 #include <unordered_set>
@@ -45,6 +53,37 @@ namespace lfs::vis {
         bool sameBuffer(const core::Tensor& a, const core::Tensor& b) {
             return a.is_valid() && b.is_valid() && a.data_ptr() == b.data_ptr() &&
                    a.shape() == b.shape() && a.dtype() == b.dtype();
+        }
+
+        AppStore::SlamStatusPhase toSlamStatusPhase(const slam::SlamPhase phase, const bool running) noexcept {
+            switch (phase) {
+            case slam::SlamPhase::Opening:
+                return AppStore::SlamStatusPhase::Opening;
+            case slam::SlamPhase::Initializing:
+                return AppStore::SlamStatusPhase::Initializing;
+            case slam::SlamPhase::Tracking:
+                return AppStore::SlamStatusPhase::Tracking;
+            case slam::SlamPhase::LoopClosure:
+                return AppStore::SlamStatusPhase::LoopClosure;
+            case slam::SlamPhase::Refining:
+                return AppStore::SlamStatusPhase::Refining;
+            case slam::SlamPhase::Colorizing:
+                return AppStore::SlamStatusPhase::Colorizing;
+            case slam::SlamPhase::Finished:
+                return AppStore::SlamStatusPhase::Finished;
+            case slam::SlamPhase::Stopped:
+                return AppStore::SlamStatusPhase::Stopped;
+            case slam::SlamPhase::Error:
+                return AppStore::SlamStatusPhase::Error;
+            case slam::SlamPhase::Idle:
+            default:
+                return running ? AppStore::SlamStatusPhase::Opening : AppStore::SlamStatusPhase::Idle;
+            }
+        }
+
+        uint64_t nextSlamStatusSessionId() noexcept {
+            static std::atomic<uint64_t> counter{1};
+            return counter.fetch_add(1, std::memory_order_relaxed);
         }
 
         struct ResolvedSlamLens {
@@ -215,10 +254,20 @@ namespace lfs::vis {
             return len > 1e-5f ? (d / len) : glm::vec3(0.35f, -0.85f, -0.40f);
         }
 
-        void ensureVec3Capacity(core::Tensor& storage, size_t count, size_t copy_prefix) {
+        void syncStreamChecked(cudaStream_t stream, const char* context) {
+            const cudaError_t err = cudaStreamSynchronize(stream);
+            if (err != cudaSuccess) {
+                LOG_ERROR("SlamScenePublisher: cudaStreamSynchronize failed in {}: {}",
+                          context, cudaGetErrorString(err));
+            }
+        }
+
+        void ensureVec3Capacity(core::Tensor& storage, size_t count, size_t copy_prefix,
+                                cudaStream_t stream = nullptr) {
             const size_t old_cap = storage.is_valid() ? storage.shape()[0] : 0;
             if (old_cap >= count)
                 return;
+            syncStreamChecked(stream, "ensureVec3Capacity");
             size_t next_cap = std::max<size_t>(65536, old_cap ? old_cap * 2 : 65536);
             while (next_cap < count)
                 next_cap *= 2;
@@ -229,10 +278,12 @@ namespace lfs::vis {
             storage = std::move(grown);
         }
 
-        void ensureScalarCapacity(core::Tensor& storage, size_t count, size_t copy_prefix) {
+        void ensureScalarCapacity(core::Tensor& storage, size_t count, size_t copy_prefix,
+                                  cudaStream_t stream = nullptr) {
             const size_t old_cap = storage.is_valid() ? storage.shape()[0] : 0;
             if (old_cap >= count)
                 return;
+            syncStreamChecked(stream, "ensureScalarCapacity");
             size_t next_cap = std::max<size_t>(65536, old_cap ? old_cap * 2 : 65536);
             while (next_cap < count)
                 next_cap *= 2;
@@ -390,8 +441,13 @@ namespace lfs::vis {
 
             std::vector<float> below_dh;
             below_dh.reserve(sn);
-            std::vector<std::pair<float, float>> sample_dh_nup;
-            sample_dh_nup.reserve(sn);
+            struct OverheadSample {
+                float dh = 0.0f;
+                float n_up = 0.0f;
+                float horiz_d2 = 0.0f;
+            };
+            std::vector<OverheadSample> samples;
+            samples.reserve(sn);
 
             for (size_t i = 0; i < sn; ++i) {
                 const float x = p[3 * i + 0];
@@ -413,19 +469,19 @@ namespace lfs::vis {
                     const float dy = y - anchors[a][1];
                     const float dz = z - anchors[a][2];
                     const float d_up = dx * up.x + dy * up.y + dz * up.z;
-                    const float d2 = (dx * dx + dy * dy + dz * dz) - d_up * d_up;
+                    const float d2 = std::max(0.0f, (dx * dx + dy * dy + dz * dz) - d_up * d_up);
                     if (d2 < best_d2) {
                         best_d2 = d2;
                         local_h = anchors[a][3];
                     }
                 }
                 const float dh = (x * up.x + y * up.y + z * up.z) - local_h;
-                sample_dh_nup.emplace_back(dh, n_up);
+                samples.push_back({dh, n_up, best_d2});
                 if (dh < -1e-3f)
                     below_dh.push_back(dh);
             }
 
-            if (sample_dh_nup.size() < 64)
+            if (samples.size() < 64)
                 return res;
 
             if (below_dh.size() >= 16) {
@@ -434,25 +490,34 @@ namespace lfs::vis {
                 res.h_cam = std::clamp(-below_dh[i06], 0.12f, 30.0f);
             }
 
+            // Require an actual flat/cohesive indoor ceiling slab directly overhead rather than
+            // scattered outdoor tree canopy or distant roof overhangs.
+            const float max_horiz_d2 = (2.8f * res.h_cam) * (2.8f * res.h_cam);
             std::vector<float> overhead_down;
-            overhead_down.reserve(sample_dh_nup.size() / 4);
-            for (const auto& [dh, n_up] : sample_dh_nup) {
-                if (dh > 0.16f * res.h_cam && dh < 2.6f * res.h_cam && n_up < -0.50f) {
-                    overhead_down.push_back(dh);
+            overhead_down.reserve(samples.size() / 4);
+            for (const auto& s : samples) {
+                if (s.horiz_d2 <= max_horiz_d2 &&
+                    s.dh > 0.16f * res.h_cam && s.dh < 2.6f * res.h_cam &&
+                    s.n_up < -0.72f) {
+                    overhead_down.push_back(s.dh);
                 }
             }
-            const float frac = static_cast<float>(overhead_down.size()) / static_cast<float>(sample_dh_nup.size());
+            const float frac = static_cast<float>(overhead_down.size()) / static_cast<float>(samples.size());
             const float activate_thresh = currently_active ? 0.032f : 0.055f;
             if (frac >= activate_thresh && overhead_down.size() >= 28) {
-                const size_t i12 = static_cast<size_t>(0.12 * static_cast<double>(overhead_down.size() - 1));
-                std::nth_element(overhead_down.begin(),
-                                 overhead_down.begin() + static_cast<std::ptrdiff_t>(i12),
-                                 overhead_down.end());
-                const float ceil_under = overhead_down[i12];
-                res.detected = true;
-                // Slice cleanly just below hanging ceiling fixtures/pipes while keeping walls, bikes, and pillars intact.
-                res.cut_dh = std::clamp(ceil_under - 0.14f * res.h_cam, 0.16f * res.h_cam, 1.15f * res.h_cam);
-                res.soft_dh = std::max(0.08f * res.h_cam, res.cut_dh - 0.14f * res.h_cam);
+                std::sort(overhead_down.begin(), overhead_down.end());
+                const auto at_q = [&](double q) {
+                    return overhead_down[static_cast<size_t>(q * static_cast<double>(overhead_down.size() - 1))];
+                };
+                const float iqr = at_q(0.75) - at_q(0.25);
+                const float span70 = at_q(0.85) - at_q(0.15);
+                if (iqr <= 0.35f * res.h_cam && span70 <= 0.65f * res.h_cam) {
+                    const float ceil_under = at_q(0.12);
+                    res.detected = true;
+                    // Slice cleanly just below hanging ceiling fixtures/pipes while keeping walls, bikes, and pillars intact.
+                    res.cut_dh = std::clamp(ceil_under - 0.14f * res.h_cam, 0.16f * res.h_cam, 1.15f * res.h_cam);
+                    res.soft_dh = std::max(0.08f * res.h_cam, res.cut_dh - 0.14f * res.h_cam);
+                }
             }
             return res;
         }
@@ -619,6 +684,7 @@ namespace lfs::vis {
         core::Scene* scene_ = nullptr;
         core::Uuid root_, points_, cameras_, depth_, trajectory_;
         glm::dmat3 published_alignment_{1.0};
+        glm::vec3 display_down_camera_{0, 1, 0};
         TrajectoryPublication trajectory_publication_;
         core::Tensor trajectory_points_storage_;
         core::Tensor trajectory_colors_storage_;
@@ -647,6 +713,8 @@ namespace lfs::vis {
         bool sparse_auto_hidden_ = false;
         float lidar_h_lo_ = 0.0f;
         float lidar_h_hi_ = 1.0f;
+        double last_lidar_bounds_sec_ = -10.0;
+        size_t lidar_bounds_point_count_ = 0;
 
         // Auto indoor ceiling cutaway & scene scale state.
         bool ceiling_cut_active_ = false;
@@ -663,6 +731,18 @@ namespace lfs::vis {
         double last_wave_tick_sec_ = -10.0;
         size_t wave_active_begin_ = 0;
         bool wave_needs_settle_pass_ = false;
+        std::deque<std::pair<size_t, double>> wave_cohorts_;
+
+        void advanceSettledWaveCohorts(const double now_s, const size_t total_points) noexcept {
+            while (!wave_cohorts_.empty() && now_s > wave_cohorts_.front().second) {
+                wave_active_begin_ = std::max(wave_active_begin_, std::min(wave_cohorts_.front().first, total_points));
+                wave_cohorts_.pop_front();
+            }
+            if (wave_cohorts_.empty()) {
+                wave_active_begin_ = total_points;
+                wave_needs_settle_pass_ = false;
+            }
+        }
 
         // Live loop-closure pulse rings & live camera pose state.
         size_t last_loop_closures_ = 0;
@@ -729,14 +809,101 @@ namespace lfs::vis {
         Publication publication_;
         std::vector<Publication> publications_;
         std::map<uint32_t, core::Uuid> camera_nodes_;
+        std::map<uint32_t, core::Uuid> proposed_camera_nodes_;
+        uint64_t proposed_cameras_snapshot_rev_ = UINT64_MAX;
         bool started_ = false;
         bool finalized_ = false;
         std::string name_;
+        uint64_t status_session_id_ = 0;
+        uint64_t status_published_revision_ = UINT64_MAX;
+        bool status_published_ = false;
+        bool status_root_published_ = false;
+        bool status_was_running_unpaused_ = false;
+        int64_t status_last_wall_ns_ = 0;
+        float status_elapsed_s_ = 0.0f;
+        float status_progress_max_ = 0.0f;
+        bool status_tracking_started_ = false;
+        float status_tracking_start_elapsed_s_ = 0.0f;
+        float status_tracking_start_ratio_ = 0.0f;
 
         explicit Impl(bool record_presentations) : record_presentations_(record_presentations) {}
 
         ~Impl() {
             clearSlamLiveOverlayData(this);
+            clearSlamProgressState(this);
+        }
+
+        void publishStatusBarProgress(const slam::Snapshot& latest, const core::Scene* scene) {
+            if (started_ && (!scene || scene != scene_ || !scene->getNodeByUuid(root_))) {
+                clearSlamProgressState(this);
+                return;
+            }
+
+            const auto phase = toSlamStatusPhase(latest.phase, latest.running);
+            if (!status_published_ && !latest.running && phase == AppStore::SlamStatusPhase::Idle)
+                return;
+
+            const bool has_root = started_ && !root_.is_nil();
+            if (status_published_ && latest.revision == status_published_revision_ &&
+                has_root == status_root_published_) {
+                return;
+            }
+
+            if (status_session_id_ == 0)
+                status_session_id_ = nextSlamStatusSessionId();
+
+            const int64_t now_ns = steadyClockNs();
+            if (status_was_running_unpaused_ && status_last_wall_ns_ > 0 && now_ns > status_last_wall_ns_) {
+                status_elapsed_s_ += static_cast<float>(now_ns - status_last_wall_ns_) * 1e-9f;
+            }
+            status_last_wall_ns_ = now_ns;
+            status_was_running_unpaused_ = latest.running && !latest.paused;
+
+            const auto est = gui::computeSlamProgress(
+                phase, latest.startup_progress, latest.timestamp, latest.duration,
+                latest.progress_start_time, latest.progress_end_time,
+                latest.frames, latest.depth_views, latest.depth_total,
+                status_progress_max_);
+            status_progress_max_ = est.progress;
+
+            if (phase == AppStore::SlamStatusPhase::Tracking && latest.frames > 0 && !status_tracking_started_) {
+                status_tracking_started_ = true;
+                status_tracking_start_elapsed_s_ = status_elapsed_s_;
+                status_tracking_start_ratio_ = est.track_ratio;
+            }
+
+            const float eta_s = gui::computeSlamEtaSeconds(
+                phase, latest.running, est.track_ratio, status_elapsed_s_,
+                status_tracking_start_elapsed_s_, status_tracking_start_ratio_);
+
+            AppStore::SlamProgressState state;
+            state.active = true;
+            state.running = latest.running;
+            state.paused = latest.paused;
+            state.phase = phase;
+            state.state_label = latest.state;
+            state.root_uuid = has_root ? root_.to_string() : std::string{};
+            state.progress = est.progress;
+            state.frames = latest.frames;
+            state.tracked_frames = latest.tracked_frames;
+            state.keyframes = latest.keyframes;
+            state.map_points = std::max(latest.depth_point_count, latest.map_points);
+            state.loop_closures = latest.loop_closures;
+            state.active_video_index = latest.active_video_index;
+            state.video_count = std::max<size_t>(1, latest.video_count);
+            state.timestamp = latest.timestamp;
+            state.duration = latest.duration;
+            state.reprojection_median_px = latest.reprojection_median_px;
+            state.lidar_rmse_m = latest.lidar_rmse_m;
+            state.elapsed_seconds = status_elapsed_s_;
+            state.estimated_remaining_seconds = eta_s;
+            state.updated_at_ns = now_ns;
+            state.session_id = status_session_id_;
+
+            status_published_ = true;
+            status_published_revision_ = latest.revision;
+            status_root_published_ = has_root;
+            setSlamProgressState(this, std::move(state));
         }
 
         float elapsedSec() const {
@@ -747,7 +914,8 @@ namespace lfs::vis {
             return color_mode_ != SlamColorMode::RawRgb || ceiling_cut_active_;
         }
 
-        SlamSurfaceDisplayParams makeDisplayParams(size_t begin, size_t end, float now_sec) const {
+        SlamSurfaceDisplayParams makeDisplayParams(size_t begin, size_t end, float now_sec,
+                                                   bool allow_scan_wave = true) const {
             const glm::vec3 up = gravityUpInMap(published_alignment_);
             const glm::vec3 light = keyLightDirInMap(published_alignment_);
             SlamSurfaceDisplayParams params{};
@@ -757,7 +925,8 @@ namespace lfs::vis {
             params.light_dir = {light.x, light.y, light.z};
             params.now_sec = now_sec;
             params.wave_duration_sec = 1.55f;
-            params.scan_wave_enabled = (color_mode_ == SlamColorMode::LiveRgb) && visual_options_.scan_wavefront;
+            params.scan_wave_enabled =
+                allow_scan_wave && (color_mode_ == SlamColorMode::LiveRgb) && visual_options_.scan_wavefront;
             params.ceiling_cut_enabled = ceiling_cut_active_;
             params.ceiling_cut_dh = ceiling_cut_dh_;
             params.ceiling_soft_dh = ceiling_soft_dh_;
@@ -773,7 +942,8 @@ namespace lfs::vis {
         void runSurfaceDisplayKernel(const core::Tensor& src_pts_gpu,
                                      const core::Tensor& src_cols_gpu,
                                      const core::Tensor& src_nrms_gpu,
-                                     size_t begin, size_t end, float now_sec) {
+                                     size_t begin, size_t end, float now_sec,
+                                     bool allow_scan_wave = true) {
             if (end <= begin)
                 return;
             const auto pts_c = src_pts_gpu.contiguous();
@@ -782,10 +952,12 @@ namespace lfs::vis {
                                     src_nrms_gpu.shape()[1] == 3 && src_nrms_gpu.shape()[0] >= end;
             const auto nrms_c = valid_nrms ? src_nrms_gpu.contiguous() : core::Tensor{};
             const float* birth_ptr =
-                (depth_birth_times_storage_.is_valid() && depth_birth_times_storage_.shape()[0] >= end)
+                (allow_scan_wave && depth_birth_times_storage_.is_valid() &&
+                 depth_birth_times_storage_.shape()[0] >= end)
                     ? depth_birth_times_storage_.ptr<float>()
                     : nullptr;
-            const auto params = makeDisplayParams(begin, end, now_sec);
+            const auto params = makeDisplayParams(begin, end, now_sec, allow_scan_wave);
+            const cudaStream_t stream = pts_c.stream();
             launchSlamLiveSurfaceDisplay(
                 pts_c.ptr<float>(),
                 cols_c.ptr<float>(),
@@ -794,10 +966,11 @@ namespace lfs::vis {
                 depth_display_points_storage_.ptr<float>(),
                 depth_display_colors_storage_.ptr<float>(),
                 params,
-                pts_c.stream());
+                stream);
+            syncStreamChecked(stream, "runSurfaceDisplayKernel");
         }
 
-        void applyLiveCloudColors() {
+        void applyLiveCloudColors(const bool reevaluate_cutaway = true) {
             auto* app_scene = python::get_application_scene();
             auto* scene = app_scene ? app_scene : scene_;
             if (!started_ || !scene || scene != scene_)
@@ -824,9 +997,9 @@ namespace lfs::vis {
                                           depth_normals_gpu_key_, depth_normals_gpu_count_)
                         : core::Tensor{};
 
-                if (cutaway_mode_ == SlamCutawayMode::Off) {
+                if (cutaway_mode_ == SlamCutawayMode::Off || finalized_) {
                     ceiling_cut_active_ = false;
-                } else {
+                } else if (reevaluate_cutaway) {
                     const glm::vec3 up = gravityUpInMap(published_alignment_);
                     ceiling_anchor_count_ = sampleCeilingAnchors(trajectory_poses_, up, ceiling_anchors_);
                     const auto analysis = analyzeIndoorCeiling(
@@ -843,12 +1016,25 @@ namespace lfs::vis {
                 if (color_mode_ == SlamColorMode::LidarHeight) {
                     computeLidarBounds(src_pts_gpu, published_alignment_, trajectory_poses_, lidar_h_lo_, lidar_h_hi_);
                     lidar_bounds_valid_ = true;
+                    last_lidar_bounds_sec_ = steadyClockSec();
+                    lidar_bounds_point_count_ = n;
                 }
 
                 if (usesProcessedDisplayBuffer()) {
-                    ensureVec3Capacity(depth_display_points_storage_, n, 0);
-                    ensureVec3Capacity(depth_display_colors_storage_, n, 0);
-                    runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, 0, n, elapsedSec());
+                    const cudaStream_t stream = src_pts_gpu.stream();
+                    ensureVec3Capacity(depth_display_points_storage_, n, 0, stream);
+                    ensureVec3Capacity(depth_display_colors_storage_, n, 0, stream);
+                    if (color_mode_ == SlamColorMode::LiveRgb) {
+                        // Ensure birth times are settled (-1000s) when re-entering LiveRgb so points
+                        // grown under LidarHeight/RawRgb never read uninitialized GPU memory.
+                        ensureScalarCapacity(depth_birth_times_storage_, n, 0, stream);
+                        depth_birth_times_storage_.slice(0, 0, n).fill_(-1000.0f);
+                        wave_cohorts_.clear();
+                        wave_active_begin_ = n;
+                        wave_active_until_sec_ = 0.0;
+                        wave_needs_settle_pass_ = false;
+                    }
+                    runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, 0, n, elapsedSec(), !finalized_);
                     depth_node->point_cloud->means =
                         residentPrefix(depth_display_points_storage_, n, "slam.display_points");
                     depth_node->point_cloud->colors =
@@ -857,8 +1043,8 @@ namespace lfs::vis {
                     depth_node->point_cloud->means = src_pts_gpu;
                     depth_node->point_cloud->colors = src_cols_gpu;
                 }
-                if (depth_node->point_cloud->render_cache_revision)
-                    ++depth_node->point_cloud->render_cache_revision;
+                depth_node->point_cloud->recordRenderDirtyRange(
+                    depth_node->point_cloud->render_cache_revision + 1, 0);
                 depth_node->payload_diverged = true;
                 mutated = true;
             }
@@ -870,8 +1056,8 @@ namespace lfs::vis {
                         pts_node->point_cloud->means, published_alignment_, trajectory_poses_,
                         lidar_h_lo_, lidar_h_hi_, !lidar_bounds_valid_);
                     lidar_bounds_valid_ = true;
-                    if (pts_node->point_cloud->render_cache_revision)
-                        ++pts_node->point_cloud->render_cache_revision;
+                    pts_node->point_cloud->recordRenderDirtyRange(
+                        pts_node->point_cloud->render_cache_revision + 1, 0);
                     pts_node->payload_diverged = true;
                     mutated = true;
                 } else {
@@ -884,8 +1070,8 @@ namespace lfs::vis {
                             sparse_rgb.device() == core::Device::CUDA
                                 ? sparse_rgb
                                 : sparse_rgb.to(core::Device::CUDA);
-                        if (pts_node->point_cloud->render_cache_revision)
-                            ++pts_node->point_cloud->render_cache_revision;
+                        pts_node->point_cloud->recordRenderDirtyRange(
+                            pts_node->point_cloud->render_cache_revision + 1, 0);
                         pts_node->payload_diverged = true;
                         mutated = true;
                     } else {
@@ -904,31 +1090,22 @@ namespace lfs::vis {
         }
 
         void publishOverlaySnapshot(core::Scene* scene, const slam::Snapshot* latest) {
-            if (!started_ || !scene || scene != scene_ || !visual_options_.show_overlays) {
-                clearSlamLiveOverlayData(this);
-                return;
-            }
-            const auto* root = scene->getNodeByUuid(root_);
-            if (!root || !scene->isNodeEffectivelyVisible(root->id)) {
+            const auto* root = started_ && scene && scene == scene_ ? scene->getNodeByUuid(root_) : nullptr;
+            if (!root || !visual_options_.show_overlays) {
                 clearSlamLiveOverlayData(this);
                 return;
             }
 
-            const glm::mat4 root_world =
-                rendering::dataWorldTransformToVisualizerWorld(scene->getWorldTransform(root->id));
-            const float world_scale = std::max(1e-4f, glm::length(glm::vec3(root_world[0])));
-            const auto to_vis = [&](const glm::dvec3& p_map) -> glm::vec3 {
-                return glm::vec3(root_world * glm::vec4(static_cast<float>(p_map.x),
-                                                        static_cast<float>(p_map.y),
-                                                        static_cast<float>(p_map.z), 1.0f));
-            };
+            const auto root_world = rendering::dataWorldTransformToVisualizerWorld(scene->getWorldTransform(root->id));
+            const float world_scale = slamOverlayWorldScale(root_world);
 
             SlamLiveOverlayData overlay;
             overlay.active = true;
             overlay.running = latest ? latest->running : false;
             overlay.has_lidar = latest && latest->calibration_source.find("LiDAR") != std::string::npos;
             overlay.tracking_lost = latest && latest->state == "Lost";
-            overlay.root_uuid = root_.to_string();
+            overlay.root_uuid = root_;
+            overlay.map_scale_unit = scene_h_cam_;
             overlay.scale_unit = std::max(0.15f, scene_h_cam_ * world_scale);
             overlay.options = visual_options_;
 
@@ -944,23 +1121,16 @@ namespace lfs::vis {
                 }
                 return nullptr;
             };
+            std::array<bool, 2> lens_visible{};
             const auto push_live_frustum = [&](const uint32_t cam_id, const unsigned lens_index) {
                 auto it = camera_nodes_.find(cam_id);
                 if (it == camera_nodes_.end())
                     return;
-                const auto* cam_node = scene->getNodeByUuid(it->second);
-                if (!cam_node || !scene->isNodeEffectivelyVisible(cam_node->id))
-                    return;
-                const glm::mat4 cam_vis =
-                    rendering::dataWorldTransformToVisualizerWorld(scene->getWorldTransform(cam_node->id));
+                SlamLiveOverlayData::LiveFrustum fr;
+                fr.camera_uuid = it->second;
+                lens_visible[lens_index] = resolveSlamFrustumPose(*scene, fr);
                 const auto* sample = find_live_sample(cam_id);
                 const auto resolved = resolveSlamSampleLens(sample, latest);
-
-                SlamLiveOverlayData::LiveFrustum fr;
-                fr.center = glm::vec3(cam_vis[3]);
-                fr.right = glm::normalize(glm::vec3(cam_vis[0]));
-                fr.down = glm::normalize(glm::vec3(cam_vis[1]));
-                fr.forward = glm::normalize(glm::vec3(cam_vis[2]));
                 fr.lens_index = lens_index;
                 fr.model_type = resolved.model_type;
                 if (resolved.spec.shape == core::CameraLensShape::Fisheye) {
@@ -998,7 +1168,7 @@ namespace lfs::vis {
                     const auto& c = trajectory_poses_[i].center;
                     if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z))
                         continue;
-                    const glm::vec3 v = to_vis(c);
+                    const glm::vec3 v(c);
                     if (seg.empty() || glm::length(v - seg.back()) > 1e-4f)
                         seg.push_back(v);
                 }
@@ -1016,7 +1186,7 @@ namespace lfs::vis {
 
                 struct VisibleLandmark {
                     glm::vec3 point;
-                    glm::vec3 origin;
+                    unsigned lens_index;
                 };
                 std::vector<VisibleLandmark> visible;
                 visible.reserve(256);
@@ -1025,6 +1195,8 @@ namespace lfs::vis {
                 for (size_t i = 0; i < n_sp; i += stride) {
                     const glm::vec3 pw = glm::vec3(root_world * glm::vec4(cached_sparse_map_pts_[i], 1.0f));
                     for (const auto& fr : overlay.live_frustums) {
+                        if (!lens_visible[fr.lens_index])
+                            continue;
                         const glm::vec3 d = pw - fr.center;
                         const float d2 = glm::dot(d, d);
                         if (d2 < min_d2 || d2 > max_d2)
@@ -1055,7 +1227,7 @@ namespace lfs::vis {
                             }
                         }
                         if (in_fov) {
-                            visible.push_back({pw, fr.center});
+                            visible.push_back({cached_sparse_map_pts_[i], fr.lens_index});
                             break;
                         }
                     }
@@ -1077,15 +1249,11 @@ namespace lfs::vis {
 
                 constexpr size_t kMaxSightingRays = 26;
                 if (visual_options_.show_sighting_rays && !selected.empty()) {
-                    overlay.sighting_origin = overlay.live_frustums.front().center;
-                    overlay.has_sighting_origin = true;
                     const size_t n_rays = std::min(kMaxSightingRays, selected.size());
-                    overlay.sighting_ray_targets.reserve(n_rays);
-                    overlay.sighting_ray_origins.reserve(n_rays);
+                    overlay.sighting_rays.reserve(n_rays);
                     for (size_t k = 0; k < n_rays; ++k) {
                         const size_t idx = n_rays == 1 ? 0 : (k * (selected.size() - 1)) / (n_rays - 1);
-                        overlay.sighting_ray_targets.push_back(selected[idx].point);
-                        overlay.sighting_ray_origins.push_back(selected[idx].origin);
+                        overlay.sighting_rays.push_back({selected[idx].point, selected[idx].lens_index});
                     }
                 }
                 if (!visual_options_.show_active_landmarks)
@@ -1123,7 +1291,7 @@ namespace lfs::vis {
             if (wave_animating && depth_source_.is_valid() && depth_colors_source_.is_valid()) {
                 auto* depth_node = scene->getNodeByUuid(depth_);
                 const size_t n = depth_source_.shape()[0];
-                const double min_interval = n > 1500000 ? 0.11 : 0.065;
+                const double min_interval = 0.033;
                 if (depth_node && depth_node->point_cloud && n > 0 &&
                     depth_display_points_storage_.is_valid() && depth_display_colors_storage_.is_valid() &&
                     depth_display_points_storage_.shape()[0] >= n &&
@@ -1142,13 +1310,16 @@ namespace lfs::vis {
                                 : core::Tensor{};
                         runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, begin, n, elapsedSec());
                         if (depth_node->point_cloud->render_cache_revision)
-                            ++depth_node->point_cloud->render_cache_revision;
+                            depth_node->point_cloud->recordRenderDirtyRange(
+                                depth_node->point_cloud->render_cache_revision + 1, begin);
                         depth_node->payload_diverged = true;
                         scene->setPointCloudModified(true);
                         scene->notifyMutation(core::Scene::MutationType::MODEL_CHANGED, true);
                     }
                     last_wave_tick_sec_ = now_s;
+                    advanceSettledWaveCohorts(now_s, n);
                     if (now_s > wave_active_until_sec_) {
+                        wave_cohorts_.clear();
                         wave_active_begin_ = n;
                         wave_needs_settle_pass_ = false;
                     }
@@ -1165,7 +1336,17 @@ namespace lfs::vis {
             return active;
         }
 
-        bool updateTrajectory(const slam::Snapshot& snapshot, core::Scene* scene, bool& geometry_changed) {
+        struct TrajectorySyncState {
+            bool changed = false;
+            bool append = false;
+            size_t begin_vertex = 0;
+            size_t count = 0;
+            glm::dvec3 path_min{0.0};
+            glm::dvec3 path_max{0.0};
+        };
+
+        TrajectorySyncState updateTrajectoryState(const slam::Snapshot& snapshot, core::Scene* scene) {
+            TrajectorySyncState sync{};
             const auto poses = snapshot.trajectorySamples();
             bool same = poses.size() == trajectory_poses_.size();
             for (size_t i = 0; same && i < poses.size(); ++i)
@@ -1179,7 +1360,7 @@ namespace lfs::vis {
             } else if (same) {
                 trajectory_update_points_ = 0;
                 trajectory_upload_bytes_ = 0;
-                return false;
+                return sync;
             }
 
             const size_t begin_pose = append ? trajectory_poses_.size() : 0;
@@ -1245,7 +1426,7 @@ namespace lfs::vis {
             const auto delta = trajectory_publication_.since(
                 trajectory_cursor_sequence_, trajectory_cursor_generation_, trajectory_cursor_count_);
             if (delta.kind == TrajectoryDelta::Kind::Unchanged)
-                return false;
+                return sync;
             trajectory_cursor_sequence_ = delta.sequence;
             trajectory_cursor_generation_ = delta.generation;
             trajectory_cursor_count_ = count;
@@ -1263,30 +1444,51 @@ namespace lfs::vis {
                 has_path_bounds_ = true;
                 camera_span_ = std::max(glm::length(path_max - path_min), 1.0);
             }
+            sync.changed = true;
+            sync.append = (delta.kind == TrajectoryDelta::Kind::Append);
+            sync.begin_vertex = delta.begin;
+            sync.count = count;
+            sync.path_min = path_min;
+            sync.path_max = path_max;
+            return sync;
+        }
+
+        void syncTrajectoryNode(const slam::Snapshot& snapshot,
+                                const TrajectorySyncState& sync,
+                                core::Scene* scene,
+                                bool& geometry_changed) {
+            if (!sync.changed || sync.count == 0)
+                return;
             auto* path = scene->getNodeByUuid(trajectory_);
-            if (count) {
-                auto cloud = path && path->point_cloud ? path->point_cloud : std::make_shared<core::PointCloud>();
-                cloud->means = trajectory_publication_.points;
-                cloud->colors = trajectory_publication_.colors;
-                if (!path || !path->point_cloud || cloud->render_cache_revision)
-                    cloud->render_cache_revision = snapshot.bulk_revision + 1;
-                if (!path) {
-                    const auto id = scene->addPointCloud(name_ + " Trajectory", std::move(cloud),
-                                                         scene->getNodeByUuid(root_)->id);
-                    path = scene->getNodeById(id);
-                    trajectory_ = path->uuid;
-                    // Continuous anti-aliased cyan-to-amber trajectory ribbon renders cleanly in the Vulkan overlay.
-                    scene->setNodeVisibility(path->name, false);
-                    geometry_changed = true;
-                } else {
-                    path->point_cloud = std::move(cloud);
-                }
-                path->gaussian_count = count;
-                path->centroid = glm::vec3((path_min + path_max) * 0.5);
-                path->payload_diverged = true;
-                scene->setPointCloudModified(true);
+            auto cloud = path && path->point_cloud ? path->point_cloud : std::make_shared<core::PointCloud>();
+            cloud->means = trajectory_publication_.points;
+            cloud->colors = trajectory_publication_.colors;
+            if (path && path->point_cloud && sync.append && cloud->render_cache_revision) {
+                cloud->recordRenderDirtyRange(cloud->render_cache_revision + 1, sync.begin_vertex);
+            } else if (!path || !path->point_cloud || cloud->render_cache_revision) {
+                const uint64_t next_rev = std::max(cloud->render_cache_revision + 1, snapshot.bulk_revision + 1);
+                cloud->recordRenderDirtyRange(next_rev, 0);
             }
-            return true;
+            if (!path) {
+                const auto* root_node = scene->getNodeByUuid(root_);
+                if (!root_node)
+                    return;
+                const auto id = scene->addPointCloud(name_ + " Trajectory", std::move(cloud),
+                                                     root_node->id);
+                path = scene->getNodeById(id);
+                if (!path)
+                    return;
+                trajectory_ = path->uuid;
+                // Continuous anti-aliased cyan-to-amber trajectory ribbon renders cleanly in the Vulkan overlay.
+                scene->setNodeVisibility(path->name, false);
+                geometry_changed = true;
+            } else {
+                path->point_cloud = std::move(cloud);
+            }
+            path->gaussian_count = sync.count;
+            path->centroid = glm::vec3((sync.path_min + sync.path_max) * 0.5);
+            path->payload_diverged = true;
+            scene->setPointCloudModified(true);
         }
 
         bool publish(const slam::Session& session, bool publish_dense) {
@@ -1294,7 +1496,11 @@ namespace lfs::vis {
             auto* scene = python::get_application_scene();
             if (!manager || !scene)
                 return false;
-            return publishImpl(session.snapshot(), &session, manager, scene, publish_dense);
+            const auto latest = session.snapshot();
+            const bool created = publishImpl(latest, &session, manager, scene, publish_dense);
+            if (latest)
+                publishStatusBarProgress(*latest, scene);
+            return created;
         }
 
         bool publishSnapshot(const std::shared_ptr<const slam::Snapshot>& latest, core::Scene* scene,
@@ -1333,17 +1539,29 @@ namespace lfs::vis {
             if (!started_) {
                 scene_ = scene;
                 name_ = "Camera Tracking";
-                if (scene->getNode(name_) != nullptr)
-                    scene->removeNode(name_);
+                for (const auto& stale_name : {name_, name_ + " Depth", name_ + " Points",
+                                               name_ + " Trajectory", name_ + " Cameras"}) {
+                    if (scene->getNode(stale_name) != nullptr)
+                        scene->removeNode(stale_name);
+                }
                 const auto root_id = scene->addGroup(name_);
-                root_ = scene->getNodeById(root_id)->uuid;
+                const auto* root_node = scene->getNodeById(root_id);
+                if (!root_node)
+                    return false;
+                root_ = root_node->uuid;
                 auto cloud = std::make_shared<core::PointCloud>(
                     s->points.to(core::Device::CUDA), s->colors.to(core::Device::CUDA));
                 cloud->render_cache_revision = 1;
                 const auto point_id = scene->addPointCloud(name_ + " Points", std::move(cloud), root_id);
-                points_ = scene->getNodeById(point_id)->uuid;
+                const auto* point_node = scene->getNodeById(point_id);
+                if (!point_node)
+                    return false;
+                points_ = point_node->uuid;
                 const auto camera_id = scene->addCameraGroup(name_ + " Cameras", root_id, 0);
-                cameras_ = scene->getNodeById(camera_id)->uuid;
+                const auto* camera_group = scene->getNodeById(camera_id);
+                if (!camera_group)
+                    return false;
+                cameras_ = camera_group->uuid;
                 if (manager && manager->getContentType() == SceneManager::ContentType::Empty)
                     manager->changeContentType(SceneManager::ContentType::SplatFiles);
                 if (const auto all_cameras = scene->getAllCamerasCached()) {
@@ -1361,6 +1579,7 @@ namespace lfs::vis {
             using LiveUpdates = decltype(session->takeViewportPoses(latest->frames));
             const auto live_updates = session ? session->takeViewportPoses(latest->frames) : LiveUpdates{};
             bool geometry_changed = created;
+            display_down_camera_ = glm::vec3(slam::DisplayOrientation(s->display_rotation).displayDownInCamera());
             const auto alignment = s->outputAlignment();
             bool alignment_changed = false;
             if (alignment != published_alignment_) {
@@ -1374,8 +1593,9 @@ namespace lfs::vis {
                 }
             }
 
-            // Update trajectory BEFORE dense surface so ceiling anchors & local camera height are always fresh!
-            updateTrajectory(*latest, scene, geometry_changed);
+            // Update trajectory state BEFORE dense surface so ceiling anchors & local camera height are fresh;
+            // sync the hidden Trajectory scene node AFTER Depth so Depth sits ahead of Trajectory in merge order.
+            const auto trajectory_sync = updateTrajectoryState(*latest, scene);
 
             // Capture current live camera pose in map coordinates for spatial wavefront ripple.
             for (const auto& pose : latest->cameras) {
@@ -1469,7 +1689,7 @@ namespace lfs::vis {
                     ++dense_cells_revision_;
                     return;
                 }
-                dense_cell_inv_ = 120.0f / span;
+                dense_cell_inv_ = 300.0f / span;
                 dense_cells_.reserve(std::min<size_t>(total, 262144));
                 for (size_t i = 0; i < total; ++i) {
                     const float x = p[3 * i], y = p[3 * i + 1], z = p[3 * i + 2];
@@ -1559,7 +1779,7 @@ namespace lfs::vis {
                                 const float q_lo = v[i_lo];
                                 std::nth_element(v.begin(), v.begin() + i_hi, v.end());
                                 const float q_hi = v[i_hi];
-                                const float pad = std::max(0.35f * (q_hi - q_lo), 0.1f);
+                                const float pad = std::max(1.5f * (q_hi - q_lo), 0.1f);
                                 clip_lo[a] = q_lo - pad;
                                 clip_hi[a] = q_hi + pad;
                             }
@@ -1683,9 +1903,11 @@ namespace lfs::vis {
                         : core::Tensor{};
 
                 // Periodically refresh scale-invariant auto indoor ceiling detection (~every 1.5s or on reset).
+                // On finalization (!s->running), disable live-only auto ceiling NaN culling so saved .licht
+                // projects and downstream training never receive NaN-punched geometry.
                 const double now_s = steadyClockSec();
                 bool ceiling_params_changed = false;
-                if (cutaway_mode_ == SlamCutawayMode::Off) {
+                if (cutaway_mode_ == SlamCutawayMode::Off || !s->running) {
                     if (ceiling_cut_active_) {
                         ceiling_cut_active_ = false;
                         ceiling_params_changed = true;
@@ -1710,11 +1932,29 @@ namespace lfs::vis {
                     }
                 }
 
+                bool lidar_bounds_shifted = false;
+                if (color_mode_ == SlamColorMode::LidarHeight && lidar_bounds_valid_ &&
+                    (now_s - last_lidar_bounds_sec_) >= 2.0) {
+                    float cand_lo = lidar_h_lo_;
+                    float cand_hi = lidar_h_hi_;
+                    computeLidarBounds(src_pts_gpu, published_alignment_, trajectory_poses_, cand_lo, cand_hi);
+                    last_lidar_bounds_sec_ = now_s;
+                    lidar_bounds_point_count_ = snapshot_depth_count;
+                    const float span = std::max(1e-2f, lidar_h_hi_ - lidar_h_lo_);
+                    if (std::abs(cand_lo - lidar_h_lo_) > 0.06f * span ||
+                        std::abs(cand_hi - lidar_h_hi_) > 0.06f * span) {
+                        lidar_h_lo_ = cand_lo;
+                        lidar_h_hi_ = cand_hi;
+                        lidar_bounds_shifted = true;
+                    }
+                }
+
                 const bool processed = usesProcessedDisplayBuffer();
                 const bool can_append =
                     native && depth_source_.is_valid() && depth_generation_ == s->depth_revision &&
                     depth_sequence_ < s->depth_updates && prev_count <= snapshot_depth_count &&
                     !alignment_changed && display_visuals_applied_ && !ceiling_params_changed &&
+                    !lidar_bounds_shifted &&
                     (!processed || (depth_display_points_storage_.is_valid() &&
                                     depth_display_colors_storage_.is_valid() &&
                                     depth_display_points_storage_.shape()[0] >= prev_count &&
@@ -1739,11 +1979,15 @@ namespace lfs::vis {
                 const size_t new_count = snapshot_depth_count;
                 const float now_el = elapsedSec();
 
+                size_t render_dirty_begin = 0;
                 if (processed) {
-                    if (color_mode_ == SlamColorMode::LidarHeight && (!can_append || !lidar_bounds_valid_)) {
+                    if (color_mode_ == SlamColorMode::LidarHeight &&
+                        (!lidar_bounds_valid_ || (!can_append && !lidar_bounds_shifted))) {
                         computeLidarBounds(src_pts_gpu, published_alignment_, trajectory_poses_,
                                            lidar_h_lo_, lidar_h_hi_);
                         lidar_bounds_valid_ = true;
+                        last_lidar_bounds_sec_ = now_s;
+                        lidar_bounds_point_count_ = new_count;
                     }
                     if (ceiling_cut_active_ && !trajectory_poses_.empty()) {
                         ceiling_anchor_count_ =
@@ -1751,11 +1995,24 @@ namespace lfs::vis {
                     }
 
                     const size_t keep_prefix = can_append ? prev_count : 0;
-                    ensureVec3Capacity(depth_display_points_storage_, new_count, keep_prefix);
-                    ensureVec3Capacity(depth_display_colors_storage_, new_count, keep_prefix);
-                    ensureScalarCapacity(depth_birth_times_storage_, new_count, keep_prefix);
+                    const cudaStream_t depth_stream = src_pts_gpu.stream();
+                    ensureVec3Capacity(depth_display_points_storage_, new_count, keep_prefix, depth_stream);
+                    ensureVec3Capacity(depth_display_colors_storage_, new_count, keep_prefix, depth_stream);
+                    ensureScalarCapacity(depth_birth_times_storage_, new_count, keep_prefix, depth_stream);
+                    if (color_mode_ != SlamColorMode::LiveRgb && new_count > keep_prefix) {
+                        depth_birth_times_storage_.slice(0, keep_prefix, new_count).fill_(-1000.0f);
+                    }
 
-                    if (color_mode_ == SlamColorMode::LiveRgb) {
+                    const bool allow_scan_wave = s->running;
+                    const bool had_active_wave = wave_needs_settle_pass_ || now_s <= wave_active_until_sec_;
+                    const size_t dirty_wave_begin =
+                        had_active_wave ? std::min(wave_active_begin_, prev_count) : prev_count;
+                    if (!allow_scan_wave) {
+                        wave_cohorts_.clear();
+                        wave_active_begin_ = new_count;
+                        wave_active_until_sec_ = 0.0;
+                        wave_needs_settle_pass_ = false;
+                    } else if (color_mode_ == SlamColorMode::LiveRgb) {
                         SlamWavefrontInitParams wave{};
                         wave.cam_pos = {live_cam_pos_map_.x, live_cam_pos_map_.y, live_cam_pos_map_.z};
                         wave.cam_fwd = {live_cam_fwd_map_.x, live_cam_fwd_map_.y, live_cam_fwd_map_.z};
@@ -1768,7 +2025,8 @@ namespace lfs::vis {
                             wave.only_forward_cone = false;
                             launchSlamInitBirthTimes(src_pts_gpu.contiguous().ptr<float>(),
                                                      depth_birth_times_storage_.ptr<float>(),
-                                                     wave, src_pts_gpu.stream());
+                                                     wave, depth_stream);
+                            wave_cohorts_.emplace_back(new_count, now_s + 1.85);
                             wave_active_begin_ = std::min(wave_active_begin_, prev_count);
                             wave_active_until_sec_ = now_s + 1.85;
                             wave_needs_settle_pass_ = true;
@@ -1780,7 +2038,9 @@ namespace lfs::vis {
                             wave.only_forward_cone = (prev_count > 0 && has_live_cam_map_);
                             launchSlamInitBirthTimes(src_pts_gpu.contiguous().ptr<float>(),
                                                      depth_birth_times_storage_.ptr<float>(),
-                                                     wave, src_pts_gpu.stream());
+                                                     wave, depth_stream);
+                            wave_cohorts_.clear();
+                            wave_cohorts_.emplace_back(new_count, now_s + 1.85);
                             wave_active_begin_ = 0;
                             wave_active_until_sec_ = now_s + 1.85;
                             wave_needs_settle_pass_ = true;
@@ -1789,43 +2049,62 @@ namespace lfs::vis {
 
                     if (can_append) {
                         const size_t kernel_begin =
-                            (color_mode_ == SlamColorMode::LiveRgb)
-                                ? std::min(wave_active_begin_, prev_count)
-                                : prev_count;
+                            allow_scan_wave
+                                ? (color_mode_ == SlamColorMode::LiveRgb ? std::min(wave_active_begin_, prev_count)
+                                                                         : prev_count)
+                                : dirty_wave_begin;
+                        render_dirty_begin = kernel_begin;
                         if (new_count > kernel_begin) {
                             runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu,
-                                                    kernel_begin, new_count, now_el);
+                                                    kernel_begin, new_count, now_el, allow_scan_wave);
                         }
+                        if (allow_scan_wave && color_mode_ == SlamColorMode::LiveRgb)
+                            advanceSettledWaveCohorts(now_s, new_count);
                     } else {
-                        runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, 0, new_count, now_el);
+                        render_dirty_begin = 0;
+                        runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, 0, new_count, now_el,
+                                                allow_scan_wave);
                     }
 
                     cloud->means = residentPrefix(depth_display_points_storage_, new_count, "slam.display_points");
                     cloud->colors = residentPrefix(depth_display_colors_storage_, new_count, "slam.display_colors");
                 } else {
+                    render_dirty_begin = can_append ? prev_count : 0;
                     cloud->means = src_pts_gpu;
                     cloud->colors = src_cols_gpu;
                 }
 
                 if (src_nrms_gpu.is_valid())
                     cloud->normals = src_nrms_gpu;
-                if (!can_append || cloud->render_cache_revision)
-                    cloud->render_cache_revision = (native ? s->depth_updates : s->depth_revision) + 1;
+                if (can_append && cloud->render_cache_revision != 0) {
+                    cloud->recordRenderDirtyRange(cloud->render_cache_revision + 1, render_dirty_begin);
+                } else if (!can_append || cloud->render_cache_revision != 0) {
+                    const uint64_t next_rev =
+                        std::max(cloud->render_cache_revision + 1, (native ? s->depth_updates : s->depth_revision) + 1);
+                    cloud->recordRenderDirtyRange(next_rev, 0);
+                }
                 if (!depth_node) {
-                    const auto id =
-                        scene->addPointCloud(name_ + " Depth", std::move(cloud), scene->getNodeByUuid(root_)->id);
-                    depth_node = scene->getNodeById(id);
-                    depth_ = depth_node->uuid;
-                    geometry_changed = true;
+                    const auto* root_node = scene->getNodeByUuid(root_);
+                    if (root_node) {
+                        const auto id =
+                            scene->addPointCloud(name_ + " Depth", std::move(cloud), root_node->id);
+                        depth_node = scene->getNodeById(id);
+                    }
+                    if (depth_node) {
+                        depth_ = depth_node->uuid;
+                        geometry_changed = true;
+                    }
                 } else {
                     depth_node->point_cloud = std::move(cloud);
                     if (!can_append)
                         geometry_changed = true;
                 }
-                depth_node->gaussian_count = new_count;
-                depth_node->payload_diverged = true;
-                if (auto* sparse_node = scene->getNodeByUuid(points_))
-                    depth_node->centroid = sparse_node->centroid;
+                if (depth_node) {
+                    depth_node->gaussian_count = new_count;
+                    depth_node->payload_diverged = true;
+                    if (auto* sparse_node = scene->getNodeByUuid(points_))
+                        depth_node->centroid = sparse_node->centroid;
+                }
                 depth_source_ = s->depth_points;
                 depth_colors_source_ = s->depth_colors;
                 depth_normals_source_ = s->depth_normals;
@@ -1841,6 +2120,7 @@ namespace lfs::vis {
                 if (session)
                     session->recordSurfaceConsumption(s->depth_revision);
             }
+            syncTrajectoryNode(*latest, trajectory_sync, scene, geometry_changed);
             const auto surface_finished_ns = steadyClockNs();
 
             std::vector<const slam::CameraSample*> poses;
@@ -1893,6 +2173,8 @@ namespace lfs::vis {
                     camera->set_has_image(!pose.image_path.empty());
                     const auto id = scene->addCamera(camera_name, group->id, std::move(camera));
                     camera_node = scene->getNodeById(id);
+                    if (!camera_node)
+                        continue;
                     camera_node->training_enabled = false;
                     camera_nodes_[pose.id] = camera_node->uuid;
                     const auto color = pose.lens_index == 0 ? glm::vec4(1.0f, 0.78f, 0.22f, 1.0f)
@@ -1931,7 +2213,7 @@ namespace lfs::vis {
                 }
             }
             group = scene->getNodeByUuid(cameras_);
-            if (group)
+            if (group && proposed_camera_nodes_.empty())
                 group->gaussian_count = camera_nodes_.size();
 
             // Trigger expanding emerald loop-closure pulse rings whenever loop_closures increments!
@@ -1944,12 +2226,13 @@ namespace lfs::vis {
                         const auto* root_node = scene->getNodeByUuid(root_);
                         const glm::mat4 root_vis = rendering::dataWorldTransformToVisualizerWorld(
                             root_node ? scene->getWorldTransform(root_node->id) : glm::mat4(1.0f));
-                        const float world_scale = std::max(1e-4f, glm::length(glm::vec3(root_vis[0])));
-                        const float unit = std::max(0.25f, scene_h_cam_ * world_scale);
-                        const double now_s = steadyClockSec();
-                        const glm::vec3 center = glm::vec3(cam_vis[3]) - glm::vec3(0.0f, 0.25f * unit, 0.0f);
-                        loop_rings_.push_back({center, glm::vec3(0.0f, 1.0f, 0.0f), now_s, unit * 2.8f});
-                        loop_rings_.push_back({center, glm::vec3(0.0f, 1.0f, 0.0f), now_s + 0.35, unit * 2.2f});
+                        const float det = glm::determinant(glm::mat3(root_vis));
+                        if (std::isfinite(det) && det != 0.0f) {
+                            const double now_s = steadyClockSec();
+                            const glm::vec3 center(glm::inverse(root_vis) * cam_vis[3]);
+                            loop_rings_.push_back({center, now_s, 2.8f});
+                            loop_rings_.push_back({center, now_s + 0.35, 2.2f});
+                        }
                     }
                 }
             } else if (latest->loop_closures < last_loop_closures_) {
@@ -1985,9 +2268,213 @@ namespace lfs::vis {
                 publications_.push_back(publication_);
             if (!latest->running && !finalized_) {
                 finalized_ = true;
+                const bool had_live_effects = ceiling_cut_active_ || wave_needs_settle_pass_ ||
+                                              steadyClockSec() <= wave_active_until_sec_;
+                ceiling_cut_active_ = false;
+                wave_cohorts_.clear();
+                wave_needs_settle_pass_ = false;
+                wave_active_until_sec_ = 0.0;
+                if (had_live_effects) {
+                    auto* final_depth = scene->getNodeByUuid(depth_);
+                    if (final_depth && final_depth->point_cloud && depth_source_.is_valid() &&
+                        depth_source_.shape()[0] > 0 && depth_colors_source_.is_valid() &&
+                        depth_colors_source_.shape()[0] == depth_source_.shape()[0]) {
+                        const size_t n = depth_source_.shape()[0];
+                        const auto& src_pts_gpu = cachedGpuTensor(
+                            depth_source_, depth_source_gpu_cache_, depth_source_gpu_key_, depth_source_gpu_count_);
+                        const auto& src_cols_gpu = cachedGpuTensor(
+                            depth_colors_source_, depth_colors_gpu_cache_, depth_colors_gpu_key_, depth_colors_gpu_count_);
+                        const core::Tensor src_nrms_gpu =
+                            depth_normals_source_.is_valid() && depth_normals_source_.shape()[0] == n
+                                ? cachedGpuTensor(depth_normals_source_, depth_normals_gpu_cache_,
+                                                  depth_normals_gpu_key_, depth_normals_gpu_count_)
+                                : core::Tensor{};
+                        if (usesProcessedDisplayBuffer()) {
+                            ensureVec3Capacity(depth_display_points_storage_, n, 0, src_pts_gpu.stream());
+                            ensureVec3Capacity(depth_display_colors_storage_, n, 0, src_pts_gpu.stream());
+                            runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, 0, n, elapsedSec(), false);
+                            final_depth->point_cloud->means =
+                                residentPrefix(depth_display_points_storage_, n, "slam.display_points");
+                            final_depth->point_cloud->colors =
+                                residentPrefix(depth_display_colors_storage_, n, "slam.display_colors");
+                        } else {
+                            final_depth->point_cloud->means = src_pts_gpu;
+                            final_depth->point_cloud->colors = src_cols_gpu;
+                        }
+                        if (final_depth->point_cloud->render_cache_revision)
+                            final_depth->point_cloud->recordRenderDirtyRange(
+                                final_depth->point_cloud->render_cache_revision + 1, 0);
+                        final_depth->payload_diverged = true;
+                        scene->setPointCloudModified(true);
+                        scene->notifyMutation(core::Scene::MutationType::MODEL_CHANGED, true);
+                    }
+                }
             }
             python::request_redraw();
             return created;
+        }
+
+        size_t syncProposedCameras(const std::shared_ptr<const slam::Snapshot>& latest,
+                                   const std::vector<slam::CameraSample>& candidates,
+                                   core::Scene* scene,
+                                   const std::optional<std::vector<uint32_t>>& selected_ids) {
+            if (!started_ || !latest || !scene || scene != scene_)
+                return 0;
+            auto* group = scene->getNodeByUuid(cameras_);
+            if (!group)
+                return 0;
+
+            const auto is_live = [&](const uint32_t id) {
+                return id == UINT32_MAX || (latest->lens_count == 2 && id == UINT32_MAX - 1);
+            };
+
+            std::unordered_set<uint32_t> selected_set;
+            if (selected_ids.has_value()) {
+                selected_set.reserve(selected_ids->size());
+                for (const uint32_t id : *selected_ids)
+                    selected_set.insert(id);
+            }
+
+            bool geometry_changed = false;
+            bool visibility_changed = false;
+            const bool rebuild_poses =
+                proposed_camera_nodes_.empty() || proposed_cameras_snapshot_rev_ != latest->revision;
+
+            if (rebuild_poses) {
+                std::unordered_set<uint32_t> valid_ids;
+                valid_ids.reserve(candidates.size());
+                for (const auto& pose : candidates) {
+                    if (!is_live(pose.id))
+                        valid_ids.insert(pose.id);
+                }
+                for (auto it = proposed_camera_nodes_.begin(); it != proposed_camera_nodes_.end();) {
+                    if (!valid_ids.contains(it->first)) {
+                        if (const auto* stale = scene->getNodeByUuid(it->second)) {
+                            scene->removeNode(stale->name);
+                            geometry_changed = true;
+                        }
+                        it = proposed_camera_nodes_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+
+                // Hide the live head camera nodes once dataset proposal frustums take over.
+                for (const auto& [live_id, live_uuid] : camera_nodes_) {
+                    (void)live_id;
+                    if (auto* live_node = scene->getNodeByUuid(live_uuid); live_node && live_node->visible) {
+                        scene->setNodeVisibility(live_node->id, false);
+                        visibility_changed = true;
+                    }
+                }
+
+                const int base_w = std::max(1, latest->image_width);
+                const int base_h = std::max(1, latest->image_height);
+                for (const auto& pose : candidates) {
+                    if (is_live(pose.id))
+                        continue;
+                    core::SceneNode* cam_node = nullptr;
+                    if (const auto it = proposed_camera_nodes_.find(pose.id); it != proposed_camera_nodes_.end())
+                        cam_node = scene->getNodeByUuid(it->second);
+                    const auto img_path = !pose.source_image_path.empty() ? pose.source_image_path : pose.image_path;
+                    if (!cam_node) {
+                        const std::string camera_name =
+                            std::format("Dataset camera {:06} lens {}", pose.id, pose.lens_index + 1);
+                        auto r = core::Tensor::zeros({3, 3}, core::Device::CPU);
+                        auto t = core::Tensor::zeros({3}, core::Device::CPU);
+                        for (int i = 0; i < 3; ++i)
+                            r.ptr<float>()[i * 3 + i] = 1.0f;
+                        while (scene->getCameraByUid(next_camera_uid_))
+                            ++next_camera_uid_;
+                        const int uid = next_camera_uid_++;
+                        const int width = pose.image_width > 0 ? pose.image_width : base_w;
+                        const int height = pose.image_height > 0 ? pose.image_height : base_h;
+                        const double sx = static_cast<double>(width) / static_cast<double>(base_w);
+                        const double sy = static_cast<double>(height) / static_cast<double>(base_h);
+                        const bool per_lens = pose.fx > 0 && pose.fy > 0;
+                        const auto resolved = resolveSlamSampleLens(&pose, latest.get());
+                        core::Tensor radial_tensor =
+                            resolved.radial.empty()
+                                ? core::Tensor::empty({0}, core::Device::CPU, core::DataType::Float32)
+                                : core::Tensor::from_vector(resolved.radial, {resolved.radial.size()},
+                                                            core::Device::CPU);
+                        core::Tensor tangential_tensor =
+                            resolved.tangential.empty()
+                                ? core::Tensor::empty({0}, core::Device::CPU, core::DataType::Float32)
+                                : core::Tensor::from_vector(resolved.tangential, {resolved.tangential.size()},
+                                                            core::Device::CPU);
+                        const std::string image_name =
+                            img_path.empty() ? std::format("cam_{:06}_l{}.jpg", pose.id, pose.lens_index + 1)
+                                             : core::path_to_utf8(img_path.filename());
+                        auto camera = std::make_shared<core::Camera>(
+                            std::move(r), std::move(t),
+                            static_cast<float>(per_lens ? pose.fx : latest->fx * sx),
+                            static_cast<float>(per_lens ? pose.fy : latest->fy * sy),
+                            static_cast<float>(per_lens ? pose.cx : (latest->cx + 0.5) * sx - 0.5),
+                            static_cast<float>(per_lens ? pose.cy : (latest->cy + 0.5) * sy - 0.5),
+                            std::move(radial_tensor),
+                            std::move(tangential_tensor),
+                            resolved.model_type,
+                            image_name, img_path, std::filesystem::path{}, width, height, uid);
+                        camera->set_has_image(!img_path.empty());
+                        // Re-fetch group because addCamera can reallocate node storage.
+                        group = scene->getNodeByUuid(cameras_);
+                        if (!group)
+                            return 0;
+                        const auto id = scene->addCamera(camera_name, group->id, std::move(camera));
+                        cam_node = scene->getNodeById(id);
+                        if (!cam_node)
+                            continue;
+                        proposed_camera_nodes_[pose.id] = cam_node->uuid;
+                        geometry_changed = true;
+                    } else if (cam_node->camera && cam_node->camera->image_path() != img_path) {
+                        cam_node->camera->set_image_path(img_path);
+                        cam_node->camera->set_has_image(!img_path.empty());
+                        cam_node->image_path = core::path_to_utf8(img_path);
+                    }
+                    glm::mat4 world(1.0f);
+                    for (int j = 0; j < 3; ++j) {
+                        world[3][j] = static_cast<float>(pose.center[j]);
+                        for (int i = 0; i < 3; ++i)
+                            world[i][j] = static_cast<float>(pose.rotation[i][j]);
+                    }
+                    scene->setNodeTransform(cam_node->id, world);
+                }
+                proposed_cameras_snapshot_rev_ = latest->revision;
+            }
+
+            size_t visible_count = 0;
+            for (const auto& [cam_id, cam_uuid] : proposed_camera_nodes_) {
+                auto* cam_node = scene->getNodeByUuid(cam_uuid);
+                if (!cam_node)
+                    continue;
+                const bool selected = !selected_ids.has_value() || selected_set.contains(cam_id);
+                if (cam_node->training_enabled != selected) {
+                    cam_node->training_enabled = selected;
+                    visibility_changed = true;
+                }
+                if (cam_node->visible != selected) {
+                    scene->setNodeVisibility(cam_node->id, selected);
+                    visibility_changed = true;
+                }
+                if (selected)
+                    ++visible_count;
+            }
+
+            if (auto* updated_group = scene->getNodeByUuid(cameras_))
+                updated_group->gaussian_count = visible_count;
+
+            if (geometry_changed)
+                scene->notifyMutation(core::Scene::MutationType::MODEL_CHANGED, true);
+            else if (visibility_changed)
+                scene->notifyMutation(core::Scene::MutationType::VISIBILITY_CHANGED, true);
+
+            if (rebuild_poses)
+                publishOverlaySnapshot(scene, latest.get());
+
+            if (geometry_changed || visibility_changed)
+                python::request_redraw();
+            return visible_count;
         }
     };
 
@@ -2005,6 +2492,26 @@ namespace lfs::vis {
     bool SlamScenePublisher::publishSnapshot(const std::shared_ptr<const slam::Snapshot>& snapshot, core::Scene& scene,
                                              bool publish_dense) {
         return impl_->publishSnapshot(snapshot, &scene, publish_dense);
+    }
+
+    size_t SlamScenePublisher::syncProposedCameras(const slam::Session& session,
+                                                   const std::optional<std::vector<uint32_t>>& selected_ids) {
+        auto* scene = python::get_application_scene();
+        if (!scene)
+            return 0;
+        const auto latest = session.snapshot();
+        if (!latest)
+            return 0;
+        const auto candidates = session.datasetCandidateCameras(true);
+        return impl_->syncProposedCameras(latest, candidates, scene, selected_ids);
+    }
+
+    size_t SlamScenePublisher::syncProposedCameras(const std::shared_ptr<const slam::Snapshot>& snapshot,
+                                                   core::Scene& scene,
+                                                   const std::optional<std::vector<uint32_t>>& selected_ids) {
+        if (!snapshot)
+            return 0;
+        return impl_->syncProposedCameras(snapshot, snapshot->displayCameras(), &scene, selected_ids);
     }
 
     bool SlamScenePublisher::tickVisuals() {
@@ -2026,7 +2533,7 @@ namespace lfs::vis {
             return;
         impl_->color_mode_ = mode;
         impl_->display_visuals_applied_ = false;
-        impl_->applyLiveCloudColors();
+        impl_->applyLiveCloudColors(/*reevaluate_cutaway=*/false);
     }
 
     SlamCutawayMode SlamScenePublisher::cutawayMode() const { return impl_->cutaway_mode_; }
@@ -2036,7 +2543,7 @@ namespace lfs::vis {
             return;
         impl_->cutaway_mode_ = mode;
         impl_->display_visuals_applied_ = false;
-        impl_->applyLiveCloudColors();
+        impl_->applyLiveCloudColors(/*reevaluate_cutaway=*/true);
     }
 
     bool SlamScenePublisher::ceilingCutawayActive() const { return impl_->ceiling_cut_active_; }
@@ -2054,7 +2561,7 @@ namespace lfs::vis {
 
         if (prev.scan_wavefront != options.scan_wavefront) {
             impl_->display_visuals_applied_ = false;
-            impl_->applyLiveCloudColors();
+            impl_->applyLiveCloudColors(/*reevaluate_cutaway=*/false);
         }
         if (prev.sparse_gap_fill != options.sparse_gap_fill && impl_->started_ && scene && scene == impl_->scene_) {
             impl_->sparse_dense_cells_revision_ = UINT64_MAX;
@@ -2174,11 +2681,11 @@ namespace lfs::vis {
             }
         }
         const auto to_array = [](const glm::vec3& v) { return std::array<float, 3>{v.x, v.y, v.z}; };
-        const float world_scale = std::max(1e-4f, glm::length(glm::vec3(world[0])));
+        const float world_scale = slamOverlayWorldScale(world);
         SlamViewportState result;
         result.center = to_array(center);
         result.forward = to_array(glm::normalize(glm::vec3(world[2])));
-        result.up = to_array(-glm::normalize(glm::vec3(world[1])));
+        result.up = to_array(-glm::normalize(glm::mat3(world) * impl_->display_down_camera_));
         result.camera_span = impl_->camera_span_ * static_cast<double>(world_scale);
         result.scene_scale_unit = std::max(0.15f, impl_->scene_h_cam_ * world_scale);
         result.ceiling_cutaway_active = impl_->ceiling_cut_active_;

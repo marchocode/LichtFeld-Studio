@@ -17,9 +17,11 @@ add_library(lfs_slam STATIC
     rig_frontend.cpp
     rig_self_calibration.cpp
     insv_metadata.cpp
+    gpmf_metadata.cpp
     osmo_metadata.cpp
-    mcap_reader.cpp
     tersus_mvp_s1.cpp
+    vi_mcap.cpp
+    vi_metric_align.cpp
     lidar/voxel_surfel_map.cpp
     lidar/ieskf.cpp
     lidar/loop_closure.cpp
@@ -28,7 +30,6 @@ add_library(lfs_slam STATIC
     lidar_inertial_slam.cpp
     rig_session.cpp
     rig_depth.cpp
-    moge_depth.cpp
     sift_matcher.cpp
     engine/imu.cpp
     engine/geometry.cpp
@@ -38,11 +39,16 @@ add_library(lfs_slam STATIC
     engine/initializer.cpp
     engine/slam_engine.cpp
     tracker.cpp
+    capture_mask.cpp
     capture_motion.cpp
+    capture_ops.cpp
+    capture_source.cpp
     colmap_export.cpp
     session.cpp
     preview.cpp
     depth.cpp
+    gpu_service.cpp
+    submap_merge.cpp
     tensor_sift.cpp)
 
 target_include_directories(lfs_slam
@@ -85,8 +91,9 @@ else()
 endif()
 
 target_link_libraries(lfs_slam
-    PUBLIC lfs_core glm::glm Eigen3::Eigen
+    PUBLIC lfs_core lfs_io glm::glm Eigen3::Eigen
     PRIVATE
+        lfs_video
         lfs_preprocessing
         lfs_training_kernels
         lfs_slam_depth_kernels

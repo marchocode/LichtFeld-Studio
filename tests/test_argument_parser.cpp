@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include "app/slam_cli_progress.hpp"
 #include "core/argument_parser.hpp"
 #include "core/optimization_properties.hpp"
 #include "core/parameter_manager.hpp"
@@ -11,6 +12,7 @@
 #include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
 #include "io/project_path.hpp"
+#include "licht_test_support.hpp"
 
 using lfs::core::param::apply_explicit_training_overrides;
 
@@ -59,6 +61,81 @@ TEST(ArgumentParserTest, HeadlessStillRequiresSourceWithoutScriptsOrWithTcp) {
         const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(argv.size()), argv.data());
         ASSERT_FALSE(parsed);
         EXPECT_NE(parsed.error().find("requires --data-path or --resume"), std::string::npos) << parsed.error();
+    }
+}
+
+TEST(ArgumentParserTest, TemporalTrainingRequiresAnExplicitHeadlessManifest) {
+    const lfs::test::licht::TemporaryDirectory temp("lfs-temporal-cli");
+    const auto directory = temp.path.string();
+    const auto manifest = (std::filesystem::path(directory) / "sequence.json").string();
+    std::ofstream(manifest) << "{}";
+    const char* argv[]{"LichtFeld-Studio", "--headless", "--temporal", "-d", manifest.c_str(),
+                       "-o", directory.c_str(), "--strategy", "mrnf", "--no-download"};
+    const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_TRUE(parsed) << parsed.error();
+    EXPECT_TRUE((*parsed)->temporal_training);
+    EXPECT_FALSE((*parsed)->optimization.calibration_correction);
+    EXPECT_FALSE((*parsed)->optimization.use_exposure_correction);
+
+    auto skybox = **parsed;
+    skybox.optimization.bg_mode = lfs::core::param::BackgroundMode::Skysphere;
+    EXPECT_NE(skybox.validate().find("skysphere"), std::string::npos);
+
+    auto per_day = **parsed;
+    per_day.optimization.session_colors = true;
+    EXPECT_NE(per_day.validate().find("all capture times"), std::string::npos);
+
+    auto incompatible = **parsed;
+    incompatible.optimization.use_exposure_correction = true;
+    EXPECT_NE(incompatible.validate().find("fixed calibration and appearance"), std::string::npos);
+    incompatible.optimization.use_exposure_correction = false;
+    incompatible.optimization.enable_eval = true;
+    EXPECT_NE(incompatible.validate().find("evaluation"), std::string::npos);
+
+    auto gut = **parsed;
+    gut.optimization.gut = true;
+    EXPECT_EQ(gut.validate(), "");
+    for (const char* strategy : {"mcmc", "igs+"}) {
+        argv[8] = strategy;
+        const auto supported = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(supported) << supported.error();
+        EXPECT_EQ((*supported)->optimization.strategy, strategy);
+        EXPECT_EQ((*supported)->validate(), "");
+    }
+    const auto output = (std::filesystem::path(directory) / "after-validation").string();
+    argv[6] = output.c_str();
+    argv[8] = "igs+";
+    argv[9] = "--gut";
+    const auto rejected = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_FALSE(rejected);
+    EXPECT_NE(rejected.error().find("GUT"), std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(output));
+    argv[8] = "mcmc";
+    ASSERT_TRUE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv));
+    EXPECT_TRUE(std::filesystem::is_directory(output));
+
+    argv[1] = "--no-download";
+    const auto without_headless = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_FALSE(without_headless);
+    EXPECT_NE(without_headless.error().find("--temporal requires --headless"), std::string::npos);
+}
+
+TEST(ArgumentParserTest, TemporalTrainingAcceptsOnlyPlyExport) {
+    const auto directory = make_test_path("lfs_temporal_export_format");
+    const auto manifest = (std::filesystem::path(directory) / "sequence.json").string();
+    std::ofstream(manifest) << "{}";
+    const char* argv[]{"LichtFeld-Studio", "--headless", "--temporal", "-d", manifest.c_str(),
+                       "-o", directory.c_str(), "--strategy", "mrnf", "--no-download", "--export", "ply"};
+    const auto parse = [&] {
+        return lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    };
+    const auto ply = parse();
+    ASSERT_TRUE(ply) << ply.error();
+    for (const char* formats : {"spz", "ply,spz"}) {
+        argv[std::size(argv) - 1] = formats;
+        const auto result = parse();
+        ASSERT_FALSE(result) << formats;
+        EXPECT_NE(result.error().find("Temporal training supports PLY as its optional splat export format"), std::string::npos);
     }
 }
 
@@ -1448,7 +1525,7 @@ TEST(ArgumentParserTest, ConvertNoProvenanceDisablesStamp) {
     EXPECT_FALSE(mode->params.include_provenance);
 }
 
-TEST(ArgumentParserTest, ConvertHelpListsLichtProjectInput) {
+TEST(ArgumentParserTest, ConvertHelpListsLichtProjectAndTrigsFormats) {
     const char* argv[] = {"LichtFeld-Studio", "convert", "--help"};
     testing::internal::CaptureStdout();
     auto parsed = lfs::core::args::parse_args(static_cast<int>(std::size(argv)), argv);
@@ -1458,6 +1535,33 @@ TEST(ArgumentParserTest, ConvertHelpListsLichtProjectInput) {
     EXPECT_TRUE(std::holds_alternative<lfs::core::args::HelpMode>(*parsed));
     EXPECT_NE(help.find(".licht (visible splat nodes of a project"), std::string::npos);
     EXPECT_NE(help.find("LichtFeld-Studio convert project.licht output.ply"), std::string::npos);
+    const auto formats = help.find("SUPPORTED FORMATS:");
+    ASSERT_NE(formats, std::string::npos);
+    const auto input = help.find("Input:", formats);
+    const auto output = help.find("Output:", formats);
+    const auto spz = help.find("SPZ:", formats);
+    ASSERT_LT(input, output);
+    ASSERT_LT(output, spz);
+    ASSERT_NE(spz, std::string::npos);
+    EXPECT_NE(help.substr(input, output - input).find(".trigsbin"), std::string::npos);
+    EXPECT_NE(help.substr(output, spz - output).find(".trigsbin"), std::string::npos);
+}
+
+TEST(ArgumentParserTest, ConvertSuggestsTrigsWhenAnExplicitFormatIsInvalid) {
+    const auto dir = make_test_path("lfs_convert_arg_parser_invalid_format");
+    const auto input = std::filesystem::path(dir) / "input.ply";
+    const auto output = std::filesystem::path(dir) / "output.trigsbin";
+    std::ofstream(input).put('\n');
+
+    const auto input_str = input.string();
+    const auto output_str = output.string();
+    const char* argv[] = {"LichtFeld-Studio", "convert", input_str.c_str(), output_str.c_str(), "--format", "typo"};
+    const auto parsed = lfs::core::args::parse_args(static_cast<int>(std::size(argv)), argv);
+
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_NE(parsed.error().find("Invalid format 'typo'"), std::string::npos);
+    EXPECT_NE(parsed.error().find("trigsbin"), std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(output));
 }
 
 TEST(ArgumentParserTest, ConvertCapabilitiesPrintsStableIdentifiersWithoutInput) {
@@ -1469,7 +1573,7 @@ TEST(ArgumentParserTest, ConvertCapabilitiesPrintsStableIdentifiersWithoutInput)
 
     ASSERT_TRUE(parsed.has_value()) << parsed.error();
     EXPECT_TRUE(std::holds_alternative<lfs::core::args::HelpMode>(*parsed));
-    EXPECT_EQ(output, "visible-project-splats-v1\n");
+    EXPECT_EQ(output, "visible-project-splats-v1\ntemporal-training-v1\ntemporal-ply-sequence-v1\ntrigsbin-v1\n");
 }
 
 TEST(ArgumentParserTest, TrainingParsesAddSplats) {
@@ -1902,7 +2006,8 @@ TEST(ArgumentParserTest, TrainingRejectsLegacyDepthLossAlias) {
 
     auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
     ASSERT_FALSE(parsed.has_value());
-    EXPECT_NE(parsed.error().find("depth_loss_mode must be 'ssi', 'ssi-disparity', or 'ssi-depth'"), std::string::npos);
+    EXPECT_NE(parsed.error().find("depth_loss_mode must be 'ssi', 'ssi-disparity', 'ssi-depth', or 'metric'"),
+              std::string::npos);
 }
 
 TEST(ArgumentParserTest, TrainingParsesExplicitNormalLossOptions) {
@@ -2222,14 +2327,96 @@ TEST(ArgumentParserTest, TrainingParsesBackgroundModeSkybox) {
         "--output-path",
         output_path.c_str(),
         "--bg-mode",
-        "skybox"};
+        "skysphere"};
 
     auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
     ASSERT_TRUE(parsed.has_value()) << parsed.error();
 
-    EXPECT_EQ((*parsed)->optimization.bg_mode, lfs::core::param::BackgroundMode::Skybox);
+    EXPECT_EQ((*parsed)->optimization.bg_mode, lfs::core::param::BackgroundMode::Skysphere);
     EXPECT_FALSE((*parsed)->optimization.bg_modulation);
-    EXPECT_NE(lfs::core::args::optimization_cli_help("--bg-mode").find("skybox"), std::string::npos);
+    EXPECT_NE(lfs::core::args::optimization_cli_help("--bg-mode").find("skysphere"), std::string::npos);
+
+    const char* removed_argv[] = {
+        "LichtFeld-Studio",
+        "--headless",
+        "--data-path",
+        data_path.c_str(),
+        "--output-path",
+        output_path.c_str(),
+        "--bg-mode",
+        "skybox"};
+    auto parsed_removed = lfs::core::args::parse_args_and_params(
+        static_cast<int>(std::size(removed_argv)), removed_argv);
+    EXPECT_FALSE(parsed_removed.has_value());
+}
+
+// Catches a default that drops the exported sky shell, an opt-out that does not reach the
+// trained parameters or their serialized form, and a parser that accepts both flags at once.
+TEST(ArgumentParserTest, ExportSkyShellDefaultsOnAndOptOutSurvivesSerialization) {
+    const auto data = make_test_path("lfs_arg_parser_export_shell_data");
+    const auto out = make_test_path("lfs_arg_parser_export_shell_output");
+    EXPECT_TRUE(lfs::core::param::OptimizationParameters{}.export_sky_shell);
+    const auto parse = [&](const std::vector<const char*>& flags) {
+        std::vector<const char*> argv = {"LichtFeld-Studio", "--headless", "--data-path", data.c_str(),
+                                         "--output-path", out.c_str(), "--bg-mode", "skysphere"};
+        argv.insert(argv.end(), flags.begin(), flags.end());
+        return lfs::core::args::parse_args_and_params(static_cast<int>(argv.size()), argv.data());
+    };
+    const std::pair<std::vector<const char*>, bool> cases[] = {
+        {{}, true},
+        {{"--export-sky-shell"}, true},
+        {{"--no-export-sky-shell"}, false}};
+    for (const auto& [flags, expected] : cases) {
+        const auto parsed = parse(flags);
+        ASSERT_TRUE(parsed) << parsed.error();
+        const auto& opt = (*parsed)->optimization;
+        EXPECT_EQ(opt.export_sky_shell, expected);
+        EXPECT_EQ(opt.to_json().at("export_sky_shell"), expected);
+    }
+    const auto conflict = parse({"--export-sky-shell", "--no-export-sky-shell"});
+    ASSERT_FALSE(conflict);
+    EXPECT_NE(conflict.error().find("mutually exclusive"), std::string::npos);
+    EXPECT_NE(lfs::core::args::optimization_cli_help("--no-export-sky-shell").find("Disable"), std::string::npos);
+}
+
+TEST(ArgumentParserTest, MaxElongationRatioFlagDefaultsValidationAndJson) {
+    const auto data = make_test_path("lfs_arg_parser_elongation_data");
+    const auto out = make_test_path("lfs_arg_parser_elongation_output");
+    EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters::mcmc_defaults().max_elongation_ratio, 0.0f);
+    EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters::igs_plus_defaults().max_elongation_ratio, 0.0f);
+    EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters::mrnf_defaults().max_elongation_ratio, 25.0f);
+    EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters::lidar_defaults().max_elongation_ratio, 5.0f);
+    EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters::lidar_defaults("mcmc").max_elongation_ratio, 0.0f);
+    EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters::lidar_defaults("igs+").max_elongation_ratio, 0.0f);
+
+    const auto parse = [&](const std::vector<const char*>& flags) {
+        std::vector<const char*> argv = {"LichtFeld-Studio", "--headless", "--data-path", data.c_str(),
+                                         "--output-path", out.c_str()};
+        argv.insert(argv.end(), flags.begin(), flags.end());
+        return lfs::core::args::parse_args_and_params(static_cast<int>(argv.size()), argv.data());
+    };
+
+    {
+        const auto parsed = parse({"--max-elongation-ratio", "6.0"});
+        ASSERT_TRUE(parsed) << parsed.error();
+        const auto& opt = (*parsed)->optimization;
+        EXPECT_FLOAT_EQ(opt.max_elongation_ratio, 6.0f);
+        EXPECT_NEAR(opt.to_json().at("max_elongation_ratio").get<float>(), 6.0f, 1e-6f);
+    }
+    for (const char* disabled : {"0", "0.5", "1.0"}) {
+        const auto parsed = parse({"--max-elongation-ratio", disabled});
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_FLOAT_EQ((*parsed)->optimization.max_elongation_ratio, std::stof(disabled));
+    }
+    {
+        const auto parsed = parse({"--max-elongation-ratio", "100.0"});
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_FLOAT_EQ((*parsed)->optimization.max_elongation_ratio, 100.0f);
+    }
+    for (const char* bad : {"-2.0", "150.0"}) {
+        const auto parsed = parse({"--max-elongation-ratio", bad});
+        EXPECT_FALSE(parsed) << "expected rejection for max_elongation_ratio=" << bad;
+    }
 }
 
 TEST(ArgumentParserTest, TrainingDepthCoherenceRegDefaultOverrideAndValidation) {
@@ -3629,4 +3816,370 @@ TEST(ArgumentParserTest, SlamCapturesUseDataPathAndStartFlagWithoutStealingDatas
     ASSERT_TRUE(blender_parsed) << blender_parsed.error();
     EXPECT_FALSE((*blender_parsed)->slam_capture_path.has_value());
     EXPECT_EQ((*blender_parsed)->dataset.data_path, std::filesystem::absolute(blender_dir));
+}
+
+TEST(ArgumentParserTest, MultiVideoFoldersWorkWithDataPathHeadlessAndGui) {
+    namespace fs = std::filesystem;
+
+    // 1. Flat 5-video directory (GUI without -o AND headless with -o).
+    const auto flat_dir = fs::path(make_test_path("slam_multi_flat_dir"));
+    fs::remove_all(flat_dir);
+    fs::create_directories(flat_dir);
+    for (int i = 0; i < 5; ++i)
+        std::ofstream(flat_dir / ("clip_" + std::to_string(i) + ".mp4")).put('\0');
+    const auto flat_str = flat_dir.string();
+    const auto flat_out = make_test_path("slam_multi_flat_out");
+    {
+        const char* argv[]{"LichtFeld-Studio", "-d", flat_str.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
+        EXPECT_EQ(*(*parsed)->slam_capture_path, fs::absolute(flat_dir));
+        EXPECT_TRUE((*parsed)->dataset.data_path.empty());
+    }
+    {
+        const char* argv[]{"LichtFeld-Studio", "--headless", "-d", flat_str.c_str(), "-o", flat_out.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
+        EXPECT_EQ(*(*parsed)->slam_capture_path, fs::absolute(flat_dir));
+        EXPECT_EQ((*parsed)->dataset.output_path, fs::path(flat_out));
+    }
+
+    // 2. Wrapper folder (cave/videos/video_0..4/*.MP4) resolves to the wrapper folder.
+    const auto cave_dir = fs::path(make_test_path("slam_multi_cave_dir"));
+    fs::remove_all(cave_dir);
+    for (int i = 0; i < 5; ++i) {
+        const auto sub = cave_dir / "videos" / ("video_" + std::to_string(i));
+        fs::create_directories(sub);
+        std::ofstream(sub / ("DJI_" + std::to_string(i) + ".MP4")).put('\0');
+    }
+    const auto cave_str = cave_dir.string();
+    {
+        const char* argv[]{"LichtFeld-Studio", "-d", cave_str.c_str(), "--start"};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
+        EXPECT_EQ(*(*parsed)->slam_capture_path, fs::absolute(cave_dir));
+        EXPECT_TRUE((*parsed)->optimization.auto_train);
+    }
+
+    // 3. COLMAP dataset containing video files is NOT hijacked as a multi-video SLAM capture.
+    const auto colmap_vid = fs::path(make_test_path("slam_multi_not_colmap"));
+    fs::remove_all(colmap_vid);
+    fs::create_directories(colmap_vid / "sparse" / "0");
+    std::ofstream(colmap_vid / "sparse" / "0" / "cameras.bin").put('\0');
+    std::ofstream(colmap_vid / "a.mp4").put('\0');
+    std::ofstream(colmap_vid / "b.mp4").put('\0');
+    const auto colmap_vid_str = colmap_vid.string();
+    const auto colmap_vid_out = make_test_path("slam_multi_not_colmap_out");
+    {
+        const char* argv[]{"LichtFeld-Studio", "-d", colmap_vid_str.c_str(), "-o", colmap_vid_out.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_FALSE((*parsed)->slam_capture_path.has_value());
+        EXPECT_EQ((*parsed)->dataset.data_path, fs::absolute(colmap_vid));
+    }
+
+    fs::remove_all(flat_dir);
+    fs::remove_all(cave_dir);
+    fs::remove_all(colmap_vid);
+}
+
+TEST(ArgumentParserTest, SlamFlagRunsHeadlessColmapOnlyModeAndRejectsInvalidCombinations) {
+    namespace fs = std::filesystem;
+
+    const auto capture_dir = fs::path(make_test_path("slam_only_capture"));
+    fs::remove_all(capture_dir);
+    fs::create_directories(capture_dir / "data");
+    std::ofstream(capture_dir / "data" / "capture.mcap").put('\0');
+    const auto out_dir = fs::path(make_test_path("slam_only_out"));
+    const auto cap_str = capture_dir.string();
+    const auto out_str = out_dir.string();
+
+    // 1. --slam without --headless sets slam_only + headless + slam_capture_path + output_path.
+    {
+        const char* argv[]{"LichtFeld-Studio", "--slam", "-d", cap_str.c_str(), "-o", out_str.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_TRUE((*parsed)->slam_only);
+        EXPECT_TRUE((*parsed)->optimization.headless);
+        ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
+        EXPECT_EQ(*(*parsed)->slam_capture_path, fs::absolute(capture_dir));
+        EXPECT_EQ((*parsed)->dataset.output_path, out_dir);
+        EXPECT_TRUE((*parsed)->dataset.output_path_explicit);
+        EXPECT_TRUE((*parsed)->dataset.data_path.empty());
+    }
+
+    // 2. --slam combined with --headless works identically.
+    {
+        const char* argv[]{"LichtFeld-Studio", "--slam", "--headless", "-d", cap_str.c_str(), "-o", out_str.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_TRUE((*parsed)->slam_only);
+        EXPECT_TRUE((*parsed)->optimization.headless);
+        ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
+    }
+
+    // 3. --slam works with direct video files (.mp4 / .insv) and image sequences.
+    {
+        const auto clip = (fs::path(make_test_path("slam_only_clip")) / "walk.insv").string();
+        const char* argv[]{"LichtFeld-Studio", "--slam", "-d", clip.c_str(), "-o", out_str.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_TRUE((*parsed)->slam_only);
+        ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
+        EXPECT_EQ((*parsed)->slam_capture_path->filename(), "walk.insv");
+    }
+
+    // 4. --slam rejects missing --data-path or missing --output-path.
+    {
+        const char* missing_out[]{"LichtFeld-Studio", "--slam", "-d", cap_str.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(missing_out)), missing_out);
+        EXPECT_FALSE(parsed);
+    }
+    {
+        const char* missing_in[]{"LichtFeld-Studio", "--slam", "-o", out_str.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(missing_in)), missing_in);
+        EXPECT_FALSE(parsed);
+    }
+
+    // 5. --slam rejects non-SLAM datasets (e.g. existing COLMAP dataset) instead of silently training 3DGS.
+    const auto colmap_dir = fs::path(make_test_path("slam_only_not_colmap"));
+    fs::remove_all(colmap_dir);
+    fs::create_directories(colmap_dir / "sparse" / "0");
+    std::ofstream(colmap_dir / "sparse" / "0" / "cameras.bin").put('\0');
+    const auto colmap_str = colmap_dir.string();
+    {
+        const char* argv[]{"LichtFeld-Studio", "--slam", "-d", colmap_str.c_str(), "-o", out_str.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        EXPECT_FALSE(parsed);
+    }
+
+    // 6. --slam rejects incompatible flags (--mcp-port, --tcp-connection, --temporal).
+    {
+        const char* mcp_argv[]{"LichtFeld-Studio", "--slam", "-d", cap_str.c_str(), "-o", out_str.c_str(), "--mcp-port", "45678"};
+        EXPECT_FALSE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(mcp_argv)), mcp_argv));
+
+        const char* tcp_argv[]{"LichtFeld-Studio", "--slam", "-d", cap_str.c_str(), "-o", out_str.c_str(), "--tcp-connection"};
+        EXPECT_FALSE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(tcp_argv)), tcp_argv));
+
+        const char* temp_argv[]{"LichtFeld-Studio", "--slam", "-d", cap_str.c_str(), "-o", out_str.c_str(), "--temporal"};
+        EXPECT_FALSE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(temp_argv)), temp_argv));
+    }
+
+    fs::remove_all(capture_dir);
+    fs::remove_all(out_dir);
+    fs::remove_all(colmap_dir);
+}
+
+TEST(SlamCliProgressTest, ComputesMonotonicPhaseProgressAndFormatsStages) {
+    lfs::app::SlamCliProgressSample snap;
+
+    snap.phase = lfs::app::SlamCliPhase::Opening;
+    snap.startup_progress = 0.5;
+    float p = lfs::app::computeSlamCliProgress(snap, 0.0f, true);
+    EXPECT_NEAR(p, 0.025f, 1e-4f);
+    EXPECT_EQ(lfs::app::formatSlamCliStage(snap), "Opening capture...");
+
+    snap.state = "Self-calibrating";
+    EXPECT_EQ(lfs::app::formatSlamCliStage(snap), "Calibrating...");
+
+    snap.phase = lfs::app::SlamCliPhase::Tracking;
+    snap.state = "Tracking";
+    snap.duration = 100.0;
+    snap.timestamp = 50.0;
+    snap.tracked_frames = 1500;
+    snap.keyframes = 210;
+    snap.map_points = 85200;
+    p = lfs::app::computeSlamCliProgress(snap, p, true);
+    EXPECT_NEAR(p, 0.475f, 1e-4f);
+    EXPECT_EQ(lfs::app::formatSlamCliStage(snap), "Tracking | 1.5kf 210kf 85.2k pts");
+
+    // Monotonicity: timestamp jitter backwards never decreases progress.
+    snap.timestamp = 30.0;
+    const float p_jitter = lfs::app::computeSlamCliProgress(snap, p, true);
+    EXPECT_FLOAT_EQ(p_jitter, p);
+
+    // Captures without duration still advance smoothly with frame count.
+    lfs::app::SlamCliProgressSample no_dur;
+    no_dur.phase = lfs::app::SlamCliPhase::Tracking;
+    no_dur.frames = 250;
+    const float p_nodur = lfs::app::computeSlamCliProgress(no_dur, 0.05f, false);
+    EXPECT_GT(p_nodur, 0.40f);
+    EXPECT_LT(p_nodur, 0.85f);
+
+    snap.phase = lfs::app::SlamCliPhase::LoopClosure;
+    snap.loop_closures = 7;
+    p = lfs::app::computeSlamCliProgress(snap, p, true);
+    EXPECT_NEAR(p, 0.91f, 1e-4f);
+    EXPECT_EQ(lfs::app::formatSlamCliStage(snap), "Loop closure | 210kf 7 loops");
+
+    snap.phase = lfs::app::SlamCliPhase::Refining;
+    snap.depth_views = 20;
+    snap.depth_total = 40;
+    p = lfs::app::computeSlamCliProgress(snap, p, true);
+    EXPECT_NEAR(p, 0.945f, 1e-4f);
+    EXPECT_EQ(lfs::app::formatSlamCliStage(snap), "Refining | 20/40 depth");
+
+    snap.phase = lfs::app::SlamCliPhase::Colorizing;
+    snap.depth_point_count = 1'470'000;
+    p = lfs::app::computeSlamCliProgress(snap, p, true);
+    EXPECT_NEAR(p, 0.97f, 1e-4f);
+    EXPECT_EQ(lfs::app::formatSlamCliStage(snap), "Colorizing | 1.47M pts");
+
+    snap.phase = lfs::app::SlamCliPhase::Finished;
+    EXPECT_NEAR(lfs::app::computeSlamCliProgress(snap, p, true), 0.98f, 1e-4f);
+    EXPECT_FLOAT_EQ(lfs::app::computeSlamCliProgress(snap, p, false), 1.0f);
+}
+
+TEST(ArgumentParserTest, DataloaderSeedParsedValidatedAndSerialized) {
+    {
+        const char* argv[]{"LichtFeld-Studio"};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->dataset.dataloader_seed, 42);
+        EXPECT_FALSE((*parsed)->overrides.has_dataset_key("dataloader_seed"));
+    }
+
+    {
+        const char* argv[]{"LichtFeld-Studio", "--seed", "0"};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->dataset.dataloader_seed, 0);
+        EXPECT_TRUE((*parsed)->overrides.has_dataset_key("dataloader_seed"));
+    }
+
+    {
+        const char* argv[]{"LichtFeld-Studio", "--seed", "1337"};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->dataset.dataloader_seed, 1337);
+        EXPECT_TRUE((*parsed)->overrides.has_dataset_key("dataloader_seed"));
+    }
+
+    {
+        const char* argv[]{"LichtFeld-Studio", "--seed", "-5"};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        EXPECT_FALSE(parsed);
+    }
+
+    // DatasetConfig JSON round-trip and legacy default fallback.
+    lfs::core::param::DatasetConfig cfg;
+    cfg.dataloader_seed = 777;
+    auto json = cfg.to_json();
+    EXPECT_EQ(json.at("dataloader_seed").get<int>(), 777);
+    EXPECT_EQ(lfs::core::param::DatasetConfig::from_json(json).dataloader_seed, 777);
+    json.erase("dataloader_seed");
+    EXPECT_EQ(lfs::core::param::DatasetConfig::from_json(json).dataloader_seed, 42);
+}
+
+TEST(ArgumentParserTest, SlamCalibrationFlagValidatesJsonAndRequiresSlamCapture) {
+    const auto dir = std::filesystem::path(make_test_path("lfs_arg_parser_slam_calib"));
+    const auto video_path = dir / "clip.mp4";
+    const auto out_dir = dir / "out";
+    const auto rig_json = dir / "rig.json";
+    const auto bad_json = dir / "transforms.json";
+    const auto missing_json = dir / "missing.json";
+    const auto non_slam_dir = dir / "non_slam_dataset";
+    std::filesystem::create_directories(non_slam_dir);
+    std::ofstream(video_path).put('\n');
+    std::ofstream(rig_json) << R"({
+        "cameras": [
+            {"name":"c0","model":"PINHOLE","width":640,"height":480,"fx":400,"fy":400,"cx":320,"cy":240,"R_sr":[[1,0,0],[0,1,0],[0,0,1]],"t_sr":[0,0,0]},
+            {"name":"c1","model":"PINHOLE","width":640,"height":480,"fx":400,"fy":400,"cx":320,"cy":240,"R_sr":[[1,0,0],[0,1,0],[0,0,1]],"t_sr":[0.5,0,0]}
+        ]
+    })";
+    std::ofstream(bad_json) << R"({"frames":[]})";
+    std::filesystem::remove(missing_json);
+
+    const std::string video_s = video_path.string();
+    const std::string out_s = out_dir.string();
+    const std::string rig_s = rig_json.string();
+    const std::string bad_s = bad_json.string();
+    const std::string missing_s = missing_json.string();
+    const std::string non_slam_s = non_slam_dir.string();
+
+    // 1. Accepts valid rig JSON in --slam mode and stores absolute path.
+    {
+        const char* argv[] = {"LichtFeld-Studio", "--slam", "-d", video_s.c_str(),
+                              "-o", out_s.c_str(), "--slam-calibration", rig_s.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_TRUE((*parsed)->slam_only);
+        EXPECT_EQ((*parsed)->slam_calibration, std::filesystem::absolute(rig_json).lexically_normal());
+    }
+
+    // 2. Rejects missing JSON file.
+    {
+        const char* argv[] = {"LichtFeld-Studio", "--slam", "-d", video_s.c_str(),
+                              "-o", out_s.c_str(), "--slam-calibration", missing_s.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_FALSE(parsed);
+        EXPECT_NE(parsed.error().find("--slam-calibration"), std::string::npos) << parsed.error();
+    }
+
+    // 3. Rejects non-calibration JSON (transforms.json).
+    {
+        const char* argv[] = {"LichtFeld-Studio", "--slam", "-d", video_s.c_str(),
+                              "-o", out_s.c_str(), "--slam-calibration", bad_s.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_FALSE(parsed);
+        EXPECT_NE(parsed.error().find("--slam-calibration"), std::string::npos) << parsed.error();
+    }
+
+    // 4. Rejects --slam-calibration when -d is not a SLAM capture.
+    {
+        const char* argv[] = {"LichtFeld-Studio", "-d", non_slam_s.c_str(),
+                              "-o", out_s.c_str(), "--slam-calibration", rig_s.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_FALSE(parsed);
+        EXPECT_NE(parsed.error().find("SLAM capture"), std::string::npos) << parsed.error();
+    }
+
+    // 5. Stores path in GUI mode when -d is a SLAM capture.
+    {
+        const char* argv[] = {"LichtFeld-Studio", "-d", video_s.c_str(),
+                              "--slam-calibration", rig_s.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_FALSE((*parsed)->slam_only);
+        EXPECT_EQ((*parsed)->slam_calibration, std::filesystem::absolute(rig_json).lexically_normal());
+    }
+
+    // 6. Accepts single-camera calibration JSON using "model" alias.
+    const auto single_model_json = dir / "single_model.json";
+    std::ofstream(single_model_json) << R"({
+        "model": "OPENCV", "width": 1280, "height": 720,
+        "fx": 800, "fy": 800, "cx": 640, "cy": 360, "k1": -0.1, "k2": 0.02
+    })";
+    const std::string single_model_s = single_model_json.string();
+    {
+        const char* argv[] = {"LichtFeld-Studio", "--slam", "-d", video_s.c_str(),
+                              "-o", out_s.c_str(), "--slam-calibration", single_model_s.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->slam_calibration, std::filesystem::absolute(single_model_json).lexically_normal());
+    }
+
+    // 7. Rejects --slam-calibration in viewer (-v) mode.
+    const auto dummy_ply = dir / "scene.ply";
+    std::ofstream(dummy_ply) << "ply\n";
+    const std::string dummy_ply_s = dummy_ply.string();
+    {
+        const char* argv[] = {"LichtFeld-Studio", "-v", dummy_ply_s.c_str(),
+                              "--slam-calibration", rig_s.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_FALSE(parsed);
+        EXPECT_NE(parsed.error().find("SLAM capture"), std::string::npos) << parsed.error();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+TEST(ArgumentParserTest, RejectsCameraImportCombinedWithResume) {
+    const char* argv[] = {"lichtfeld-studio", "--import-cameras", "cameras", "--resume", "checkpoint.resume"};
+    const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_FALSE(parsed);
+    EXPECT_EQ(parsed.error(), "--import-cameras cannot be used together with --resume");
 }

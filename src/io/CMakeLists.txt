@@ -270,8 +270,13 @@ add_library(lfs_io STATIC
         sidecar_discovery.cpp
 
         # Format implementations (load + save)
+        capture_range.cpp
+        formats/mcap_reader.cpp
+        formats/pcd.cpp
+        formats/tersus_capture_io.cpp
         formats/ply.hpp
         formats/ply.cpp
+        include/io/colmap_writer.hpp
         formats/colmap.hpp
         formats/colmap.cpp
         formats/transforms.hpp
@@ -309,6 +314,12 @@ add_library(lfs_io STATIC
         loaders/missing_dataset_images.hpp
         loaders/ply_loader.hpp
         loaders/ply_loader.cpp
+        loaders/animated_splat_loader.cpp
+        formats/trigsbin.cpp
+        formats/asog_stream.cpp
+        formats/asog.cpp
+        formats/asog_export.cpp
+        formats/temporal_export.cpp
         loaders/colmap_loader.hpp
         loaders/colmap_loader.cpp
         loaders/blender_loader.hpp
@@ -361,6 +372,7 @@ add_library(lfs_io STATIC
         project/project_inspector.cpp
         project/project_operations.cpp
         project/splat_chapter.cpp
+        project/temporal_splat_payload.cpp
         project/scene_chapter_adapter.cpp
         project/geometry_payload.cpp
         project/selection_chapter.cpp

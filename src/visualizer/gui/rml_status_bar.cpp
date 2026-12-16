@@ -9,6 +9,7 @@
 #include "core/memory_pressure.hpp"
 #include "core/number_format.hpp"
 #include "core/services.hpp"
+#include "core/uuid.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "gui/gpu_memory_query.hpp"
 #include "gui/gui_manager.hpp"
@@ -19,6 +20,7 @@
 #include "gui/rmlui/sdl_rml_key_mapping.hpp"
 #include "gui/status_bar_mining.hpp"
 #include "gui/status_bar_progress.hpp"
+#include "gui/status_bar_slam.hpp"
 #include "gui/status_bar_tessle.hpp"
 #include "gui/status_bar_training.hpp"
 #include "gui/string_keys.hpp"
@@ -30,6 +32,7 @@
 #include "rendering/rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
 #include "theme/theme.hpp"
+#include "training/trainer.hpp"
 #include "training/training_manager.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer_impl.hpp"
@@ -303,7 +306,8 @@ namespace lfs::vis::gui {
         ctor.Bind("safe_mode_text", &model_.safe_mode_text);
         ctor.Bind("mode_text", &model_.mode_text);
         ctor.Bind("mode_color", &model_.mode_color);
-        ctor.Bind("show_training", &model_.show_training);
+        ctor.Bind("show_progress", &model_.show_progress);
+        ctor.Bind("progress_interactive", &model_.progress_interactive);
         ctor.Bind("progress_miner", &model_.progress_miner);
         ctor.Bind("progress_tessle", &model_.progress_tessle);
         ctor.Bind("tessle_left", &model_.tessle_left);
@@ -321,15 +325,20 @@ namespace lfs::vis::gui {
         ctor.Bind("progress_width", &model_.progress_width);
         ctor.Bind("progress_text_left", &model_.progress_text_left);
         ctor.Bind("progress_text", &model_.progress_text);
+        ctor.Bind("show_step_metric", &model_.show_step_metric);
         ctor.Bind("step_label", &model_.step_label);
         ctor.Bind("step_value", &model_.step_value);
+        ctor.Bind("show_loss_metric", &model_.show_loss_metric);
         ctor.Bind("loss_label", &model_.loss_label);
         ctor.Bind("loss_value", &model_.loss_value);
         ctor.Bind("show_eval_metrics", &model_.show_eval_metrics);
         ctor.Bind("eval_metrics_value", &model_.eval_metrics_value);
+        ctor.Bind("show_gaussians_metric", &model_.show_gaussians_metric);
         ctor.Bind("gaussians_label", &model_.gaussians_label);
         ctor.Bind("gaussians_value", &model_.gaussians_value);
+        ctor.Bind("show_time_metric", &model_.show_time_metric);
         ctor.Bind("time_value", &model_.time_value);
+        ctor.Bind("show_eta", &model_.show_eta);
         ctor.Bind("eta_label", &model_.eta_label);
         ctor.Bind("eta_value", &model_.eta_value);
         ctor.Bind("show_splats", &model_.show_splats);
@@ -375,6 +384,8 @@ namespace lfs::vis::gui {
         ctor.Bind("mcp_success_text", &model_.mcp_success_text);
         ctor.Bind("mcp_error_text", &model_.mcp_error_text);
         ctor.Bind("show_status_message", &model_.show_status_message);
+        ctor.Bind("show_gpu_preparation", &model_.show_gpu_preparation);
+        ctor.Bind("show_training_preparation", &model_.show_training_preparation);
         ctor.Bind("status_message_text", &model_.status_message_text);
         ctor.Bind("status_message_color", &model_.status_message_color);
         model_handle_ = ctor.GetModelHandle();
@@ -530,6 +541,7 @@ namespace lfs::vis::gui {
         bind(store.scene_generation);
         bind(store.selection_generation);
         bind(store.mode_text);
+        bind(store.slam_progress_state);
         subscriptions_.push_back(store.perf_hud.subscribe([this](const lfs::vis::AppStore::PerfHud& state) {
             setModelBool("gpu_panel_active", model_.gpu_panel_active, state.visible);
             markModelDirty();
@@ -543,19 +555,18 @@ namespace lfs::vis::gui {
 
     bool RmlStatusBar::animationFrameDue(
         const std::chrono::steady_clock::time_point now) const {
-        return animation_active_ &&
-               (next_refresh_at_ == std::chrono::steady_clock::time_point{} ||
-                now >= next_refresh_at_);
+        const auto delay = secondsUntilAnimationFrame(now);
+        return delay && *delay == 0.0;
     }
 
     std::optional<double> RmlStatusBar::secondsUntilAnimationFrame(
         const std::chrono::steady_clock::time_point now) const {
-        if (!animation_active_)
+        auto deadline = gpu_preparation_indicator_.deadline();
+        if (animation_active_)
+            deadline = deadline ? std::min(*deadline, next_refresh_at_) : next_refresh_at_;
+        if (!deadline)
             return std::nullopt;
-        if (next_refresh_at_ == std::chrono::steady_clock::time_point{} ||
-            now >= next_refresh_at_)
-            return 0.0;
-        return std::chrono::duration<double>(next_refresh_at_ - now).count();
+        return std::max(0.0, std::chrono::duration<double>(*deadline - now).count());
     }
 
     void RmlStatusBar::postStatusMessage(std::string text, const ErrorNoticeLevel level) {
@@ -664,7 +675,8 @@ namespace lfs::vis::gui {
 #endif
     }
 
-    void RmlStatusBar::pollGpuMemoryQuery(const std::chrono::steady_clock::time_point now) {
+    void RmlStatusBar::pollGpuMemoryQuery(const std::chrono::steady_clock::time_point now,
+                                          const VisualizerImpl* viewer) {
         if (pending_gpu_mem_.valid() &&
             pending_gpu_mem_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
             try {
@@ -674,7 +686,9 @@ namespace lfs::vis::gui {
             }
         }
 
-        if (pending_gpu_mem_.valid())
+        // Both the status bar and HUD reuse the cache while the driver prepares work.
+        if (pending_gpu_mem_.valid() ||
+            (viewer && (viewer->isPreparingStartupGpu() || viewer->isPreparingTrainingPreview())))
             return;
 
         if (next_gpu_refresh_at_ != std::chrono::steady_clock::time_point{} &&
@@ -684,6 +698,8 @@ namespace lfs::vis::gui {
 
         next_gpu_refresh_at_ = now + kGpuRefreshInterval;
         pending_gpu_mem_ = std::async(std::launch::async, [] {
+            auto& profiler = lfs::diagnostics::VramProfiler::instance();
+            profiler.sampleCudaMemory();
             return queryGpuMemory();
         });
     }
@@ -736,7 +752,8 @@ namespace lfs::vis::gui {
         if (field == value)
             return;
         field = std::move(value);
-        model_handle_.DirtyVariable(name);
+        if (model_handle_)
+            model_handle_.DirtyVariable(name);
         model_dirty_ = true;
     }
 
@@ -744,7 +761,8 @@ namespace lfs::vis::gui {
         if (field == value)
             return;
         field = value;
-        model_handle_.DirtyVariable(name);
+        if (model_handle_)
+            model_handle_.DirtyVariable(name);
         model_dirty_ = true;
     }
 
@@ -969,6 +987,10 @@ namespace lfs::vis::gui {
     void RmlStatusBar::handleSaveStepInteraction(const PanelInputState& input,
                                                  const float local_x,
                                                  const float local_y) {
+        if (!training_progress_active_) {
+            resetSaveStepInteraction();
+            return;
+        }
         auto* tm = lfs::vis::services().trainerOrNull();
         if (!tm || tm->getTotalIterations() <= 0) {
             resetSaveStepInteraction();
@@ -1144,6 +1166,10 @@ namespace lfs::vis::gui {
         // Mode text
         auto content_type = sm ? sm->getContentType() : SceneManager::ContentType::Empty;
         auto training_state = tm ? tm->getState() : TrainingState::Idle;
+        const bool training_preparation = viewer && viewer->isPreparingTrainingPreview() &&
+                                          training_state != TrainingState::Paused &&
+                                          training_state != TrainingState::Stopping;
+        setModelBool("show_training_preparation", model_.show_training_preparation, training_preparation);
         std::string stored_strategy;
         if (viewer && (!tm || !tm->hasTrainer())) {
             const auto session = viewer->projectTrainingSessionState();
@@ -1154,12 +1180,47 @@ namespace lfs::vis::gui {
             }
         }
 
+        const auto slam_state = lfs::vis::app_store().slam_progress_state.get();
+        bool slam_visible = slam_state.active;
+        if (slam_visible && !slam_state.running) {
+            if (content_type != SceneManager::ContentType::SplatFiles) {
+                slam_visible = false;
+            } else if (!slam_state.root_uuid.empty() && sm) {
+                const auto parsed = lfs::core::Uuid::from_string(slam_state.root_uuid);
+                if (!parsed || !sm->getScene().getNodeByUuid(*parsed))
+                    slam_visible = false;
+            }
+        }
+
+        // Keep the completed progress display consistent across all styles.
+        const bool training_completed =
+            tm && training_state == TrainingState::Finished &&
+            tm->getStateMachine().getFinishReason() == FinishReason::Completed;
+        const bool training_active =
+            content_type == SceneManager::ContentType::Dataset &&
+            (training_state == TrainingState::Running || training_state == TrainingState::Paused);
+        const bool show_training =
+            training_active ||
+            (content_type == SceneManager::ContentType::Dataset && training_completed &&
+             !(slam_visible && slam_state.running));
+        const bool show_slam_mode =
+            !show_training && slam_visible && !(viewer && viewer->isTrainingStartPending());
+        const auto slam_pres =
+            show_slam_mode
+                ? slamPhasePresentation(slam_state.phase, slam_state.paused, slam_state.state_label, p)
+                : SlamPhasePresentation{};
+        const bool show_slam_progress = show_slam_mode && slam_pres.show_progress_bar;
+        const bool show_progress = show_training || show_slam_progress;
+
         std::string mode_rml;
         std::string mode_color;
 
-        if (viewer && viewer->isTrainingStartPending()) {
+        if (training_preparation || (viewer && viewer->isTrainingStartPending())) {
             mode_rml = LOC("training_panel.preparing_training");
             mode_color = colorToRml(p.info);
+        } else if (show_slam_mode) {
+            mode_rml = std::format("{} ({})", LOC("status_bar.slam"), LOC(slam_pres.label_key));
+            mode_color = colorToRml(slam_pres.color);
         } else if (content_type == SceneManager::ContentType::Empty) {
             mode_rml = LOC("mode.empty");
             mode_color = colorToRml(p.text_dim);
@@ -1231,7 +1292,7 @@ namespace lfs::vis::gui {
         setModelString("mode_text", model_.mode_text, std::move(mode_rml));
         setModelString("mode_color", model_.mode_color, std::move(mode_color));
 
-        // Training section
+        // Progress section (shared between training and SLAM)
         if (progress_style_checked_at_ == std::chrono::steady_clock::time_point{} ||
             now - progress_style_checked_at_ >= std::chrono::seconds(1)) {
             progress_style_checked_at_ = now;
@@ -1239,21 +1300,31 @@ namespace lfs::vis::gui {
             setModelBool("progress_miner", model_.progress_miner, style == "miner");
             setModelBool("progress_tessle", model_.progress_tessle, style == "tessle");
         }
-        // Keep the completed progress display consistent across all styles.
-        const bool completed = tm &&
-                               training_state == TrainingState::Finished &&
-                               tm->getStateMachine().getFinishReason() == FinishReason::Completed;
-        const bool show_training = content_type == SceneManager::ContentType::Dataset &&
-                                   (training_state == TrainingState::Running ||
-                                    training_state == TrainingState::Paused || completed);
-        setModelBool("show_training", model_.show_training, show_training);
-        const bool running = training_state == TrainingState::Running;
+        const bool training_progress_ready = show_training && tm != nullptr && !training_preparation;
+        training_progress_active_ = training_progress_ready;
+        const bool progress_bar_visible = training_progress_ready || show_slam_progress;
+        setModelBool("show_progress", model_.show_progress, progress_bar_visible);
+        setModelBool("progress_interactive", model_.progress_interactive, training_progress_ready);
+
+        if (show_slam_progress && slam_state.session_id != 0 &&
+            slam_state.session_id != last_slam_session_id_) {
+            last_slam_session_id_ = slam_state.session_id;
+            mining_scene_ = {};
+        }
+
+        const bool progress_running =
+            (training_progress_ready && training_state == TrainingState::Running) ||
+            (show_slam_progress && slam_state.running && !slam_state.paused);
+        const bool progress_paused =
+            (training_progress_ready && training_state == TrainingState::Paused) ||
+            (show_slam_progress && slam_state.running && slam_state.paused);
+
         const auto animation_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
         const auto swing_phase_ms = animation_ms % 550;
-        const bool strike_phase = running && swing_phase_ms >= 350;
+        const bool strike_phase = progress_running && swing_phase_ms >= 350;
         const int walk_phase = static_cast<int>((animation_ms / 275) % 4);
-        const bool miner_running = model_.progress_miner && show_training && running;
+        const bool miner_running = model_.progress_miner && progress_bar_visible && progress_running;
         setModelBool("miner_raised", model_.miner_raised,
                      miner_running && !strike_phase && walk_phase != 0 && walk_phase != 2);
         setModelBool("miner_step_a", model_.miner_step_a,
@@ -1261,29 +1332,12 @@ namespace lfs::vis::gui {
         setModelBool("miner_strike", model_.miner_strike, miner_running && strike_phase);
         setModelBool("miner_step_b", model_.miner_step_b,
                      miner_running && !strike_phase && walk_phase == 2);
-        setModelString("step_label", model_.step_label, LOC(lichtfeld::Strings::Status::STEP));
-        setModelString("loss_label", model_.loss_label, LOC(lichtfeld::Strings::Status::LOSS));
-        setModelString("gaussians_label", model_.gaussians_label,
-                       stripLabelColon(LOC(lichtfeld::Strings::Status::GAUSSIANS)));
         setModelString("eta_label", model_.eta_label, LOC(lichtfeld::Strings::Status::ETA));
 
-        if (show_training && tm) {
-            int cur = tm->getCurrentIteration();
-            int total = tm->getTotalIterations();
-            float loss = tm->getCurrentLoss();
-            int num_splats = tm->getNumSplats();
-            int max_g = tm->getMaxGaussians();
-            float elapsed = tm->getElapsedSeconds();
-            float eta = tm->getEstimatedRemainingSeconds();
-            float progress = total > 0 ? static_cast<float>(cur) / static_cast<float>(total) : 0.0f;
+        const auto updateProgressVisuals = [&](const float raw_progress, const float elapsed_for_style,
+                                               std::string progress_text) {
+            const float progress = std::isfinite(raw_progress) ? std::clamp(raw_progress, 0.0f, 1.0f) : 0.0f;
             auto progress_pct = std::format("{:.0f}%", progress * 100.0f);
-            auto progress_text = progress_pct;
-            if (save_step_interaction_.dragging && save_step_interaction_.preview_step > 0) {
-                progress_text = formatStepLabel(save_step_interaction_.preview_step);
-            } else if (save_step_interaction_.hover_step > 0) {
-                progress_text = formatStepLabel(save_step_interaction_.hover_step);
-            }
-
             setModelString("progress_width", model_.progress_width, progress_pct);
             setModelString("progress_text", model_.progress_text, std::move(progress_text));
 
@@ -1303,7 +1357,8 @@ namespace lfs::vis::gui {
             }
             float text_left_dp = 0.0f;
             if (model_.progress_tessle) {
-                const auto frame = tessle::buildFrame(progress, bar_dp, static_cast<int64_t>(elapsed * 1000.0f));
+                const auto frame =
+                    tessle::buildFrame(progress, bar_dp, static_cast<int64_t>(elapsed_for_style * 1000.0f));
                 // Prefer the cleared trail, leaving the leaves ahead unobstructed.
                 const float desired = frame.left_dp >= text_width_dp + 8.0f
                                           ? frame.left_dp - text_width_dp - 8.0f
@@ -1316,7 +1371,7 @@ namespace lfs::vis::gui {
                 mining_scene_ = {};
             } else if (model_.progress_miner) {
                 text_left_dp = mining::miningProgressTextLeftDp(progress * bar_dp, bar_dp, text_width_dp);
-                updateMiningScene(progress, now, training_state == TrainingState::Paused);
+                updateMiningScene(progress, now, progress_paused);
             } else {
                 setProgressWallRml("");
                 setProgressDebrisRml("");
@@ -1324,6 +1379,31 @@ namespace lfs::vis::gui {
             }
             setModelString("progress_text_left", model_.progress_text_left,
                            std::format("{:.2f}dp", text_left_dp));
+        };
+
+        if (training_progress_ready) {
+            setModelString("step_label", model_.step_label, LOC(lichtfeld::Strings::Status::STEP));
+            setModelString("loss_label", model_.loss_label, LOC(lichtfeld::Strings::Status::LOSS));
+            setModelString("gaussians_label", model_.gaussians_label,
+                           stripLabelColon(LOC(lichtfeld::Strings::Status::GAUSSIANS)));
+
+            int cur = tm->getCurrentIteration();
+            int total = tm->getTotalIterations();
+            float loss = tm->getCurrentLoss();
+            int num_splats = tm->getNumSplats();
+            int max_g = tm->getMaxGaussians();
+            float elapsed = tm->getElapsedSeconds();
+            float eta = tm->getEstimatedRemainingSeconds();
+            float progress = total > 0 ? static_cast<float>(cur) / static_cast<float>(total) : 0.0f;
+            auto progress_text = std::format("{:.0f}%", std::clamp(progress, 0.0f, 1.0f) * 100.0f);
+            if (save_step_interaction_.dragging && save_step_interaction_.preview_step > 0) {
+                progress_text = formatStepLabel(save_step_interaction_.preview_step);
+            } else if (save_step_interaction_.hover_step > 0) {
+                progress_text = formatStepLabel(save_step_interaction_.hover_step);
+            }
+
+            updateProgressVisuals(progress, elapsed, std::move(progress_text));
+
             const ProgressMarkerRenderState marker_state{
                 .dragging = save_step_interaction_.dragging,
                 .adding = save_step_interaction_.adding,
@@ -1335,10 +1415,24 @@ namespace lfs::vis::gui {
                                       : model_.progress_miner ? ProgressMarkerStyle::Miner
                                                               : ProgressMarkerStyle::Classic;
             setProgressMarkersRml(buildProgressMarkersRml(tm->getSaveSteps(), total, cur, marker_state, marker_style));
-            setModelString("step_value", model_.step_value, std::format("{}/{}", lfs::core::format_count(cur), lfs::core::format_count(total)));
+
+            setModelBool("show_step_metric", model_.show_step_metric, true);
+            auto step_value = std::format("{}/{}", lfs::core::format_count(cur), lfs::core::format_count(total));
+            if (const auto* trainer = tm->getTrainer(); trainer && tm->isTrainingActive()) {
+                if (const auto frame = trainer->activeTemporalFrame(); frame.index > 0)
+                    step_value += std::format(" ({} {}/{})", LOC("training.frame"), frame.index, frame.total);
+            }
+            setModelString("step_value", model_.step_value, std::move(step_value));
+
+            setModelBool("show_loss_metric", model_.show_loss_metric, true);
             setModelString("loss_value", model_.loss_value, std::format("{:.4f}", loss));
+
+            setModelBool("show_gaussians_metric", model_.show_gaussians_metric, true);
             setModelString("gaussians_value", model_.gaussians_value,
                            std::format("{}/{}", fmtCount(num_splats), fmtCount(max_g)));
+
+            setModelBool("show_time_metric", model_.show_time_metric, true);
+            setModelBool("show_eta", model_.show_eta, true);
             setModelString("time_value", model_.time_value, fmtTime(elapsed));
             setModelString("eta_value", model_.eta_value, fmtTime(eta));
 
@@ -1358,6 +1452,69 @@ namespace lfs::vis::gui {
             } else {
                 setModelString("eval_metrics_value", model_.eval_metrics_value, "");
             }
+        } else if (show_slam_progress) {
+            resetSaveStepInteraction();
+            setProgressMarkersRml("");
+
+            const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    now.time_since_epoch())
+                                    .count();
+            const float live_elapsed = liveSlamElapsedSeconds(slam_state, now_ns);
+            const float progress = std::isfinite(slam_state.progress)
+                                       ? std::clamp(slam_state.progress, 0.0f, 1.0f)
+                                       : 0.0f;
+            updateProgressVisuals(progress, live_elapsed, std::format("{:.0f}%", progress * 100.0f));
+
+            const bool show_frames = slam_state.frames > 0;
+            setModelBool("show_step_metric", model_.show_step_metric, show_frames);
+            setModelString("step_label", model_.step_label, LOC("status_bar.slam_frames"));
+            if (show_frames) {
+                auto frames_value = lfs::core::format_count(slam_state.frames);
+                if (slam_state.video_count > 1) {
+                    const size_t clip = std::min(slam_state.active_video_index + 1, slam_state.video_count);
+                    frames_value += std::format(" ({}/{})", clip, slam_state.video_count);
+                }
+                setModelString("step_value", model_.step_value, std::move(frames_value));
+            } else {
+                setModelString("step_value", model_.step_value, "");
+            }
+
+            const bool show_keyframes = slam_state.keyframes > 0;
+            setModelBool("show_loss_metric", model_.show_loss_metric, show_keyframes);
+            setModelString("loss_label", model_.loss_label, LOC("status_bar.slam_keyframes"));
+            setModelString("loss_value", model_.loss_value,
+                           show_keyframes ? lfs::core::format_count(slam_state.keyframes) : "");
+
+            std::string slam_eval_text;
+            if (slam_state.loop_closures > 0) {
+                slam_eval_text = std::format("{} {}", LOC("status_bar.slam_loops"),
+                                             lfs::core::format_count(slam_state.loop_closures));
+            }
+            if (slam_state.lidar_rmse_m > 0.0) {
+                if (!slam_eval_text.empty())
+                    slam_eval_text += " / ";
+                slam_eval_text += std::format("{} {:.1f} cm", LOC("status_bar.slam_lidar_fit"),
+                                              slam_state.lidar_rmse_m * 100.0);
+            } else if (slam_state.reprojection_median_px > 0.0) {
+                if (!slam_eval_text.empty())
+                    slam_eval_text += " / ";
+                slam_eval_text += std::format("{:.2f} px", slam_state.reprojection_median_px);
+            }
+            setModelBool("show_eval_metrics", model_.show_eval_metrics, !slam_eval_text.empty());
+            setModelString("eval_metrics_value", model_.eval_metrics_value, std::move(slam_eval_text));
+
+            const bool show_points = slam_state.map_points > 0;
+            setModelBool("show_gaussians_metric", model_.show_gaussians_metric, show_points);
+            setModelString("gaussians_label", model_.gaussians_label, LOC("status_bar.slam_points"));
+            setModelString("gaussians_value", model_.gaussians_value,
+                           show_points ? fmtCount(static_cast<int64_t>(slam_state.map_points)) : "");
+
+            setModelBool("show_time_metric", model_.show_time_metric, true);
+            const bool show_eta = slam_state.running || slam_state.estimated_remaining_seconds >= 0.0f;
+            setModelBool("show_eta", model_.show_eta, show_eta);
+            setModelString("time_value", model_.time_value, fmtTime(live_elapsed));
+            setModelString("eta_value", model_.eta_value,
+                           show_eta ? fmtTime(slam_state.estimated_remaining_seconds) : "");
         } else {
             resetSaveStepInteraction();
             setModelString("progress_width", model_.progress_width, "0%");
@@ -1367,17 +1524,22 @@ namespace lfs::vis::gui {
             mining_scene_ = {};
             setModelString("progress_text", model_.progress_text, "");
             setProgressMarkersRml("");
+            setModelBool("show_step_metric", model_.show_step_metric, false);
             setModelString("step_value", model_.step_value, "");
+            setModelBool("show_loss_metric", model_.show_loss_metric, false);
             setModelString("loss_value", model_.loss_value, "");
             setModelBool("show_eval_metrics", model_.show_eval_metrics, false);
             setModelString("eval_metrics_value", model_.eval_metrics_value, "");
+            setModelBool("show_gaussians_metric", model_.show_gaussians_metric, false);
             setModelString("gaussians_value", model_.gaussians_value, "");
+            setModelBool("show_time_metric", model_.show_time_metric, false);
+            setModelBool("show_eta", model_.show_eta, false);
             setModelString("time_value", model_.time_value, "");
             setModelString("eta_value", model_.eta_value, "");
         }
 
-        const bool miner_smoke = model_.progress_miner && show_training &&
-                                 training_state == TrainingState::Paused &&
+        const bool miner_smoke = model_.progress_miner && progress_bar_visible &&
+                                 progress_paused &&
                                  mining_scene_.pause_started !=
                                      std::chrono::steady_clock::time_point{};
         const int smoke_frame = miner_smoke
@@ -1393,8 +1555,8 @@ namespace lfs::vis::gui {
         setModelBool("miner_smoke_5", model_.miner_smoke_5, miner_smoke && smoke_frame == 4);
         setModelBool("miner_smoke_6", model_.miner_smoke_6, miner_smoke && smoke_frame == 5);
 
-        // Splat section (non-training)
-        bool show_splats = !show_training && content_type != SceneManager::ContentType::Empty;
+        // Splat section (non-progress)
+        bool show_splats = !show_progress && content_type != SceneManager::ContentType::Empty;
         size_t total_gaussians = 0;
         if (show_splats && sm) {
             total_gaussians = sm->getScene().getVisibleGaussianCount();
@@ -1479,10 +1641,18 @@ namespace lfs::vis::gui {
         setModelString("preview_reduced_text", model_.preview_reduced_text,
                        LOC("status_bar.preview_reduced"));
 
+        const bool gpu_pending = viewer && viewer->isPreparingStartupGpu();
         // Transient StatusOnly message (ErrorBus)
         const auto status_msg = status_message_.snapshot(now);
-        setModelBool("show_status_message", model_.show_status_message, status_msg.visible);
-        if (status_msg.visible) {
+        const bool show_gpu_preparation = gpu_preparation_indicator_.update(now, gpu_pending, status_msg.visible);
+        const bool show_status_message = status_msg.visible;
+        setModelBool("show_gpu_preparation", model_.show_gpu_preparation, show_gpu_preparation);
+        setModelBool("show_status_message", model_.show_status_message, show_status_message);
+        if (show_gpu_preparation) {
+            setModelString("status_message_text", model_.status_message_text,
+                           LOC(lichtfeld::Strings::StatusBar::GPU_PREPARATION));
+            setModelString("status_message_color", model_.status_message_color, colorToRml(p.info));
+        } else if (status_msg.visible) {
             setModelString("status_message_text", model_.status_message_text, status_msg.text);
             const ThemeColor& status_col = status_msg.level == ErrorNoticeLevel::Error     ? p.error
                                            : status_msg.level == ErrorNoticeLevel::Warning ? p.warning
@@ -1491,8 +1661,7 @@ namespace lfs::vis::gui {
                            colorToRmlAlpha(status_col, status_msg.alpha));
         }
 
-        // Right section: GPU memory
-        pollGpuMemoryQuery(now);
+        pollGpuMemoryQuery(now, viewer);
         const auto mem = cached_gpu_mem_;
         float pct = mem.total > 0 ? 100.0f * static_cast<float>(mem.total_used) /
                                         static_cast<float>(mem.total)
@@ -1547,23 +1716,32 @@ namespace lfs::vis::gui {
         setModelString("git_commit", model_.git_commit, GIT_COMMIT_HASH_SHORT);
 
         section_signature_ =
-            (model_.show_training ? uint32_t{1} << 0 : 0) |
+            (model_.show_progress ? uint32_t{1} << 0 : 0) |
             (model_.show_eval_metrics ? uint32_t{1} << 1 : 0) |
             (model_.show_splats ? uint32_t{1} << 2 : 0) |
             (model_.show_split ? uint32_t{1} << 3 : 0) |
             (model_.show_wasd ? uint32_t{1} << 4 : 0) |
             (model_.show_zoom ? uint32_t{1} << 5 : 0) |
-            (model_.preview_reduced ? uint32_t{1} << 10 : 0) |
             (model_.show_status_message ? uint32_t{1} << 6 : 0) |
-            (model_.show_gpu_model ? uint32_t{1} << 7 : 0);
+            (model_.show_gpu_model ? uint32_t{1} << 7 : 0) |
+            (model_.show_step_metric ? uint32_t{1} << 8 : 0) |
+            (model_.show_loss_metric ? uint32_t{1} << 9 : 0) |
+            (model_.preview_reduced ? uint32_t{1} << 10 : 0) |
+            (model_.show_gaussians_metric ? uint32_t{1} << 11 : 0) |
+            (model_.show_time_metric ? uint32_t{1} << 12 : 0) |
+            (model_.show_eta ? uint32_t{1} << 13 : 0) |
+            (model_.show_gpu_preparation ? uint32_t{1} << 14 : 0) |
+            (model_.show_training_preparation ? uint32_t{1} << 15 : 0);
 
-        // Freeze themed progress animations while training is paused.
-        const bool progress_animation_visible = (model_.progress_miner || model_.progress_tessle) && show_training &&
-                                                training_state == TrainingState::Running;
+        // Freeze themed progress animations while paused; keep live SLAM timers ticking while running.
+        const bool progress_animation_visible =
+            (model_.progress_miner || model_.progress_tessle) && progress_bar_visible &&
+            progress_running;
+        const bool slam_timer_active = show_slam_progress && slam_state.running && !slam_state.paused;
         model_animation_active_ = wasd_visible || zoom_visible || status_msg.visible ||
-                                  progress_animation_visible;
+                                  progress_animation_visible || slam_timer_active || show_gpu_preparation || training_preparation;
         animation_active_ = model_animation_active_ || rml_animation_active_;
-        next_refresh_at_ = now + (progress_animation_visible
+        next_refresh_at_ = now + (progress_animation_visible || slam_timer_active
                                       ? kBusyRefreshInterval
                                   : model_animation_active_ ? kAnimatedRefreshInterval
                                   : ctx.is_training         ? kBusyRefreshInterval

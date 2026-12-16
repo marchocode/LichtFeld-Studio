@@ -8,11 +8,13 @@ import math
 import os
 from _lfs_path_io import Path
 import tempfile
+from weakref import ref
 from time import monotonic, monotonic_ns
 
 import lichtfeld as lf
 
 from .panels import panel_class
+from .training_confirm import slam_project_blocked
 from .types import Panel
 
 __lfs_panel_classes__ = ["SlamPanel"]
@@ -25,19 +27,27 @@ def _tr(key, fallback):
 
 
 _instance = None
+_panel_ref = None
 _pending_video = ""
+_pending_videos = []
 _pending_auto_start = False
 _pending_output_path = ""
 _SCENE_PUBLISH_INTERVAL_S = 0.25
 _UI_POLL_INTERVAL_S = 0.033
 
 
-def open_video(path: str, auto_start: bool = False, output_path: str = ""):
-    """Open the tracking panel with a local capture selected."""
-    global _pending_video, _pending_auto_start, _pending_output_path
-    video = str(path)
+def open_video(path, auto_start: bool = False, output_path: str = ""):
+    """Open the tracking panel with a local capture or list of videos selected."""
+    global _pending_video, _pending_videos, _pending_auto_start, _pending_output_path
+    if isinstance(path, (list, tuple)):
+        videos = [str(p) for p in path if str(p).strip()]
+        video = videos[0] if videos else ""
+    else:
+        video = str(path)
+        videos = []
     out_dir = str(output_path) if output_path else ""
     _pending_video = video
+    _pending_videos = list(videos)
     _pending_auto_start = bool(auto_start)
     _pending_output_path = out_dir
     lf.ui.set_panel_enabled("lfs.slam", True)
@@ -46,9 +56,11 @@ def open_video(path: str, auto_start: bool = False, output_path: str = ""):
         activate("lfs.slam")
     if _instance is not None and not _instance._state.get("running", False):
         _pending_video = ""
+        _pending_videos = []
         _pending_auto_start = False
         _pending_output_path = ""
         _instance._video = video
+        _instance._videos = list(videos)
         _instance._calibration = ""
         _instance._error = ""
         _instance._auto_start_pending = bool(auto_start)
@@ -63,6 +75,14 @@ def start_tracking():
     if _instance is None:
         raise RuntimeError("Open the camera tracking panel first")
     _instance._start()
+
+
+def reset_project():
+    global _pending_video, _pending_auto_start, _pending_output_path
+    _pending_video, _pending_auto_start, _pending_output_path = "", False, ""
+    panel = _panel_ref() if _panel_ref else None
+    if panel is not None:
+        panel._reset_project()
 
 
 def stop_active_session():
@@ -239,24 +259,39 @@ def _world_point(point, transform):
     return data[0], -data[1], -data[2]
 
 
+def auto_slam_voxel_size(scene_scale_unit: float) -> float:
+    unit = max(0.08, float(scene_scale_unit))
+    return max(0.0004, min(0.0045, 0.0022 * unit))
+
+
 @panel_class("slam")
 class SlamPanel(Panel):
     def __init__(self):
-        global _instance, _pending_video, _pending_auto_start, _pending_output_path
+        global _instance, _panel_ref
         _instance = self
+        _panel_ref = ref(self)
+        self._handle = None
+        self._is_floating = False
+        self._initialize_capture()
+
+    def _initialize_capture(self):
+        global _pending_video, _pending_videos, _pending_auto_start, _pending_output_path
         self._session = lf.slam.Session()
         self._publisher = lf.slam.ScenePublisher()
+        self._published_root = None
+        self._last_project_blocked = None
         self._texture = None
         self._playback = lf.slam.RecordingPlayback()
         self._playback_textures = [None, None]
         self._playback_revision = -1
         self._playback_sources = ["", ""]
         self._preview_mode = False
-        self._handle = None
         self._video = _pending_video
+        self._videos = list(_pending_videos)
         self._auto_start_pending = _pending_auto_start
         self._cli_output_path = _pending_output_path
         _pending_video = ""
+        _pending_videos = []
         _pending_auto_start = False
         _pending_output_path = ""
         self._calibration = ""
@@ -268,6 +303,12 @@ class SlamPanel(Panel):
         self._metadata_future_key = None
         self._metadata_pending = None
         self._width = "1920"
+        self._target_fps = "30"
+        self._fs_sharp_only = True
+        self._fs_min_sharpness_pct = 80
+        self._fs_spatial = True
+        self._fs_max_overlap_pct = 70
+        self._fs_max_frames = 0
         self._tracking_budget_expanded = False
         self._feature_extract_width = "0"
         self._sift_octaves = "4"
@@ -282,7 +323,7 @@ class SlamPanel(Panel):
         self._live_dense_sample_interval = "0.5"
         self._learned_depth_refinement = True
         self._surface_policy = "balanced"
-        self._depth_tokens = lf.slam.MOGE_PRODUCTION_TOKENS
+        self._depth_tokens = lf.slam.DEPTH_PRODUCTION_TOKENS
         self._maximum_frames = 0
         self._viewport_mode = "chase"
         self._color_mode = "live_rgb"
@@ -307,6 +348,7 @@ class SlamPanel(Panel):
         self._viewport_last_time = None
         self._commanded_camera = None
         self._applied_voxel_unit = None
+        self._last_auto_voxel_size = None
         self._orbit_started = monotonic()
         self._bounds_executor = None
         self._bounds_future = None
@@ -321,7 +363,6 @@ class SlamPanel(Panel):
         self._export_dataset_dir = None
         self._settings_expanded = False
         self._visuals_expanded = False
-        self._is_floating = False
         self._state = {}
         self._published = {}
         self._revision = -1
@@ -442,6 +483,15 @@ class SlamPanel(Panel):
                 lambda value, key=vis_key: self._set_visual_option(key, bool(value)),
             )
         model.bind("processing_width", lambda: self._width, lambda value: setattr(self, "_width", str(value)))
+        model.bind("target_fps", lambda: self._target_fps, self._set_target_fps)
+        model.bind("fs_sharp_only", lambda: self._fs_sharp_only, lambda value: setattr(self, "_fs_sharp_only", bool(value)))
+        model.bind("fs_min_sharpness_pct", lambda: self._fs_min_sharpness_pct,
+                   lambda value: setattr(self, "_fs_min_sharpness_pct", max(0, min(100, int(value)))))
+        model.bind("fs_spatial", lambda: self._fs_spatial, lambda value: setattr(self, "_fs_spatial", bool(value)))
+        model.bind("fs_max_overlap_pct", lambda: self._fs_max_overlap_pct,
+                   lambda value: setattr(self, "_fs_max_overlap_pct", max(20, min(100, int(value)))))
+        model.bind("fs_max_frames", lambda: self._fs_max_frames,
+                   lambda value: setattr(self, "_fs_max_frames", max(0, min(2000, int(value)))))
         model.bind_func("tracking_budget_expanded", lambda: self._tracking_budget_expanded)
         model.bind(
             "feature_extract_width",
@@ -518,6 +568,31 @@ class SlamPanel(Panel):
 
     def on_unmount(self, doc):
         global _instance
+        self._handle = None
+        self._release_capture()
+        self._publisher.publish(self._session)
+        for name in ("slam-preview", "slam-preview-right"):
+            preview = doc.get_element_by_id(name)
+            if preview:
+                preview.remove_property("decorator")
+        if _instance is self:
+            _instance = None
+        if any(self._viewport_overlay_flags):
+            self._viewport_overlay_flags = (False, False)
+            _sync_viewport_overlay()
+
+    def _reset_project(self):
+        export = self._export_future
+        self._release_capture()
+        self._initialize_capture()
+        # An export already writing files must finish before another can start.
+        # Its destination belongs to the old project and must not be loaded.
+        self._export_future = export
+        self._clear_preview_decorators = True
+        self._dirty()
+        _sync_viewport_overlay()
+
+    def _release_capture(self):
         self._request_session_stop()
         if self._stop_executor:
             self._stop_executor.shutdown(wait=False)
@@ -532,11 +607,6 @@ class SlamPanel(Panel):
             self._bounds_executor = None
         self._bounds_future = None
         self._playback.close()
-        self._publisher.publish(self._session)
-        for name in ("slam-preview", "slam-preview-right"):
-            preview = doc.get_element_by_id(name)
-            if preview:
-                preview.remove_property("decorator")
         if self._texture:
             self._texture.destroy()
             self._texture = None
@@ -546,18 +616,13 @@ class SlamPanel(Panel):
                 self._playback_textures[index] = None
         self._source = ""
         self._playback_sources = ["", ""]
-        self._handle = None
         self._metadata_pending = None
         if self._metadata_executor:
             self._metadata_executor.shutdown(wait=False, cancel_futures=True)
             self._metadata_executor = None
-        if _instance is self:
-            _instance = None
-        if any(self._viewport_overlay_flags):
-            self._viewport_overlay_flags = (False, False)
-            _sync_viewport_overlay()
 
     def on_update(self, doc):
+        project_changed = self._refresh_project_availability()
         self._poll_export_3dgs()
         if self._clear_preview_decorators:
             for name in ("slam-preview", "slam-preview-right"):
@@ -649,6 +714,8 @@ class SlamPanel(Panel):
                 self._apply_render_settings()
             if state is not None or created or publish_dense:
                 self._published = self._publisher.render_cache_stats()
+                if published and self._published.get("root_uuid"):
+                    self._published_root = (self._publisher.name, self._published["root_uuid"])
         except Exception as error:
             self._error = str(error)
             self._request_session_stop()
@@ -657,7 +724,7 @@ class SlamPanel(Panel):
             if startup_busy:
                 self._dirty()
                 lf.ui.request_redraw_after(0.25)
-            return self._update_viewport(published) or metadata_changed or visuals_active or startup_busy
+            return self._update_viewport(published) or metadata_changed or visuals_active or startup_busy or project_changed
         if image is not None:
             if self._texture is None:
                 self._texture = lf.ui.DynamicTexture()
@@ -753,9 +820,14 @@ class SlamPanel(Panel):
         if settings is None:
             return False
         if scene_scale_unit is not None and hasattr(settings, "voxel_size"):
-            unit = max(0.25, float(scene_scale_unit))
+            unit = max(0.08, float(scene_scale_unit))
             if self._applied_voxel_unit is None or abs(unit - self._applied_voxel_unit) > 0.15 * self._applied_voxel_unit:
-                settings.voxel_size = max(0.0038, min(0.016, 0.0135 * unit))
+                cur_voxel = float(getattr(settings, "voxel_size", 0.0))
+                last_auto = getattr(self, "_last_auto_voxel_size", None)
+                if last_auto is None or abs(cur_voxel - last_auto) <= 1e-5:
+                    auto_voxel = auto_slam_voxel_size(unit)
+                    settings.voxel_size = auto_voxel
+                    self._last_auto_voxel_size = auto_voxel
                 self._applied_voxel_unit = unit
         if self._render_settings_mode == mode:
             return False
@@ -771,7 +843,8 @@ class SlamPanel(Panel):
         if hasattr(settings, "grid_opacity"):
             settings.grid_opacity = 0.20
         if hasattr(settings, "voxel_size") and self._applied_voxel_unit is None:
-            settings.voxel_size = 0.0048
+            settings.voxel_size = 0.0015
+            self._last_auto_voxel_size = 0.0015
         if mode != "free":
             if hasattr(settings, "orthographic"):
                 settings.orthographic = False
@@ -909,7 +982,8 @@ class SlamPanel(Panel):
             return
         unavailable = self._tracking_unavailable_reason()
         if unavailable:
-            self._error = unavailable
+            if unavailable != lf.ui.tr("capture.err_slam_project_open"):
+                self._error = unavailable
             self._dirty()
             return
         self._error = ""
@@ -928,6 +1002,7 @@ class SlamPanel(Panel):
             self._last_terminal_publish_revision = -1
             self._render_settings_mode = None
             self._applied_voxel_unit = None
+            self._last_auto_voxel_size = None
             self._viewport_eye = None
             self._viewport_target = None
             self._chase_smooth_center = None
@@ -940,11 +1015,15 @@ class SlamPanel(Panel):
             self._cloud_bounds = None
             calibration = self._calibration or (self._metadata or {}).get("rig_calibration_path", "")
             tracking_only = self._no_dense
+            try:
+                target_fps = max(1.0, min(60.0, float(self._target_fps)))
+            except (TypeError, ValueError):
+                target_fps = 30.0
             self._session.start(
                 self._video,
                 calibration,
                 int(self._width),
-                30.0,
+                target_fps,
                 True,
                 self._use_orientation,
                 not tracking_only,
@@ -959,6 +1038,7 @@ class SlamPanel(Panel):
                 maximum_frames=self._maximum_frames,
                 save_camera_images=self._save_camera_images,
                 feature_extract_width=int(self._feature_extract_width),
+                videos=list(self._videos),
                 sift_octaves=int(self._sift_octaves),
                 sift_filter_max_extrema=int(self._sift_filter_max_extrema),
                 sift_pipeline_overlap=self._sift_pipeline_overlap,
@@ -1068,7 +1148,20 @@ class SlamPanel(Panel):
             self._error = str(error)
         self._dirty()
 
+    def _project_blocks_tracking(self):
+        return not self._state.get("running") and slam_project_blocked(publisher_root=self._published_root)
+
+    def _refresh_project_availability(self):
+        blocked = self._project_blocks_tracking()
+        if blocked == self._last_project_blocked:
+            return False
+        self._last_project_blocked = blocked
+        self._dirty()
+        return True
+
     def _tracking_unavailable_reason(self):
+        if self._project_blocks_tracking():
+            return lf.ui.tr("capture.err_slam_project_open")
         if not self._video:
             return "Choose a video to start tracking."
         if self._metadata_future is not None or self._metadata_pending is not None:
@@ -1245,8 +1338,26 @@ class SlamPanel(Panel):
         self._export_dataset_dir = dataset_dir
         if self._export_executor is None:
             self._export_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="slam-export")
-        self._export_future = self._export_executor.submit(self._session.export_colmap, str(dataset_dir))
+        frame_sel = {
+            "enabled": bool(self._fs_sharp_only or self._fs_spatial or self._fs_max_frames > 0),
+            "sharp_only": bool(self._fs_sharp_only),
+            "min_sharpness_ratio": float(self._fs_min_sharpness_pct) / 100.0,
+            "spatial_select": bool(self._fs_spatial),
+            "max_overlap_pct": float(self._fs_max_overlap_pct),
+            "target_max_frames": int(max(0, self._fs_max_frames)),
+        }
+        self._export_future = self._export_executor.submit(
+            self._session.export_colmap, str(dataset_dir), 4000000, frame_sel
+        )
         self._export_future.add_done_callback(lambda _: lf.ui.request_redraw())
+        self._dirty()
+
+    def _set_target_fps(self, value):
+        try:
+            fps = max(1, min(60, int(round(float(value)))))
+            self._target_fps = str(fps)
+        except (TypeError, ValueError):
+            self._target_fps = "30"
         self._dirty()
 
     def _poll_export_3dgs(self):
@@ -1268,42 +1379,54 @@ class SlamPanel(Panel):
                 params = lf.optimization_params()
                 if params and params.has_params():
                     has_masks = (dataset_dir / "masks").is_dir() and any((dataset_dir / "masks").iterdir())
-                    needs_undistort = (
-                        bool(self._state.get("fisheye", False))
-                        or self._state.get("lens_count", 1) == 2
-                    )
                     params.mask_mode = lf.MaskMode.IGNORE if has_masks else lf.MaskMode.NONE
                     params.gut = False
-                    params.undistort = needs_undistort
+                    params.undistort = True
                     params.pose_opt = True
-                    params.bg_mode = lf.BackgroundMode.SKYBOX
+                    params.bg_mode = lf.BackgroundMode.SOLID_COLOR
                 lf.load_file(
                     str(dataset_dir),
                     is_dataset=True,
                     min_track_length=0,
                     discard_changes=True,
+                    preserve_view=True,
                 )
         except Exception as error:
+            if dataset_dir is None:
+                lf.log.error(f"Camera Tracking export from the previous project failed: {error}")
+                self._dirty()
+                return
             self._error = str(error)
         self._dirty()
 
     def _choose_video(self):
-        picker = getattr(lf.ui, "open_slam_capture_file_dialog", lf.ui.open_video_file_dialog)
-        path = picker()
-        if path:
+        multi = getattr(lf.ui, "open_slam_capture_files_dialog", None)
+        if callable(multi):
+            picked = [str(p) for p in (multi() or []) if str(p).strip()]
+            if not picked:
+                return
+            self._video = picked[0]
+            self._videos = picked if len(picked) > 1 else []
+        else:
+            picker = getattr(lf.ui, "open_slam_capture_file_dialog", lf.ui.open_video_file_dialog)
+            path = picker()
+            if not path:
+                return
             self._video = path
-            self._calibration = ""
-            self._error = ""
-            self._auto_start_pending = False
-            self._cli_output_path = ""
-            self._request_metadata()
-            self._start_preview(autoplay=False)
-            self._dirty()
+            self._videos = []
+        self._calibration = ""
+        self._error = ""
+        self._auto_start_pending = False
+        self._cli_output_path = ""
+        self._request_metadata()
+        self._start_preview(autoplay=False)
+        self._dirty()
 
     def _choose_folder(self):
         path = lf.ui.open_folder_dialog()
         if path:
             self._video = path
+            self._videos = []
             self._calibration = ""
             self._error = ""
             self._auto_start_pending = False
@@ -1331,23 +1454,28 @@ class SlamPanel(Panel):
             self._vendor = value
             self._request_metadata()
 
+    def _metadata_key(self):
+        target = tuple(self._videos) if len(self._videos) > 1 else self._video
+        return (target, self._vendor) if self._video else None
+
     def _request_metadata(self):
         self._metadata = None
         self._metadata_error = ""
-        self._metadata_pending = (self._video, self._vendor) if self._video else None
+        self._metadata_pending = self._metadata_key()
         self._dirty()
 
     def _poll_metadata(self):
         changed = False
         auto_start_ready = False
+        current_key = self._metadata_key()
         if self._metadata_future is not None and self._metadata_future.done():
             try:
                 report = self._metadata_future.result()
-                if self._metadata_future_key == (self._video, self._vendor) and self._metadata_pending is None:
+                if self._metadata_future_key == current_key and self._metadata_pending is None:
                     self._metadata = report
                     auto_start_ready = self._auto_start_pending
             except Exception as error:
-                if self._metadata_future_key == (self._video, self._vendor) and self._metadata_pending is None:
+                if self._metadata_future_key == current_key and self._metadata_pending is None:
                     self._metadata_error = str(error)
                     self._auto_start_pending = False
             self._metadata_future = None
@@ -1357,16 +1485,14 @@ class SlamPanel(Panel):
                 self._metadata_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="camera-metadata")
             self._metadata_future_key = self._metadata_pending
             self._metadata_pending = None
-            self._metadata_future = self._metadata_executor.submit(lf.slam.inspect_recording, *self._metadata_future_key)
+            target, vendor = self._metadata_future_key
+            arg = list(target) if isinstance(target, tuple) else target
+            self._metadata_future = self._metadata_executor.submit(lf.slam.inspect_recording, arg, vendor)
             self._metadata_future.add_done_callback(lambda _: lf.ui.request_redraw())
             changed = True
         if auto_start_ready and self._auto_start_pending and not self._state.get("running", False):
             self._auto_start_pending = False
-            reason = self._tracking_unavailable_reason()
-            if not reason:
-                self._start()
-            else:
-                self._error = reason
+            self._start()
             changed = True
         if changed:
             self._dirty()

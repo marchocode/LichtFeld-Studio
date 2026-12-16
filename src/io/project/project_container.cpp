@@ -2761,7 +2761,9 @@ namespace lfs::io::project {
                                CLEAN_PROOF_REUSE,
                                CHUNK_BYTESHUFFLE_ZSTD_V1,
                                ENCODED_SCENE_ASSETS,
-                               COLLISION_VOLUMES_V1, USER_SHADERS_V1, CAMERA_MASK_ASSETS_V1}) {
+                               COLLISION_VOLUMES_V1, USER_SHADERS_V1, CAMERA_MASK_ASSETS_V1, TEMPORAL_SPLATS_V1,
+                               TEMPORAL_CAPTURE_V1, TEMPORAL_PLAYBACK_TIMELINE_V1, TEMPORAL_AXIAL_QUARTIC_V1,
+                               TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1}) {
             result.set(bit);
         }
         return result;

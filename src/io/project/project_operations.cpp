@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "io/project_operations.hpp"
+#include "core/file_extensions.hpp"
 #include "core/native_fs.hpp"
 
 #include "core/image_io.hpp"
@@ -13,6 +14,7 @@
 #include "crc32c.hpp"
 #ifndef LFS_FORMAT_TEST_TARGET
 #include "geometry/bounding_box.hpp"
+#include "io/formats/ply.hpp"
 #endif
 #include "io/atomic_output.hpp"
 #include "io/embedded_dataset.hpp"
@@ -729,7 +731,8 @@ namespace lfs::io::project {
 
         lfs::Result<std::shared_ptr<lfs::core::SplatData>> load_export_payload(
             const ProjectDocument& document, const SceneNodeRecord& node,
-            const PayloadBinding& binding, const ProjectOperationCancel& cancel) {
+            const PayloadBinding& binding, const ProjectOperationCancel& cancel,
+            TemporalSplatPlayback* playback = nullptr) {
             if (cancel && cancel()) {
                 return fail<std::shared_ptr<lfs::core::SplatData>>(
                     lfs::ErrorCode::Cancelled, {}, "Project export was canceled.",
@@ -747,9 +750,16 @@ namespace lfs::io::project {
                 if (!bytes) {
                     return std::move(bytes).error();
                 }
-                auto payload = SplatChapterPayload::from_lfsp(std::move(*bytes));
+                auto payload = SplatChapterPayload::from_lfsp(std::move(*bytes), &document.source_reader()->commit());
                 if (!payload) {
                     return std::move(payload).error();
+                }
+                if (playback && payload->is_temporal()) {
+                    auto hydrated = payload->hydrate_temporal();
+                    if (!hydrated)
+                        return std::move(hydrated).error();
+                    *playback = std::move(hydrated->playback);
+                    return std::shared_ptr<lfs::core::SplatData>(std::move(hydrated->canonical));
                 }
                 auto data = payload->hydrate();
                 if (!data) {
@@ -765,9 +775,11 @@ namespace lfs::io::project {
                         binding.instance_uuid.to_string(), "export.payload");
                 }
                 std::shared_ptr<lfs::core::SplatData> result;
+                std::optional<core::TemporalSplatTimeRange> capture_range;
                 auto loaded = payload->visit_materialized(
                     [&](std::istream& stream, const std::uint64_t bytes) -> lfs::Result<void> {
-                        auto data = lfs::core::load_checkpoint_splat_data(stream, bytes);
+                        auto data = lfs::core::load_checkpoint_splat_data(stream, bytes, {}, core::CheckpointModelUse::StaticAsset,
+                                                                          playback ? &playback->rows : nullptr, &capture_range);
                         if (!data) {
                             return fail<void>(
                                 lfs::ErrorCode::DataLoss, {},
@@ -779,6 +791,13 @@ namespace lfs::io::project {
                     });
                 if (!loaded) {
                     return std::move(loaded).error();
+                }
+                if (playback && (capture_range || !playback->rows.empty())) {
+                    auto range = document.checkpoint_capture_range(capture_range);
+                    if (!range)
+                        return std::move(range).error();
+                    playback->first_seconds = range->first_seconds;
+                    playback->last_seconds = range->last_seconds;
                 }
                 return result;
             }
@@ -837,7 +856,7 @@ namespace lfs::io::project {
         }
 
         lfs::Result<ExportSceneData> load_export_scene(
-            const std::filesystem::path& path, const ProjectOperationCancel& cancel) {
+            const std::filesystem::path& path, const ProjectOperationCancel& cancel, TemporalSplatPlayback* playback) {
             auto document = ProjectDocument::open(path, {.defer_geometry_payloads = true});
             if (!document) {
                 return std::move(document).error();
@@ -881,8 +900,8 @@ namespace lfs::io::project {
                 if (!visible) {
                     continue;
                 }
-                auto data = load_export_payload(
-                    *document, record, *record.payload, cancel);
+                TemporalSplatPlayback motion;
+                auto data = load_export_payload(*document, record, *record.payload, cancel, playback ? &motion : nullptr);
                 if (!data) {
                     return std::move(data).error();
                 }
@@ -911,6 +930,11 @@ namespace lfs::io::project {
                 }
                 // Same per-source contract as the GUI export: the merged model
                 // can no longer identify each source's leading infill rows.
+                if (playback && (!playback->rows.empty() ||
+                                 (!motion.rows.empty() && (!result.splats.empty() ||
+                                                           core::noise_infill_rows(**data) || (*data)->lod_tree))))
+                    return fail<ExportSceneData>(lfs::ErrorCode::Unsupported, path, "Temporal export requires one splat model without LOD or noise infill.",
+                                                 record.name, "export.scene_graph");
                 if (auto kept = lfs::core::without_noise_infill(**data)) {
                     if (kept->size() == 0) {
                         continue;
@@ -925,6 +949,9 @@ namespace lfs::io::project {
                                                             : volume.crop_polygon->enabled;
                     if (!enabled)
                         continue;
+                    if (!motion.rows.empty())
+                        return fail<ExportSceneData>(lfs::ErrorCode::Unsupported, path, "Temporal export does not support active crops.",
+                                                     record.name, "export.scene_graph");
                     // Direct-child volumes are expressed in the owner's local
                     // space. Payload geometry was validated by the chapter reader.
                     const auto to_crop = glm::inverse(glm::make_mat4(volume.local_transform.data()));
@@ -954,6 +981,8 @@ namespace lfs::io::project {
                 }
                 if ((*data)->visible_count() == 0)
                     continue;
+                if (!motion.rows.empty())
+                    *playback = std::move(motion);
                 result.owners.push_back(*data);
                 result.splats.emplace_back(result.owners.back().get(), world);
             }
@@ -2130,10 +2159,12 @@ namespace lfs::io::project {
                 auto node = document->scene_graph().find(**training);
                 if (!node)
                     return std::move(node).error();
-                auto model = load_export_payload(*document, **node, *(*node)->payload, cancel);
+                TemporalSplatPlayback playback;
+                auto model = load_export_payload(*document, **node, *(*node)->payload, cancel, &playback);
                 if (!model)
                     return std::move(model).error();
-                auto splat = SplatChapterPayload::capture(**model, SplatSourceKind::Generated, false);
+                auto splat = playback.rows.empty() ? SplatChapterPayload::capture(**model, SplatSourceKind::Generated, false)
+                                                   : SplatChapterPayload::capture_temporal(**model, playback);
                 if (!splat)
                     return std::move(splat).error();
                 auto fingerprint = fingerprint_path(path);
@@ -2397,6 +2428,8 @@ namespace lfs::io::project {
                              const std::filesystem::path& explicit_dataset_path,
                              ProjectOperationProgress progress,
                              ProjectOperationCancel cancel) {
+        if (auto supported = document.validate_dataset_embedding(); !supported)
+            return std::move(supported).error();
         auto dataset_uuid = document.project().dataset_reference();
         if (!dataset_uuid) {
             return std::move(dataset_uuid).error();
@@ -2795,7 +2828,7 @@ namespace lfs::io::project {
 
 #ifdef LFS_FORMAT_TEST_TARGET
     lfs::Result<ProjectSplatScene>
-    load_project_splats(const std::filesystem::path& path, bool, ProjectOperationCancel) {
+    load_project_splats(const std::filesystem::path& path, bool, ProjectOperationCancel, ProjectSplatMotion) {
         return fail<ProjectSplatScene>(
             lfs::ErrorCode::Unsupported, path,
             "Project export is unavailable in the CPU format-test composition.",
@@ -2816,13 +2849,82 @@ namespace lfs::io::project {
             "export.composition");
     }
 #else
+    lfs::Result<void> create_splat_project(const std::filesystem::path& source,
+                                           const std::filesystem::path& destination, bool replace_existing, bool include_provenance) {
+        if (!include_provenance)
+            return fail<void>(lfs::ErrorCode::InvalidArgument, destination,
+                              "Project creation requires source provenance; --no-provenance cannot be used with .licht output.",
+                              "SPLT provenance includes the original locator and fingerprint", "SPLT");
+        std::error_code ec;
+        const auto absolute = core::native_fs::canonical(source, ec);
+        if (ec)
+            return fail<void>(lfs::ErrorCode::InvalidArgument, source, "Cannot resolve PLY source.", ec.message(), "SPLT");
+        auto fingerprint = fingerprint_path(absolute);
+        if (!fingerprint)
+            return lfs::Status::failure(std::move(fingerprint).error());
+        const bool asog = core::has_extension(source, ".asog");
+        const bool interchange = asog || core::has_extension(source, ".trigsbin");
+        auto payload = [&]() -> lfs::Result<SplatChapterPayload> {
+            if (interchange) {
+                auto loaded = Loader::create()->load(absolute, {.full_detail = true});
+                if (!loaded)
+                    return to_lfs_error(loaded.error(), LFS_SOURCE_SITE_CURRENT());
+                const auto* model = std::get_if<std::shared_ptr<core::SplatData>>(&loaded->data);
+                if (!model || !*model)
+                    return fail<SplatChapterPayload>(lfs::ErrorCode::DataLoss, source, "Expected an animated splat.", "SPLT", "SPLT");
+                return SplatChapterPayload::capture(**model, SplatSourceKind::Generated, false);
+            }
+            TemporalSplatPlayback playback;
+            auto loaded = io::load_ply(absolute, {}, &playback);
+            if (!loaded)
+                return std::move(loaded).error();
+            return playback.rows.empty()
+                       ? SplatChapterPayload::capture(loaded->value, SplatSourceKind::Generated, false)
+                       : SplatChapterPayload::capture_temporal(loaded->value, playback);
+        }();
+        if (!payload)
+            return lfs::Status::failure(std::move(payload).error());
+        auto document = ProjectDocument::create(core::generate_uuid_v4());
+        if (!document)
+            return lfs::Status::failure(std::move(document).error());
+        const auto id = core::generate_uuid_v4();
+        if (auto added = document->edit_scene_graph().upsert_node({.uuid = id, .type = "splat", .name = core::path_to_utf8(source.stem()), .training_enabled = false, .payload = PayloadBinding{"SPLT", id, std::nullopt, "generated"}}); !added)
+            return lfs::Status::failure(std::move(added).error());
+        if (auto embedded = document->edit_project().upsert_embed_decision({.uuid = core::generate_uuid_v4(), .node_uuid = id, .payload_fourcc = "SPLT", .decision = "embedded", .reason = asog ? "Imported Animated SOG" : interchange ? "Imported TRiGS"
+                                                                                                                                                                                                                                        : "Imported PLY"});
+            !embedded)
+            return lfs::Status::failure(std::move(embedded).error());
+        if (auto provenance = document->edit_project().upsert_embedded_payload_provenance({.uuid = core::generate_uuid_v4(), .node_uuid = id, .fourcc = "SPLT", .import_locator = {.preferred = core::path_to_utf8(absolute), .base = LocatorBase::Absolute}, .import_fingerprint = *fingerprint, .content_xxh3_128 = xxh3_128(payload->bytes())}); !provenance)
+            return lfs::Status::failure(std::move(provenance).error());
+        if (auto set = document->set_splat(id, std::move(*payload)); !set)
+            return lfs::Status::failure(std::move(set).error());
+        if (auto saved = document->save(destination, {.allow_existing_destination_replacement = replace_existing}); !saved)
+            return lfs::Status::failure(std::move(saved).error());
+        return {};
+    }
+
     lfs::Result<ProjectSplatScene>
     load_project_splats(const std::filesystem::path& path,
                         const bool keep_lod_tree,
-                        ProjectOperationCancel cancel) {
-        auto scene = load_export_scene(path, cancel);
-        if (!scene) {
+                        ProjectOperationCancel cancel, const ProjectSplatMotion policy) {
+        TemporalSplatPlayback motion;
+        auto scene = load_export_scene(path, cancel, policy == ProjectSplatMotion::Preserve ? &motion : nullptr);
+        if (!scene)
             return std::move(scene).error();
+        if (!motion.rows.empty()) {
+            auto& model = *scene->owners.front();
+            model.playback_timeline = std::move(motion.timeline);
+            model.temporal_time_range = core::TemporalSplatTimeRange{motion.first_seconds, motion.last_seconds};
+            model.temporal_rows = std::make_shared<const std::vector<TemporalSplatRow>>(std::move(motion.rows));
+            const auto& world = scene->splats.front().second;
+            if (world != glm::mat4{1.0f}) {
+                try {
+                    core::transform(model, world);
+                } catch (const std::invalid_argument& error) {
+                    return fail<ProjectSplatScene>(lfs::ErrorCode::Unsupported, path, error.what(), "temporal transform", "export.scene_graph");
+                }
+            }
+            return ProjectSplatScene{.splats = std::move(scene->owners.front()), .node_count = 1};
         }
         // The loaded sources are private to this call, so a lone untransformed
         // source can be borrowed instead of copied. Other LOD sources must be
@@ -2885,7 +2987,7 @@ namespace lfs::io::project {
         if (progress) {
             progress(0.05F, "Loading visible splats");
         }
-        auto scene = load_project_splats(path, false, cancel);
+        auto scene = load_project_splats(path, false, cancel, format == ProjectExportFormat::Ply ? ProjectSplatMotion::Preserve : ProjectSplatMotion::Reject);
         if (!scene) {
             return std::move(scene).error();
         }

@@ -4,11 +4,18 @@
 
 #include "parameter_manager.hpp"
 #include "core/logger.hpp"
+#include "core/optimization_properties.hpp"
+#include "core/optimization_step_schedule.hpp"
+#include "core/scene.hpp"
 #include "io/project_chapters.hpp"
+#include "training/training_setup.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <limits>
+#include <unordered_set>
 
 namespace lfs::vis {
 
@@ -43,6 +50,41 @@ namespace lfs::vis {
             p.image_count_scaler = new_scaler;
             p.steps_scaler = steps_scaler;
             return changed || rescale;
+        }
+
+        using core::param::OptimizationParameters;
+
+        OptimizationParameters temporal_schedule(const OptimizationParameters& source, const size_t target) {
+            if (source.iterations == target)
+                return source;
+            auto scaled = source.scaled_to_iterations(target);
+            const float user_scaler = source.steps_scaler > 0.f ? source.steps_scaler / source.image_count_scaler : 1.f;
+            scaled.image_count_scaler = scaled.steps_scaler / user_scaler;
+            return scaled;
+        }
+
+        OptimizationParameters scale_temporal_preset(const OptimizationParameters& current,
+                                                     const nlohmann::json& source_fields,
+                                                     const size_t target) {
+            auto source = current;
+            restore_step_schedule(source, source_fields);
+            auto next = temporal_schedule(source, target);
+            // Detect edits relative to the schedule Auto presented at this budget.
+            // Recompute untouched fields from the original to avoid repeated rounding.
+            const auto previous = temporal_schedule(source, current.iterations);
+            std::optional<OptimizationParameters> edited;
+            const auto keep_edit = [&](auto member) {
+                if (current.*member != previous.*member) {
+                    if (!edited)
+                        edited = temporal_schedule(current, target);
+                    next.*member = (*edited).*member;
+                }
+            };
+            for (const auto& field : core::param::step_counts)
+                keep_edit(field.member);
+            for (const auto& field : core::param::step_lists)
+                keep_edit(field.member);
+            return next;
         }
     } // namespace
 
@@ -91,6 +133,7 @@ namespace lfs::vis {
                 mrnf_current_references_,
             .igs_current_references =
                 igs_current_references_,
+            .temporal_auto = temporal_auto_,
             .dataset = dataset_config_,
         };
     }
@@ -117,6 +160,12 @@ namespace lfs::vis {
                     lfs::ErrorCode::InvalidArgument,
                     "Pending project parameters are invalid: " + error));
             }
+        }
+        for (size_t i = 0; i < snapshot.temporal_auto.size(); ++i) {
+            const auto& source = snapshot.temporal_auto[i].source;
+            const auto role = io::project::temporal_auto_roles[i];
+            if (source && !core::param::valid_temporal_step_source(role, *source))
+                return lfs::Status::failure(parameter_project_error(lfs::ErrorCode::InvalidArgument, std::format("Invalid temporal source schedule for {}", role)));
         }
         const bool role_mismatch =
             snapshot.mcmc_session.strategy !=
@@ -168,6 +217,8 @@ namespace lfs::vis {
             snapshot.mrnf_current_references;
         igs_current_references_ =
             snapshot.igs_current_references;
+        temporal_auto_ = snapshot.temporal_auto;
+        temporal_auto_dataset_.clear();
         dataset_config_ = snapshot.dataset;
         loaded_ = true;
         dirty_.store(false, std::memory_order_release);
@@ -220,6 +271,12 @@ namespace lfs::vis {
 
     void ParameterManager::resetToDefaults(const std::string_view strategy) {
         std::lock_guard lock(params_mutex_);
+        if (strategy.empty()) {
+            temporal_auto_ = {};
+        } else {
+            if (core::param::is_valid_strategy_name(strategy))
+                temporal_auto_[temporalRoleIndex(strategy)] = {};
+        }
         if (strategy.empty() || strategy == "mcmc") {
             mcmc_current_ = mcmc_session_;
             mcmc_current_references_ =
@@ -237,6 +294,19 @@ namespace lfs::vis {
         }
     }
 
+    void ParameterManager::restoreActiveParamsIfUnchanged(const std::uint64_t serial, const lfs::core::param::OptimizationParameters& accepted) {
+        std::lock_guard lock(params_mutex_);
+        if (dirtySerial() != serial)
+            return;
+        setActiveStrategy(accepted.strategy);
+        auto& current = getActiveParams();
+        auto restored = accepted;
+        for (const auto& property : core::param::temporal_calibration_properties())
+            restored.*property.field = current.*property.field;
+        current = std::move(restored);
+        markDirty();
+    }
+
     void ParameterManager::clearSession() {
         if (const auto result = ensureLoaded(); !result) {
             LOG_ERROR("Failed to load params: {}", result.error());
@@ -244,6 +314,8 @@ namespace lfs::vis {
         }
 
         std::lock_guard lock(params_mutex_);
+        temporal_auto_ = {};
+        temporal_auto_dataset_.clear();
         cli_step_locked_strategy_.reset();
         active_strategy_ = std::string(lfs::core::param::kStrategyMRNF);
         mcmc_session_ = lfs::core::param::OptimizationParameters::mcmc_defaults();
@@ -301,6 +373,7 @@ namespace lfs::vis {
             current_references =
                 &igs_current_references_;
         }
+        temporal_auto_[temporalRoleIndex(active_strategy_)] = {};
         *session = opt;
         *current = opt;
         *session_references = {};
@@ -317,6 +390,8 @@ namespace lfs::vis {
             dataset_config_.images = ds.images;
         if (ds.test_every > 0)
             dataset_config_.test_every = ds.test_every;
+        if (ds.dataloader_seed >= 0)
+            dataset_config_.dataloader_seed = ds.dataloader_seed;
         dataset_config_.loading_params = ds.loading_params;
         dataset_config_.timelapse_images = ds.timelapse_images;
         dataset_config_.timelapse_every = ds.timelapse_every;
@@ -335,6 +410,7 @@ namespace lfs::vis {
         if (!params.strategy.empty()) {
             setActiveStrategy(params.strategy);
         }
+        temporal_auto_[temporalRoleIndex(active_strategy_)] = {};
         if (active_strategy_ == "mcmc") {
             mcmc_session_ = params;
             mcmc_current_ = params;
@@ -354,8 +430,9 @@ namespace lfs::vis {
         LOG_INFO("Imported params: strategy={}, iter={}, sh={}", params.strategy, params.iterations, params.sh_degree);
     }
 
-    std::expected<void, lfs::Error> ParameterManager::importConfigFile(const std::filesystem::path& path, const bool import_dataset) {
-        const auto defaults = createForDataset(dataset_config_.data_path, dataset_config_.output_path);
+    std::expected<void, lfs::Error> ParameterManager::importConfigFile(const std::filesystem::path& path, const bool import_dataset, const bool temporal_training) {
+        auto defaults = createForDataset(dataset_config_.data_path, dataset_config_.output_path);
+        defaults.temporal_training = temporal_training;
         auto candidate = lfs::core::param::read_training_parameters_from_json(path, defaults);
         if (!candidate)
             return std::unexpected(candidate.error());
@@ -369,6 +446,10 @@ namespace lfs::vis {
         candidate->optimization.apply_step_scaling();
         if (const auto error = candidate->optimization.validate(); !error.empty())
             return std::unexpected(parameter_project_error(lfs::ErrorCode::InvalidArgument, "Scaled config: " + error));
+        if (temporal_training) {
+            if (const auto error = candidate->validate_temporal_options(); !error.empty())
+                return std::unexpected(parameter_project_error(lfs::ErrorCode::InvalidArgument, error));
+        }
         importTrainingParams(*candidate);
         markDirty();
         return {};
@@ -386,19 +467,28 @@ namespace lfs::vis {
             setActiveStrategy(params.optimization.strategy);
         }
 
+        temporal_auto_[temporalRoleIndex(active_strategy_)] = {};
+        const auto assign = [&](auto& slot) {
+            auto opt = params.optimization;
+            if (params.temporal_training) {
+                for (const auto& property : core::param::temporal_calibration_properties())
+                    opt.*property.field = slot.*property.field;
+            }
+            slot = std::move(opt);
+        };
         if (active_strategy_ == "mcmc") {
-            mcmc_session_ = params.optimization;
-            mcmc_current_ = params.optimization;
+            assign(mcmc_session_);
+            assign(mcmc_current_);
             mcmc_session_references_ = {};
             mcmc_current_references_ = {};
         } else if (lfs::core::param::is_mrnf_strategy(active_strategy_)) {
-            mrnf_session_ = params.optimization;
-            mrnf_current_ = params.optimization;
+            assign(mrnf_session_);
+            assign(mrnf_current_);
             mrnf_session_references_ = {};
             mrnf_current_references_ = {};
         } else if (active_strategy_ == "igs+") {
-            igs_session_ = params.optimization;
-            igs_current_ = params.optimization;
+            assign(igs_session_);
+            assign(igs_current_);
             igs_session_references_ = {};
             igs_current_references_ = {};
         }
@@ -430,36 +520,118 @@ namespace lfs::vis {
         return getCurrentParams(active_strategy_);
     }
 
-    void ParameterManager::autoScaleSteps(const size_t image_count) {
-        assert(image_count > 0);
+    void ParameterManager::bindTrainingDataset(const core::param::DatasetConfig& dataset, const bool temporal, const bool restoring_project) {
+        std::lock_guard lock(params_mutex_);
+        // Project hydration binds its restored presets to the relocated dataset on first use.
+        // Resetting the same trainer retains its manual choices.
+        if ((!temporal || temporal_auto_dataset_ != dataset.data_path) &&
+            !(restoring_project && temporal && temporal_auto_dataset_.empty())) {
+            for (size_t i = 0; i < temporal_auto_.size(); ++i) {
+                if (const auto& source = temporal_auto_[i].source) {
+                    restore_step_schedule(getCurrentParams(io::project::temporal_auto_roles[i]), *source);
+                }
+            }
+            if (!restoring_project && temporal_auto_ != io::project::TemporalAutoStates{})
+                markDirty();
+            temporal_auto_ = {};
+        }
+        temporal_auto_dataset_ = temporal ? dataset.data_path : std::filesystem::path{};
+        dataset_config_ = dataset;
+    }
+
+    bool ParameterManager::temporalAutoManual() const {
+        std::lock_guard lock(params_mutex_);
+        return temporal_auto_[temporalRoleIndex(active_strategy_)].manual;
+    }
+
+    size_t ParameterManager::temporalRoleIndex(std::string_view strategy) {
+        const auto role = core::param::canonical_strategy_name(strategy);
+        const auto& roles = io::project::temporal_auto_roles;
+        const auto it = std::ranges::find(roles, role);
+        if (it == roles.end())
+            throw std::invalid_argument("Unknown temporal strategy: " + std::string(strategy));
+        return static_cast<size_t>(it - roles.begin());
+    }
+
+    void ParameterManager::autoScaleSteps(const size_t image_count, const core::Scene* temporal_scene, const bool resume_manual) {
+        std::optional<size_t> temporal_target;
+        if (temporal_scene) {
+            std::unordered_set<double> times;
+            for (const auto& camera : temporal_scene->getActiveCameras()) {
+                const auto time = training::temporalObservationTime(camera.get());
+                if (!time)
+                    throw std::invalid_argument(lfs::format_for_developer(time.error()));
+                times.insert(*time);
+            }
+            if (times.empty())
+                return;
+            constexpr size_t steps_per_time = 100;
+            constexpr size_t minimum_steps = 6000;
+            if (times.size() > std::numeric_limits<int>::max() / steps_per_time)
+                throw std::invalid_argument("Temporal iteration count exceeds the trainer limit");
+            temporal_target = std::max(minimum_steps, times.size() * steps_per_time);
+        }
+        assert(temporal_scene || image_count > 0);
         const float new_scaler = (image_count <= BASE_IMAGE_COUNT)
                                      ? 1.0f
                                      : static_cast<float>(image_count) / static_cast<float>(BASE_IMAGE_COUNT);
 
         std::lock_guard lock(params_mutex_);
         std::array candidates{mcmc_current_, mrnf_current_, igs_current_};
+        auto schedules = temporal_auto_;
         bool changed = false;
-        for (auto& params : candidates) {
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            auto& params = candidates[i];
             if (cli_step_locked_strategy_ &&
                 lfs::core::param::canonical_strategy_name(params.strategy) == *cli_step_locked_strategy_) {
                 LOG_INFO("Auto-scale skipped for {}: step values set on the command line", *cli_step_locked_strategy_);
                 continue;
             }
-            if (apply_scaler_to_params(params, new_scaler)) {
-                if (const auto error = params.validate(); !error.empty())
-                    throw std::invalid_argument(params.strategy + ": " + error);
-                changed = true;
+            auto& state = schedules[i];
+            if (temporal_target) {
+                const bool resume = state.manual && resume_manual && io::project::temporal_auto_roles[i] == active_strategy_;
+                if (state.manual && !resume)
+                    continue;
+                if (!resume && params.iterations == *temporal_target)
+                    continue;
+                if (!state.source)
+                    state.source = capture_step_schedule(params);
+                if (resume) {
+                    restore_step_schedule(params, *state.source);
+                    params = temporal_schedule(params, *temporal_target);
+                    state.manual = false;
+                } else {
+                    params = scale_temporal_preset(params, *state.source, *temporal_target);
+                }
+            } else {
+                const bool was_temporal = state.source.has_value() || state.manual;
+                state.manual = false;
+                if (state.source) {
+                    restore_step_schedule(params, *state.source);
+                    state.source.reset();
+                }
+                if (!apply_scaler_to_params(params, new_scaler) && !was_temporal)
+                    continue;
             }
+            if (const auto error = params.validate(); !error.empty())
+                throw std::invalid_argument(params.strategy + ": " + error);
+            changed = true;
         }
         // The panel reapplies image scaling when a restored session becomes Ready.
         // Preserve the clean baseline when all parameter values already match.
         if (changed) {
+            temporal_auto_ = std::move(schedules);
             mcmc_current_ = std::move(candidates[0]);
             mrnf_current_ = std::move(candidates[1]);
             igs_current_ = std::move(candidates[2]);
             markDirty();
         }
-        LOG_INFO("Auto-scaled steps for {} images: scaler={:.2f}", image_count, new_scaler);
+        if (temporal_target && !changed)
+            return;
+        if (temporal_target)
+            LOG_INFO("Auto-scaled temporal schedule to {} iterations", *temporal_target);
+        else
+            LOG_INFO("Auto-scaled steps for {} images: scaler={:.2f}", image_count, new_scaler);
     }
 
     lfs::core::param::TrainingParameters ParameterManager::createForDataset(

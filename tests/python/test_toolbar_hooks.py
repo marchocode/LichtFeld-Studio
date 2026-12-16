@@ -1292,6 +1292,8 @@ def test_crop_roi_settings_write_live_params_and_track_external_values(
     loss_getter, loss_setter = model.bound_binds["cropbox_loss_weight"]
     growth_getter, growth_setter = model.bound_binds["cropbox_growth_inside"]
     growth_percent = model.bound_funcs["cropbox_growth_inside_percent"]
+    lr_percent = model.bound_funcs["cropbox_lr_scale_percent"]
+    loss_percent = model.bound_funcs["cropbox_loss_weight_percent"]
 
     assert controller._gizmo.cropbox_toolbar_signature() == (
         "bicycle_cropbox",
@@ -1304,18 +1306,28 @@ def test_crop_roi_settings_write_live_params_and_track_external_values(
     )
     assert controller._gizmo._build_crop_settings_records(True)[0]["selected"] is True
 
-    lr_setter("0.35")
-    loss_setter("0.65")
+    model.handle.dirty_calls.clear()
+    # Exact quarter values are common float32 slider stops. The percentage
+    # BindFuncs must refresh immediately, even if polling sees no mismatch.
+    lr_setter("0.25")
+    loss_setter("0.75")
     growth_setter("0.5")
 
     assert set_calls == [
-        ("cropbox_lr_scale", 0.35),
-        ("cropbox_loss_weight", 0.65),
+        ("cropbox_lr_scale", 0.25),
+        ("cropbox_loss_weight", 0.75),
         ("cropbox_growth_inside", 0.5),
     ]
-    assert lr_getter() == "0.350"
-    assert loss_getter() == "0.650"
+    assert all(name in model.handle.dirty_calls for name in (
+        "cropbox_lr_scale_percent",
+        "cropbox_loss_weight_percent",
+        "cropbox_growth_inside_percent",
+    ))
+    assert lr_getter() == "0.250"
+    assert loss_getter() == "0.750"
     assert growth_getter() == "0.50"
+    assert lr_percent() == "25%"
+    assert loss_percent() == "75%"
     assert growth_percent() == "50%"
     assert model.handle.request_update_calls == 3
 
@@ -1337,8 +1349,12 @@ def test_crop_roi_settings_write_live_params_and_track_external_values(
     assert lr_getter() == "0.420"
     assert loss_getter() == "0.730"
     assert growth_percent() == "100%"
+    assert lr_percent() == "42%"
+    assert loss_percent() == "73%"
     assert "cropbox_lr_scale" in model.handle.dirty_calls
     assert "cropbox_loss_weight" in model.handle.dirty_calls
+    assert "cropbox_lr_scale_percent" in model.handle.dirty_calls
+    assert "cropbox_loss_weight_percent" in model.handle.dirty_calls
     assert "cropbox_growth_inside_percent" in model.handle.dirty_calls
     assert crop_getter() is False
     assert "crop_to_cropbox" in model.handle.dirty_calls
@@ -2813,7 +2829,7 @@ def test_model_alignment_replaces_active_tool_controls_and_refreshes_on_preview(
     def state(linked=False, mode="separate", swap=True, delete=False, undo=False):
         return SimpleNamespace(active=True, preview=lf.ui.get_align_preview(), can_apply=lf.ui.can_apply_align(),
                                linked=linked, display_mode=mode, can_swap_roles=swap,
-                               can_delete_pair=delete, can_undo=undo)
+                               can_delete_pair=delete, can_undo=undo, has_pairs=delete)
 
     lf.ui.get_model_alignment_state = lambda: state()
     lf.ui.set_model_alignment_display = lambda mode: calls.append(mode)
@@ -2835,12 +2851,30 @@ def test_model_alignment_replaces_active_tool_controls_and_refreshes_on_preview(
     assert "align-apply" not in picking
     assert not picking["model-alignment-delete"]["enabled"]
     assert [record["button_id"] for record in snapshot["align_action_buttons"]
-            if record["separator_before"]] == ["align-clear", "model-alignment-cancel"]
+            if record["separator_before"]] == ["align-pairs", "model-alignment-cancel"]
     selection_signature = controller._toolbar_signature(None)
     lf.ui.get_model_alignment_state = lambda: state(delete=True, undo=True)
     assert controller._toolbar_signature(None) != selection_signature
     selected = {record["button_id"]: record for record in controller._gizmo.snapshot()["align_action_buttons"]}
     assert selected["model-alignment-delete"]["enabled"]
+    assert not picking["align-pairs"]["enabled"]
+    assert selected["align-pairs"]["enabled"]
+    lf.ui.tr = lambda key: {
+        "align.pair_menu_complete": "Pair {0} complete",
+        "align.pair_menu_unmatched": "Pair {0} needs a match",
+    }.get(key, key)
+    lf.ui.get_model_alignment_pairs = lambda: [(1, True), (7, False)]
+    lf.ui.get_mouse_screen_pos = lambda: (100, 200)
+    lf.ui.select_model_alignment_pair = lambda number: calls.append(number)
+
+    def choose_unmatched(items, x, y, callback):
+        assert (x, y) == (100, 200)
+        assert [item["label"] for item in items] == ["Pair 1 complete", "Pair 7 needs a match"]
+        callback(items[1]["action"])
+
+    lf.ui.show_context_menu = choose_unmatched
+    controller._on_toolbar_action(None, None, ["model_alignment_pairs", ""])
+    assert calls.pop() == 7
     lf.ui.get_model_alignment_state = lambda: state()
     signature = controller._toolbar_signature(None)
 

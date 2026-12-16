@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/camera.hpp"
+#include "core/camera_views.hpp"
 #include "core/cuda/memory_arena.hpp"
 #include "core/cuda/undistort/undistort.hpp"
 #include "core/error.hpp"
@@ -10,6 +11,7 @@
 #include "core/image_loader.hpp"
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
+#include "core/parameter_manager.hpp"
 #include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
@@ -21,11 +23,13 @@
 #include "point_cloud_vulkan_renderer.hpp"
 #include "rendering/environment_image.hpp"
 #include "rendering/environment_math.hpp"
+#include "rendering/export_post_process.hpp"
 #include "rendering/image_layout.hpp"
 #include "rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
 #include "scene_upscaler_registry.hpp"
 #include "tools/unified_tool_registry.hpp"
+#include "training/components/temporal_motion_state.hpp"
 #include "training/trainer.hpp"
 #include "training/training_manager.hpp"
 #include "viewport_appearance_correction.hpp"
@@ -61,6 +65,37 @@ namespace lfs::vis {
         constexpr double kGpuLodRenderCapacityOverhead = 1.20;
         constexpr float kInteractiveResizeRenderScale = 0.33f;
         constexpr auto kTrainingOutputResizeStableDelay = std::chrono::milliseconds(120);
+
+        [[nodiscard]] core::Tensor uploadTemporalMotion(const core::Scene& scene, const core::SplatData& model,
+                                                        std::vector<std::tuple<core::Uuid, size_t, std::shared_ptr<const core::TemporalPlaybackTimeline>>>& ranges) {
+            ranges.clear();
+            const auto slots = scene.getCombinedSplatNodeSlots(&model);
+            if (!std::ranges::any_of(slots, [](const auto& slot) {
+                    return slot.node && slot.node->model && slot.node->model->has_temporal_motion();
+                }))
+                return {};
+
+            constexpr auto word_count = lfs::training::temporal_motion_words;
+            auto host = core::Tensor::empty({model.size(), word_count}, core::Device::CPU, core::DataType::Int32);
+            auto* destination = host.ptr<std::int32_t>();
+            size_t offset = 0;
+            for (const auto& slot : slots) {
+                const auto* source = slot.node ? slot.node->model.get() : nullptr;
+                if (!source || source->size() > model.size() - offset)
+                    return {};
+                if (const auto& timeline = source->playback_timeline;
+                    timeline && (!source->has_temporal_motion() ||
+                                 !timeline->valid(source->size(), source->temporal_time_range->first_seconds,
+                                                  source->temporal_time_range->last_seconds))) {
+                    LOG_ERROR("Invalid temporal playback schedule for splat '{}'", slot.node->name);
+                    return {};
+                }
+                ranges.emplace_back(slot.node->uuid, source->size(), source->playback_timeline);
+                lfs::training::pack_temporal_motion_rows(*source, destination + offset * word_count);
+                offset += source->size();
+            }
+            return offset == model.size() ? host.cuda() : core::Tensor{};
+        }
 
         struct LodObjectFrame {
             glm::mat4 object_to_view{1.0f};
@@ -1029,7 +1064,7 @@ namespace lfs::vis {
             VulkanEnvironmentParams environment;
             const bool has_skybox = learned_skybox != nullptr;
             const bool use_skybox =
-                settings.environment_mode == EnvironmentBackgroundMode::Skybox && has_skybox;
+                settings.environment_mode == EnvironmentBackgroundMode::Skysphere && has_skybox;
             environment.enabled = environmentBackgroundEnabled(settings, has_skybox);
             environment.map_path = use_skybox ? nullptr : environment_map_path;
             environment.skybox_sh = use_skybox ? learned_skybox : nullptr;
@@ -1156,6 +1191,7 @@ namespace lfs::vis {
     bool RenderingManager::gtRequestMatches(const GTComparisonImageJobRequest& lhs,
                                             const GTComparisonImageJobRequest& rhs) {
         return lhs.camera_uid == rhs.camera_uid &&
+               lhs.camera_view_index == rhs.camera_view_index &&
                lhs.mode == rhs.mode &&
                lhs.image_path == rhs.image_path &&
                lhs.image_size == rhs.image_size &&
@@ -1167,6 +1203,7 @@ namespace lfs::vis {
     bool RenderingManager::gtCacheEntryMatches(const GTComparisonImageCacheEntry& entry,
                                                const GTComparisonImageJobRequest& request) {
         return entry.camera_uid == request.camera_uid &&
+               entry.camera_view_index == request.camera_view_index &&
                entry.mode == request.mode &&
                entry.image_path == request.image_path &&
                entry.image_size == request.image_size &&
@@ -1195,6 +1232,7 @@ namespace lfs::vis {
                                                     : 0;
             *entry = {
                 .camera_uid = request.camera_uid,
+                .camera_view_index = request.camera_view_index,
                 .mode = request.mode,
                 .undistort_requested = request.undistort_requested,
                 .image_path = request.image_path,
@@ -1207,6 +1245,7 @@ namespace lfs::vis {
                 .last_used = now};
         } else {
             gt_comparison_image_cache_.push_back({.camera_uid = request.camera_uid,
+                                                  .camera_view_index = request.camera_view_index,
                                                   .mode = request.mode,
                                                   .undistort_requested = request.undistort_requested,
                                                   .image_path = request.image_path,
@@ -1250,6 +1289,7 @@ namespace lfs::vis {
         // pending/active slots; the stale-image fallback below needs it to
         // avoid showing a different camera's reference while reloading.
         const int request_camera_uid = request.camera_uid;
+        const int request_camera_view_index = request.camera_view_index;
         const std::filesystem::path request_image_path = request.image_path;
         {
             std::lock_guard lock(gt_comparison_image_mutex_);
@@ -1352,6 +1392,7 @@ namespace lfs::vis {
                     for (const auto& entry : gt_comparison_image_cache_) {
                         if (entry.image && entry.image->is_valid() &&
                             entry.camera_uid == request_camera_uid &&
+                            entry.camera_view_index == request_camera_view_index &&
                             entry.image_path == request_image_path &&
                             (!stale || stale->last_used < entry.last_used)) {
                             stale = &entry;
@@ -1721,7 +1762,7 @@ namespace lfs::vis {
         }
 
         auto render_lock = acquireLiveModelRenderLock(&scene_manager);
-        auto scene_state = scene_manager.buildRenderState();
+        auto scene_state = buildSelectionRenderState(scene_manager, true);
         const lfs::core::SplatData* const model = scene_state.combined_model;
         if (!hasRenderableGaussians(model)) {
             return std::unexpected("VkSplat selection query found no renderable Gaussian model");
@@ -1960,9 +2001,9 @@ namespace lfs::vis {
 
     RenderingManager::VulkanFrameResult RenderingManager::drawVulkanFrame(const RenderContext& context) {
         LOG_TIMER("renderVulkanFrame");
-        if (context.deterministic_export)
+        if (context.deterministic_export && !context.offscreen_capture)
             markDirty(DirtyFlag::ALL, FrameReason::AsyncCompletion, "deterministic_capture");
-        if (vksplat_stale_frame_guard_.takeRecoveryRequest() && vksplat_viewport_renderer_) {
+        if (!context.offscreen_capture && vksplat_stale_frame_guard_.takeRecoveryRequest() && vksplat_viewport_renderer_) {
             // clear_external_backing waits for the arena to be idle. Do this
             // before taking either trainer lock, after the failed frame's borrow
             // publisher has run, so training can finish its active frame. Detach
@@ -1979,9 +2020,7 @@ namespace lfs::vis {
                 bool skybox_changed = false;
                 bool mode_changed = false;
                 if (auto live_snap = trainer->skybox_snapshot()) {
-                    const bool trainer_uses_skybox =
-                        trainer->getParams().optimization.bg_mode ==
-                        lfs::core::param::BackgroundMode::Skybox;
+                    const bool trainer_uses_skybox = trainer->skybox_active();
                     std::lock_guard lock(settings_mutex_);
                     const bool snap_differs =
                         learned_skybox_trainer_ != trainer || !learned_skybox_ ||
@@ -1997,7 +2036,7 @@ namespace lfs::vis {
                         auto_enabled_skybox_trainer_ = trainer;
                         if (settings_.environment_mode == EnvironmentBackgroundMode::SolidColor &&
                             !project_environment_mode_explicit_) {
-                            settings_.environment_mode = EnvironmentBackgroundMode::Skybox;
+                            settings_.environment_mode = EnvironmentBackgroundMode::Skysphere;
                             skybox_changed = true;
                             mode_changed = true;
                         }
@@ -2009,7 +2048,7 @@ namespace lfs::vis {
                         learned_skybox_trainer_ = nullptr;
                         auto_enabled_skybox_trainer_ = nullptr;
                         skybox_changed = true;
-                        if (settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                        if (settings_.environment_mode == EnvironmentBackgroundMode::Skysphere) {
                             settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
                             mode_changed = true;
                         }
@@ -2020,18 +2059,30 @@ namespace lfs::vis {
                     auto& generation = app_store().render_settings_generation;
                     generation.set(generation.get() + 1);
                 } else if (skybox_changed) {
-                    markDirty(DirtyFlag::SPLATS | DirtyFlag::VIEWPORT, FrameReason::SettingsChange);
+                    if (trainer_manager->isTrainingActive()) {
+                        markDirty(DirtyFlag::SPLATS, FrameReason::TrainingPreview);
+                    } else {
+                        markDirty(DirtyFlag::SPLATS | DirtyFlag::VIEWPORT, FrameReason::SettingsChange);
+                    }
                 }
             }
         }
+        const bool skybox_visible = !scene_manager || scene_manager->learnedSkyboxVisible();
         std::shared_ptr<const std::filesystem::path> environment_map_path;
         std::shared_ptr<const lfs::core::SkyboxSHSnapshot> learned_skybox;
-        RenderSettings frame_settings = [this, &environment_map_path, &learned_skybox] {
+        RenderSettings frame_settings = [this, &context, skybox_visible, &environment_map_path, &learned_skybox] {
             std::lock_guard lock(settings_mutex_);
+            if (!context.offscreen_capture)
+                learned_skybox_visible_ = skybox_visible;
             environment_map_path = environment_map_path_;
-            learned_skybox = learned_skybox_;
-            return settings_;
+            learned_skybox = skybox_visible ? learned_skybox_ : nullptr;
+            return context.offscreen_capture ? context.settings : settings_;
         }();
+        const float offscreen_rasterization_scale = context.offscreen_capture && context.offscreen_reference_height > 0
+                                                        ? exportRasterizationScale(context.screen_size_px.y, context.offscreen_reference_height)
+                                                        : context.offscreen_render_scale;
+        if (context.offscreen_capture)
+            frame_settings.mesh_wireframe_width *= offscreen_rasterization_scale;
         const bool has_learned_skybox = learned_skybox != nullptr;
         if (context.preparing_import && splitViewUsesNodeComparison(frame_settings.split_view_mode) && context.scene_manager) {
             const auto nodes = nodeComparisonNodes(context.scene_manager->getScene());
@@ -2071,7 +2122,7 @@ namespace lfs::vis {
 
         const auto framebuffer_region =
             resolveFramebufferViewportRegion(context.viewport, context.screen_size_px, context.viewport_region);
-        if (framebuffer_region.valid() && !context.preparing_import) {
+        if (framebuffer_region.valid() && !context.preparing_import && !context.offscreen_capture) {
             // resolveFramebufferViewportRegion reports a GL bottom-left origin; window
             // readbacks are top-left, so store the flipped form callers actually crop with.
             framebuffer_viewport_rect_ = {
@@ -2097,7 +2148,7 @@ namespace lfs::vis {
                     .size = vulkan_viewport_image_size_,
                     .flip_y = vulkan_viewport_image_flip_y_};
         }
-        if (!context.preparing_import)
+        if (!context.preparing_import && !context.offscreen_capture)
             last_nonzero_viewport_size_ = current_size;
         initialized_ = true;
 
@@ -2245,14 +2296,17 @@ namespace lfs::vis {
             isSplitWipeActive(),
             screen_viewport_pos,
             screen_viewport_size);
-        if (!context.preparing_import)
+        if (!context.preparing_import && !context.offscreen_capture)
             viewport_interaction_context_.updatePickContext(interaction_panels);
 
-        const auto resize_result = frame_lifecycle_service_.handleViewportResize(current_size);
+        const auto resize_result = context.offscreen_capture
+                                       ? ViewportFrameLifecycleService::ResizeResult{}
+                                       : frame_lifecycle_service_.handleViewportResize(current_size);
         if (resize_result.dirty) {
             markDirty(resize_result.dirty, lfs::vis::FrameReason::SceneChange);
         }
-        const bool resize_deferring = !context.preparing_import && frame_lifecycle_service_.isResizeDeferring();
+        const bool resize_deferring = !context.preparing_import && !context.offscreen_capture &&
+                                      frame_lifecycle_service_.isResizeDeferring();
         const auto requested_upscaler = sceneUpscalerBackendFromId(frame_settings.scene_upscaler)
                                             .value_or(SceneUpscalerBackend::Native);
         const auto reported_upscaler = sceneUpscalerRuntimeSelection();
@@ -2272,6 +2326,8 @@ namespace lfs::vis {
         if (lfs::core::MemoryPressureCoordinator::instance().pressure_active()) {
             scale = std::clamp(scale * 0.5f, 0.25f, 1.0f);
         }
+        if (context.offscreen_capture)
+            scale = 1.0f;
         glm::ivec2 render_size(
             std::max(static_cast<int>(std::lround(static_cast<float>(current_size.x) * scale)), 1),
             std::max(static_cast<int>(std::lround(static_cast<float>(current_size.y) * scale)), 1));
@@ -2472,6 +2528,8 @@ namespace lfs::vis {
                 has_visible_gaussian_model || has_point_cloud || has_comparison_point_cloud || has_meshes || has_environment;
         };
         refresh_content_flags();
+        if (context.offscreen_capture && !has_visible_gaussian_model && has_point_cloud)
+            return {.offscreen_unsupported = true};
         const size_t model_ptr = comparison_identity != 0 ? comparison_identity
                                                           : reinterpret_cast<size_t>(model);
         // Edit-mode handoff moves the same SplatData into a scene node. Its
@@ -2486,7 +2544,7 @@ namespace lfs::vis {
         // model_ptr is null only because densify holds exclusive, not because the
         // scene dropped the model. Treating it as a change would wipe the retained
         // last splat image (the whole point of the cadence path).
-        if (!render_lock_contended) {
+        if (!render_lock_contended && !context.offscreen_capture) {
             if (const auto model_change = frame_lifecycle_service_.handleModelChange(model_ptr, viewport_artifact_service_, model_source);
                 model_change.changed) {
                 invalidateGTComparisonImageCache();
@@ -2562,8 +2620,8 @@ namespace lfs::vis {
             dirty_mask_.fetch_or(required_dirty, std::memory_order_relaxed);
         }
 
-        DirtyMask frame_dirty = dirty_mask_.exchange(0);
-        if (vksplat_viewport_renderer_) {
+        DirtyMask frame_dirty = context.offscreen_capture ? DirtyFlag::ALL : dirty_mask_.exchange(0);
+        if (vksplat_viewport_renderer_ && !context.offscreen_capture) {
             vksplat_viewport_renderer_->invalidateStochasticHistory(frame_dirty);
             vksplat_viewport_renderer_->setCameraNavigating(
                 is_training && (frame_dirty & DirtyFlag::CAMERA) != 0);
@@ -2576,7 +2634,7 @@ namespace lfs::vis {
         }
         constexpr DirtyMask projection_dirty =
             DirtyFlag::CAMERA | DirtyFlag::SPLATS | DirtyFlag::VIEWPORT | DirtyFlag::SPLIT_VIEW;
-        if ((frame_dirty & projection_dirty) != 0) {
+        if (!context.offscreen_capture && (frame_dirty & projection_dirty) != 0) {
             ++viewport_projection_generation_;
             if (viewport_projection_generation_ == 0) {
                 ++viewport_projection_generation_;
@@ -2605,6 +2663,10 @@ namespace lfs::vis {
         // multi-splat scene keeps the same combined-model pointer when every node is
         // hidden, so model-change tracking never clears the stale image.
         if (!has_render_content) {
+            if (context.offscreen_capture)
+                return {};
+            if (!export_draw_)
+                clearSelectionIsolationView();
             if (scene_manager)
                 noteImportRenderFrame(scene_manager->getScene().renderGeneration());
             clearVulkanViewportImageState();
@@ -2758,9 +2820,10 @@ namespace lfs::vis {
             }
             model_read_lock.emplace(std::move(candidate));
         }
+        std::optional<std::uint64_t> live_revision;
         if (live_trainer) {
             live_trainer->setViewerReleaseFence(vksplat_viewport_renderer_->renderCompleteFence());
-            live_trainer->beginModelRead(vksplat_viewport_renderer_->renderStream());
+            live_revision = live_trainer->beginModelRead(vksplat_viewport_renderer_->renderStream());
             lfs::training::Trainer* const trainer = live_trainer;
             vksplat_viewport_renderer_->setLiveSubmitCallback(
                 [trainer](const std::uint64_t value) { trainer->publishViewerBorrow(value); });
@@ -2789,6 +2852,85 @@ namespace lfs::vis {
             }
         } viewer_borrow_publisher{live_trainer, vksplat_viewport_renderer_.get()};
 
+        auto capture_seconds = scene_manager ? scene_manager->getScene().temporalCameraFrame() : std::nullopt;
+        if (live_trainer) {
+            if (const double seconds = live_trainer->activeTemporalSeconds(); seconds >= 0.0)
+                capture_seconds = seconds;
+        }
+        auto* preview_trainer = live_trainer;
+        std::optional<std::shared_lock<std::shared_mutex>> preview_read_lock;
+        bool preview_lock_contended = false;
+        if (!is_training && trainer_manager) {
+            preview_trainer = trainer_manager->getTrainer();
+            if (preview_trainer && preview_trainer->isInitialized()) {
+                std::shared_lock<std::shared_mutex> candidate(
+                    preview_trainer->getModelAccessMutex(), std::try_to_lock);
+                if (candidate.owns_lock()) {
+                    preview_read_lock.emplace(std::move(candidate));
+                } else {
+                    preview_lock_contended = true;
+                    preview_trainer = nullptr;
+                }
+            }
+        }
+        auto* temporal = preview_trainer && preview_trainer->isInitialized() && model && capture_seconds &&
+                                 scene_manager->getScene().getTrainingModel() == model
+                             ? dynamic_cast<lfs::training::ITemporalTrainingStrategy*>(&preview_trainer->get_strategy_mutable())
+                             : nullptr;
+        auto* motion = temporal ? temporal->temporal_motion() : nullptr;
+        if (preview_lock_contended && temporal_source_ == model && temporal_sample_) {
+            model = temporal_sample_.get();
+            scene_state.combined_model = model;
+            scene_state.owned_combined_model = temporal_sample_;
+        } else if (motion && vksplat_viewport_renderer_) {
+            const auto generation = scene_manager->getScene().renderGeneration();
+            const auto effective_revision =
+                live_revision
+                    ? live_revision
+                    : std::optional<std::uint64_t>{static_cast<std::uint64_t>(preview_trainer->get_current_iteration())};
+            // Camera redraws within one trainer revision (including post-training orbit)
+            // reuse the deformed pose without reallocating GPU buffers.
+            const bool reuse = effective_revision && temporal_sample_live_revision_ == effective_revision &&
+                               temporal_source_ == model && temporal_source_generation_ == generation &&
+                               temporal_sample_seconds_ == capture_seconds && (frame_dirty & DirtyFlag::SPLATS) == 0;
+            auto sampled = reuse ? temporal_sample_ : nullptr;
+            if (!sampled) {
+                auto pose = motion->preview_pose(*model, *capture_seconds, vksplat_viewport_renderer_->renderStream(),
+                                                 makeViewerSplatTensorAllocator());
+                sampled = std::make_shared<const core::SplatData>(
+                    model->render_pose(std::move(pose.means), std::move(pose.rotations), std::move(pose.logits)));
+                ++temporal_sample_revision_;
+            }
+            temporal_source_ = model;
+            temporal_source_generation_ = generation;
+            temporal_motion_slots_.clear();
+            temporal_motion_gpu_ = {};
+            temporal_sample_ = sampled;
+            temporal_sample_seconds_ = capture_seconds;
+            temporal_sample_live_revision_ = effective_revision;
+            model = sampled.get();
+            scene_state.combined_model = model;
+            scene_state.owned_combined_model = std::move(sampled);
+        } else if (!scene_manager || !model || is_training || !temporal_splat_seconds_) {
+            temporal_source_ = nullptr;
+            temporal_motion_slots_.clear();
+            temporal_motion_gpu_ = {};
+            temporal_sample_.reset();
+            temporal_sample_seconds_.reset();
+            temporal_sample_live_revision_.reset();
+        } else {
+            applyTemporalPoseToSceneState(scene_manager, scene_state);
+            model = scene_state.combined_model;
+        }
+
+        const bool isolated = scene_manager && !export_draw_ &&
+                              applySelectionIsolation(*scene_manager, scene_state,
+                                                      frame_settings.isolate_selected_gaussians,
+                                                      frame_settings.split_view_mode);
+        if (isolated)
+            model = scene_state.combined_model;
+        const auto isolation_revision = isolated ? model->deleted_mask_version() : 0;
+
         // Explicit panel models are rendered without scene-wide meshes or effects.
         if (independent_panel_overrides_) {
             scene_state.meshes.clear();
@@ -2816,12 +2958,13 @@ namespace lfs::vis {
             .gizmo = viewport_overlay_service_.makeFrameGizmoState(),
             .hovered_camera_id = camera_interaction_service_.hoveredCameraId(),
             .current_camera_id = camera_interaction_service_.currentCameraId(),
+            .current_camera_view_index = camera_interaction_service_.currentCameraViewIndex(),
             .hovered_gaussian_id = viewport_overlay_service_.hoveredGaussianId(),
             .view_panels = {}};
         configureSurfacePicking(frame_ctx);
 
         // Resolve every visible family's inputs before choosing the frame's immutable publication.
-        if (shader_service_ && shader_service_->hasBindings() && (frame_ctx.scene_state.custom_effect || shader_service_->hasApplicableBindings(sequencer_custom_reveal_)) && (model || (scene_manager && splitViewUsesNodeComparison(frame_settings.split_view_mode))) && context.vulkan_context && !frame_settings.point_cloud_mode) {
+        if (!context.offscreen_capture && shader_service_ && shader_service_->hasBindings() && (frame_ctx.scene_state.custom_effect || shader_service_->hasApplicableBindings(sequencer_custom_reveal_)) && (model || (scene_manager && splitViewUsesNodeComparison(frame_settings.split_view_mode))) && context.vulkan_context && !frame_settings.point_cloud_mode) {
             auto base = buildViewportRenderRequest(frame_ctx, render_size);
             struct PlannedModel {
                 const core::SplatData* model = nullptr;
@@ -2885,8 +3028,9 @@ namespace lfs::vis {
                     request.lod_indices = &first_leaf;
                     request.lod_count = 1;
                 }
-                const auto planned = vksplat_viewport_renderer_->prepare(*context.vulkan_context, *planned_model, request,
-                                                                         VksplatViewportRenderer::OutputSlot::Main, synchronize_vksplat_input_upload);
+                const auto planned = vksplat_viewport_renderer_->prepare(
+                    *context.vulkan_context, *planned_model, request,
+                    VksplatViewportRenderer::OutputSlot::Main, synchronize_vksplat_input_upload);
                 if (!planned)
                     continue; // admission failures defer the frame; no discovery draw is submitted here
                 auto inputs = planned->inputs;
@@ -2912,7 +3056,7 @@ namespace lfs::vis {
                 attachCustomEffect(frame_ctx.scene_state, *scene_manager, scene_time_);
         }
 
-        if (shader_service_ && shader_service_->hasBindings() && (frame_settings.point_cloud_mode || (!frame_ctx.scene_state.custom_effect && !shader_service_->hasApplicableBindings(sequencer_custom_reveal_))))
+        if (!context.offscreen_capture && shader_service_ && shader_service_->hasBindings() && (frame_settings.point_cloud_mode || (!frame_ctx.scene_state.custom_effect && !shader_service_->hasApplicableBindings(sequencer_custom_reveal_))))
             shader_service_->demandLive({}, last_complete_);
 
         std::shared_ptr<lfs::core::Tensor> rendered_image;
@@ -3461,20 +3605,38 @@ namespace lfs::vis {
 
             if (camera) {
                 try {
+                    int active_view_index = frame_ctx.current_camera_view_index;
+                    std::shared_ptr<lfs::core::Camera> active_camera = camera;
+                    if (active_view_index >= 0) {
+                        if (auto resolved = lfs::core::resolve_camera_view(*camera, active_view_index)) {
+                            active_camera = std::move(resolved);
+                        }
+                    } else if (active_view_index == lfs::core::events::cmd::kDefaultCameraViewIndex) {
+                        const auto* params_mgr = services().paramsOrNull();
+                        const bool undistort_enabled =
+                            params_mgr && params_mgr->getActiveParams().undistort;
+                        if (undistort_enabled && lfs::core::count_camera_views(*camera) > 1) {
+                            if (auto resolved = lfs::core::resolve_camera_view(*camera, 0)) {
+                                active_camera = std::move(resolved);
+                                active_view_index = 0;
+                            }
+                        }
+                    }
                     const GTComparisonMode gt_mode = frame_settings.gt_comparison_mode;
-                    const glm::ivec2 preview_gt_size = gtComparisonPreviewSize(*camera, gt_comparison_size);
+                    const glm::ivec2 preview_gt_size = gtComparisonPreviewSize(*active_camera, gt_comparison_size);
                     const int preview_max_dimension = std::max(preview_gt_size.x, preview_gt_size.y);
                     std::shared_ptr<lfs::core::Tensor> gt_image;
                     std::string gt_error;
                     bool gt_loading = false;
 
                     if (gtComparisonUsesRGBReference(gt_mode)) {
-                        if (camera->image_path().empty() || !camera->has_image()) {
+                        if (active_camera->image_path().empty() || !active_camera->has_image()) {
                             gt_error = "RGB GT comparison requires a source image";
                         } else {
                             const bool undistort_requested =
-                                camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
-                                camera->is_undistort_precomputed();
+                                active_camera->is_undistort_precomputed() &&
+                                (lfs::core::is_view(active_camera->undistort_params()) ||
+                                 active_camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR);
                             std::shared_ptr<lfs::io::PipelinedImageLoader> image_loader;
                             if (trainer_manager) {
                                 if (const auto* trainer = trainer_manager->getTrainer()) {
@@ -3485,17 +3647,18 @@ namespace lfs::vis {
                             // transient size on the shared camera; training uses image dimensions
                             // as its raster target and may be running concurrently.
                             const auto lookup = getOrQueueGTComparisonImage({.camera_uid = camera->uid(),
+                                                                             .camera_view_index = active_view_index,
                                                                              .mode = gt_mode,
-                                                                             .image_path = camera->image_path(),
+                                                                             .image_path = active_camera->image_path(),
                                                                              .preview_max_dimension = preview_max_dimension,
                                                                              .image_size = preview_gt_size,
                                                                              .undistort_requested = undistort_requested,
                                                                              .undistort_params = undistort_requested
-                                                                                                     ? camera->undistort_params()
+                                                                                                     ? active_camera->undistort_params()
                                                                                                      : lfs::core::UndistortParams{},
                                                                              .depth_visualization_mode = frame_settings.depth_visualization_mode,
                                                                              .background_color = frame_settings.background_color,
-                                                                             .camera = camera,
+                                                                             .camera = active_camera,
                                                                              .image_loader = image_loader});
                             gt_image = lookup.image;
                             if (lookup.status == GTComparisonImageStatus::Loading) {
@@ -3557,24 +3720,25 @@ namespace lfs::vis {
                             }
                         }
                     } else if (gt_mode == GTComparisonMode::Depth) {
-                        if (!camera->has_depth()) {
+                        if (!active_camera->has_depth()) {
                             gt_error = "Depth GT comparison requires a depth map for the selected camera";
                         } else {
                             const bool undistort_requested =
-                                camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
-                                camera->is_undistort_precomputed() && !camera->is_undistort_prepared();
+                                active_camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
+                                active_camera->is_undistort_precomputed() && !active_camera->is_undistort_prepared();
                             const auto lookup = getOrQueueGTComparisonImage({.camera_uid = camera->uid(),
+                                                                             .camera_view_index = active_view_index,
                                                                              .mode = gt_mode,
-                                                                             .image_path = camera->depth_path(),
+                                                                             .image_path = active_camera->depth_path(),
                                                                              .preview_max_dimension = preview_max_dimension,
                                                                              .image_size = preview_gt_size,
                                                                              .undistort_requested = undistort_requested,
                                                                              .undistort_params = undistort_requested
-                                                                                                     ? camera->undistort_params()
+                                                                                                     ? active_camera->undistort_params()
                                                                                                      : lfs::core::UndistortParams{},
                                                                              .depth_visualization_mode = frame_settings.depth_visualization_mode,
                                                                              .background_color = frame_settings.background_color,
-                                                                             .camera = camera,
+                                                                             .camera = active_camera,
                                                                              .image_loader = {}});
                             gt_image = lookup.image;
                             if (lookup.status == GTComparisonImageStatus::Loading) {
@@ -3591,22 +3755,23 @@ namespace lfs::vis {
                             }
                         }
                     } else {
-                        if (!camera->has_normal()) {
+                        if (!active_camera->has_normal()) {
                             gt_error = "Normal GT comparison requires a normal map for the selected camera";
                         } else {
                             const bool undistort_requested =
-                                camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
-                                camera->is_undistort_precomputed() && !camera->is_undistort_prepared();
+                                active_camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
+                                active_camera->is_undistort_precomputed() && !active_camera->is_undistort_prepared();
                             const auto lookup = getOrQueueGTComparisonImage({.camera_uid = camera->uid(),
+                                                                             .camera_view_index = active_view_index,
                                                                              .mode = gt_mode,
-                                                                             .image_path = camera->normal_path(),
+                                                                             .image_path = active_camera->normal_path(),
                                                                              .preview_max_dimension = preview_max_dimension,
                                                                              .image_size = preview_gt_size,
                                                                              .undistort_requested = undistort_requested,
                                                                              .undistort_params = undistort_requested
-                                                                                                     ? camera->undistort_params()
+                                                                                                     ? active_camera->undistort_params()
                                                                                                      : lfs::core::UndistortParams{},
-                                                                             .camera = camera,
+                                                                             .camera = active_camera,
                                                                              .image_loader = {}});
                             gt_image = lookup.image;
                             if (lookup.status == GTComparisonImageStatus::Loading) {
@@ -3665,7 +3830,7 @@ namespace lfs::vis {
                             const glm::mat4 scene_transform =
                                 detail::currentSceneTransform(scene_manager, camera->uid());
                             const auto render_camera =
-                                detail::buildGTRenderCamera(*camera, render_gt_size, scene_transform);
+                                detail::buildGTRenderCamera(*active_camera, render_gt_size, scene_transform);
                             if (render_camera) {
                                 request.frame_view.rotation = render_camera->rotation;
                                 request.frame_view.translation = render_camera->translation;
@@ -3673,6 +3838,27 @@ namespace lfs::vis {
                                 request.frame_view.orthographic = false;
                                 request.frame_view.ortho_scale = lfs::rendering::DEFAULT_ORTHO_SCALE;
                                 request.equirectangular = render_camera->equirectangular;
+                            }
+
+                            const bool gt_rgba_solid_composite = [&]() {
+                                if (!camera || !camera->has_alpha() || !trainer_manager)
+                                    return false;
+                                const auto* trainer = trainer_manager->getTrainer();
+                                if (!trainer)
+                                    return false;
+                                const auto& opt = trainer->getParams().optimization;
+                                return opt.mask_mode == lfs::core::param::MaskMode::None && opt.use_alpha_as_mask;
+                            }();
+                            const bool gt_composite_skysphere =
+                                gtComparisonUsesRGBReference(gt_mode) &&
+                                frame_settings.environment_mode == EnvironmentBackgroundMode::Skysphere &&
+                                has_learned_skybox &&
+                                render_camera.has_value() &&
+                                !gt_rgba_solid_composite &&
+                                !frame_settings.point_cloud_mode &&
+                                has_visible_gaussian_model;
+                            if (gt_composite_skysphere) {
+                                request.transparent_background = true;
                             }
 
                             RenderedPanel compare_panel{};
@@ -3978,6 +4164,65 @@ namespace lfs::vis {
 
                             if (compare_panel.image || compare_panel.external_image_view != VK_NULL_HANDLE) {
                                 if (gtComparisonUsesRGBReference(gt_mode)) {
+                                    if (gt_composite_skysphere && !compare_placeholder && learned_skybox) {
+                                        std::shared_ptr<lfs::core::Tensor> rgba_image = compare_panel.image;
+                                        if (!rgba_image &&
+                                            compare_panel.external_image_view != VK_NULL_HANDLE &&
+                                            vksplat_viewport_renderer_ &&
+                                            context.vulkan_context) {
+                                            auto read = vksplat_viewport_renderer_->readOutputImageRgba(
+                                                *context.vulkan_context,
+                                                VksplatViewportRenderer::OutputSlot::SplitRight);
+                                            if (read && *read) {
+                                                rgba_image = std::move(*read);
+                                            } else {
+                                                LOG_WARN("VkSplat GT comparison skysphere readback failed: {}",
+                                                         read ? "missing image payload" : read.error());
+                                            }
+                                        }
+                                        if (rgba_image && rgba_image->is_valid() && rgba_image->ndim() == 3 &&
+                                            (rgba_image->size(2) == 4 || rgba_image->size(0) == 4)) {
+                                            const bool is_hwc = rgba_image->size(2) == 4;
+                                            const int img_h = static_cast<int>(is_hwc ? rgba_image->size(0) : rgba_image->size(1));
+                                            const int img_w = static_cast<int>(is_hwc ? rgba_image->size(1) : rgba_image->size(2));
+                                            lfs::rendering::EnvironmentCompositeBandParams env_params{};
+                                            env_params.camera_rotation = render_camera->rotation;
+                                            env_params.full_size = {img_w, img_h};
+                                            env_params.equirectangular_view = render_camera->equirectangular;
+                                            env_params.orthographic = false;
+                                            env_params.exposure = frame_settings.environment_exposure;
+                                            env_params.rotation_degrees = frame_settings.environment_rotation_degrees;
+                                            env_params.skybox_world_to_data = skyboxWorldToData(frame_ctx.scene_state);
+                                            if (render_camera->intrinsics.has_value()) {
+                                                const float sx = static_cast<float>(img_w) /
+                                                                 static_cast<float>(std::max(render_gt_size.x, 1));
+                                                const float sy = static_cast<float>(img_h) /
+                                                                 static_cast<float>(std::max(render_gt_size.y, 1));
+                                                env_params.focal_x = render_camera->intrinsics->focal_x * sx;
+                                                env_params.focal_y = render_camera->intrinsics->focal_y * sy;
+                                                env_params.center_x = render_camera->intrinsics->center_x * sx;
+                                                env_params.center_y = render_camera->intrinsics->center_y * sy;
+                                            } else {
+                                                const auto [fx, fy] = lfs::rendering::computePixelFocalLengths(
+                                                    {img_w, img_h}, frame_settings.focal_length_mm);
+                                                env_params.focal_x = fx;
+                                                env_params.focal_y = fy;
+                                                env_params.center_x = static_cast<float>(img_w) * 0.5f;
+                                                env_params.center_y = static_cast<float>(img_h) * 0.5f;
+                                            }
+                                            if (auto composited = lfs::rendering::compositeSkyboxOverRgbaFloat(
+                                                    *learned_skybox, env_params, *rgba_image,
+                                                    compare_panel.metadata.flip_y);
+                                                composited) {
+                                                compare_panel.image = std::make_shared<lfs::core::Tensor>(std::move(*composited));
+                                                compare_panel.flip_y = compare_panel.metadata.flip_y;
+                                                compare_panel.external_image_view = VK_NULL_HANDLE;
+                                                compare_panel.external_image_generation = 0;
+                                            } else {
+                                                LOG_WARN("GT comparison skysphere composite failed: {}", composited.error());
+                                            }
+                                        }
+                                    }
                                     bool compare_panel_ppisp_applied = false;
                                     if (!compare_panel.image &&
                                         compare_panel.external_image_view != VK_NULL_HANDLE &&
@@ -4576,9 +4821,22 @@ namespace lfs::vis {
             }
         } else if (has_visible_gaussian_model && hasRenderableGaussians(model)) {
             auto request = buildViewportRenderRequest(frame_ctx, render_size);
+            if (context.offscreen_capture)
+                request.overlay = {};
             request.raster_backend =
                 lfs::rendering::normalizeViewerRasterBackend(request.raster_backend, request.gut);
             request.gut = lfs::rendering::isGutBackend(request.raster_backend);
+            // Scale the raster footprint from the export's reference pixels to render pixels.
+            if (context.offscreen_capture)
+                request.frame_view.rasterization_scale = offscreen_rasterization_scale;
+            // HiGS preview may use a representative depth for a macro-tile batch.
+            const bool depth_effect = (context.on_screen || context.offscreen_capture) &&
+                                      cameraEffectsNeedDepth(frame_settings) &&
+                                      viewportDepthOfFieldEligible(frame_settings, scene_manager);
+            if (depth_effect && !request.gut) {
+                request.require_exact_depth = true;
+                request.exact_depth_sample_mask.clear();
+            }
             std::vector<std::uint32_t> lod_touched_chunks;
             if (lfs::rendering::isVkSplatBackend(request.raster_backend) &&
                 context.vulkan_context &&
@@ -4587,7 +4845,12 @@ namespace lfs::vis {
             }
 
             const bool has_lod_tree = model && model->lod_tree && model->lod_tree->has_tree();
-            if (has_lod_tree) {
+            std::shared_ptr<const lfs::core::SplatData> offscreen_leaves;
+            if (context.offscreen_capture) {
+                offscreen_leaves = lodLeafRenderView(*model);
+                if (offscreen_leaves)
+                    model = offscreen_leaves.get();
+            } else if (has_lod_tree) {
                 // Debug colors stay on the GPU path: the selector emits
                 // per-node levels alongside indices.
                 const bool prefer_gpu_lod =
@@ -4794,23 +5057,30 @@ namespace lfs::vis {
                     if (!vksplat_viewport_renderer_) {
                         vksplat_viewport_renderer_ = std::make_unique<VksplatViewportRenderer>();
                     }
+                    const auto output_slot = context.offscreen_capture
+                                                 ? VksplatViewportRenderer::OutputSlot::Preview
+                                                 : VksplatViewportRenderer::OutputSlot::Main;
                     const auto publish_vksplat_result = [&](const VksplatViewportRenderer::RenderResult& render_result) -> VulkanFrameResult {
-                        // Passive previews already advanced the refresh clock
-                        // when requested. Resetting it again after a parked
-                        // retry adds that delay to every subsequent interval.
-                        if (is_training && (frame_dirty & ~DirtyFlag::SPLATS) != 0)
-                            frame_lifecycle_service_.restartTrainingRefresh();
-                        vksplat_stale_frame_guard_.onSuccess();
+                        if (!context.offscreen_capture) {
+                            // Passive previews already advanced the refresh clock
+                            // when requested. Resetting it again after a parked
+                            // retry adds that delay to every subsequent interval.
+                            if (is_training && (frame_dirty & ~DirtyFlag::SPLATS) != 0)
+                                frame_lifecycle_service_.restartTrainingRefresh();
+                            vksplat_stale_frame_guard_.onSuccess();
+                        }
                         render_lock.reset();
-                        note_lod_page_generation(render_result.lod_page_generation);
-                        note_vksplat_render_progress(render_result);
+                        if (!context.offscreen_capture) {
+                            note_lod_page_generation(render_result.lod_page_generation);
+                            note_vksplat_render_progress(render_result);
+                        }
                         const bool transparent_viewer_compositing =
                             environmentBackgroundUsesTransparentViewerCompositing(frame_settings, has_learned_skybox);
                         lfs::rendering::FrameMetadata metadata{};
                         metadata.valid = true;
                         metadata.flip_y = render_result.flip_y;
 
-                        const auto publish_mesh_frame_for_vksplat = [&]() {
+                        const auto publish_mesh_frame_for_vksplat = [&](VkImageView color_view, std::uint64_t color_generation) {
                             // VkSplat returns before the shared mesh-frame setup below.
                             // Republish here so overlays and mesh/environment passes see
                             // the current camera and splat depth view.
@@ -4824,6 +5094,10 @@ namespace lfs::vis {
                                     learned_skybox);
                                 populate_split_mesh_panels(mesh_frame);
                                 if (render_result.depth_image_view != VK_NULL_HANDLE) {
+                                    if (request.gut || render_result.full_exact_depth) {
+                                        mesh_frame.dof_color_view = color_view;
+                                        mesh_frame.dof_color_generation = color_generation;
+                                    }
                                     mesh_frame.depth_blit.external_image_view = render_result.depth_image_view;
                                     mesh_frame.depth_blit.external_image_generation = render_result.depth_generation;
                                     mesh_frame.depth_blit.depth_is_ndc = false;
@@ -4843,8 +5117,11 @@ namespace lfs::vis {
                                     mesh_frame.depth_blit.uv_clamp_max =
                                         outputUvClampMax(depth_valid, depth_alloc);
                                 }
-                                setVulkanMeshFrame(std::move(mesh_frame));
-                            } else {
+                                if (context.offscreen_mesh_frame)
+                                    *context.offscreen_mesh_frame = std::move(mesh_frame);
+                                else
+                                    setVulkanMeshFrame(std::move(mesh_frame));
+                            } else if (!context.offscreen_capture) {
                                 clearVulkanMeshFrame();
                             }
                         };
@@ -4852,7 +5129,7 @@ namespace lfs::vis {
                         const lfs::rendering::FrameView capture_frame_view = request.frame_view;
                         const bool use_skybox_capture =
                             transparent_viewer_compositing &&
-                            frame_settings.environment_mode == EnvironmentBackgroundMode::Skybox &&
+                            frame_settings.environment_mode == EnvironmentBackgroundMode::Skysphere &&
                             has_learned_skybox;
                         const glm::mat3 capture_skybox_world_to_data = skyboxWorldToData(frame_ctx.scene_state);
                         const auto make_capture_composite_request =
@@ -4883,11 +5160,9 @@ namespace lfs::vis {
                         if (frame_settings.apply_appearance_correction) {
                             auto image = transparent_viewer_compositing
                                              ? vksplat_viewport_renderer_->readOutputImageRgba(
-                                                   *context.vulkan_context,
-                                                   VksplatViewportRenderer::OutputSlot::Main)
+                                                   *context.vulkan_context, output_slot)
                                              : vksplat_viewport_renderer_->readOutputImage(
-                                                   *context.vulkan_context,
-                                                   VksplatViewportRenderer::OutputSlot::Main);
+                                                   *context.vulkan_context, output_slot);
                             if (image && *image) {
                                 auto corrected_image = applyViewportAppearanceCorrection(
                                     std::move(*image),
@@ -4898,6 +5173,15 @@ namespace lfs::vis {
                                     std::move(corrected_image),
                                     "VkSplat viewport PPISP correction");
                                 if (corrected_image && corrected_image->is_valid()) {
+                                    if (context.offscreen_capture) {
+                                        publish_mesh_frame_for_vksplat(VK_NULL_HANDLE, render_result.generation);
+                                        return {.image = std::move(corrected_image),
+                                                .image_generation = render_result.generation,
+                                                .size = render_result.size,
+                                                .flip_y = render_result.flip_y,
+                                                .matches_viewport_extent = true,
+                                                .rendered = true};
+                                    }
                                     vulkan_viewport_image_ = corrected_image;
                                     ++vulkan_viewport_image_generation_;
                                     if (vulkan_viewport_image_generation_ == 0) {
@@ -4965,7 +5249,7 @@ namespace lfs::vis {
                                     queueCameraMetricsRefreshIfStale(scene_manager);
                                     viewport_interaction_context_.scene_manager = scene_manager;
                                     split_view_service_.updateInfo(FrameResources{});
-                                    publish_mesh_frame_for_vksplat();
+                                    publish_mesh_frame_for_vksplat(VK_NULL_HANDLE, vulkan_viewport_image_generation_);
                                     release_inactive_split_outputs();
                                     release_inactive_point_cloud();
 
@@ -4984,6 +5268,20 @@ namespace lfs::vis {
                             }
                         }
 
+                        if (context.offscreen_capture) {
+                            publish_mesh_frame_for_vksplat(render_result.image_view, render_result.generation);
+                            return {.external_image = render_result.image,
+                                    .external_image_view = render_result.image_view,
+                                    .external_image_layout = render_result.image_layout,
+                                    .external_image_generation = render_result.generation,
+                                    .completion_semaphore = render_result.completion_semaphore,
+                                    .completion_value = render_result.completion_value,
+                                    .size = render_result.size,
+                                    .alloc_size = render_result.alloc_size,
+                                    .flip_y = render_result.flip_y,
+                                    .matches_viewport_extent = true,
+                                    .rendered = true};
+                        }
                         clearVulkanViewportImageState(render_result.size,
                                                       render_result.flip_y,
                                                       render_result.alloc_size);
@@ -5057,7 +5355,7 @@ namespace lfs::vis {
                         viewport_interaction_context_.scene_manager = scene_manager;
                         split_view_service_.updateInfo(FrameResources{});
 
-                        publish_mesh_frame_for_vksplat();
+                        publish_mesh_frame_for_vksplat(render_result.image_view, render_result.generation);
                         release_inactive_split_outputs();
                         release_inactive_point_cloud();
 
@@ -5083,6 +5381,7 @@ namespace lfs::vis {
                         // Reusing its flags after a tree selection change retains
                         // the previous object's contour, including on deselection.
                         !request.overlay.markers.show_object_outline && !last_vksplat_object_outline_ &&
+                        isolation_revision == last_vksplat_isolation_revision_ &&
                         (frame_dirty & DirtyFlag::SELECTION) != 0 &&
                         (frame_dirty == DirtyFlag::SELECTION ||
                          (is_training && (non_overlay_dirty & ~DirtyFlag::SPLATS) == 0)) &&
@@ -5125,14 +5424,20 @@ namespace lfs::vis {
                             *model,
                             request,
                             force_input_upload,
-                            VksplatViewportRenderer::OutputSlot::Main,
+                            output_slot,
                             synchronize_vksplat_input_upload);
                     } catch (const std::exception& e) {
                         render_result = std::unexpected(std::format("VkSplat render threw: {}", e.what()));
                         lfs::core::Tensor::trim_memory_pool();
                     }
+                    if (context.offscreen_capture) {
+                        if (!render_result)
+                            throw std::runtime_error(render_result.error());
+                        return publish_vksplat_result(*render_result);
+                    }
                     if (render_result) {
                         last_vksplat_object_outline_ = request.overlay.markers.show_object_outline;
+                        last_vksplat_isolation_revision_ = isolation_revision;
                         noteImportRenderFrame(scene_manager->getScene().renderGeneration(), render_error);
                         last_logged_vksplat_render_error_.clear();
                         return publish_vksplat_result(*render_result);
@@ -5177,6 +5482,16 @@ namespace lfs::vis {
             // If panel preparation fails, never fall through to the full-frame
             // renderer and dereference that absent aggregate model.
             render_error = "No full-frame Gaussian model is available for rendering";
+        }
+
+        if (context.offscreen_capture) {
+            if (!render_error.empty() || !context.offscreen_mesh_frame)
+                return {};
+            if (rendered_image)
+                return {.offscreen_unsupported = true};
+            *context.offscreen_mesh_frame = populateMeshFrame(
+                frame_ctx, frame_settings, pending_split_view, environment_map_path, learned_skybox);
+            return {.size = render_size, .matches_viewport_extent = true, .rendered = true};
         }
 
         if (rendered_image && !rendered_image_contains_ground_truth) {
@@ -5541,6 +5856,155 @@ namespace lfs::vis {
             tensor->set_name(debug_name);
             return std::move(*tensor);
         };
+    }
+
+    void RenderingManager::clearSelectionIsolationView() {
+        std::lock_guard lock(isolation_mutex_);
+        isolation_view_.reset();
+        isolation_view_key_ = {};
+    }
+
+    bool RenderingManager::applySelectionIsolation(SceneManager& scene_manager, SceneRenderState& state,
+                                                   const bool enabled, const SplitViewMode split_mode) {
+        const auto* source = state.combined_model;
+        const auto* trainer = scene_manager.getTrainerManager();
+        const bool eligible = enabled && !splitViewUsesNodeComparison(split_mode) && !independent_panel_overrides_ &&
+                              source && !source->lod_tree && state.has_selection && state.selection_mask &&
+                              state.selection_mask->numel() == source->size() &&
+                              !(scene_manager.hasDataset() && trainer && trainer->isTrainingActive());
+        if (!eligible) {
+            clearSelectionIsolationView();
+            return false;
+        }
+
+        const auto& scene = scene_manager.getScene();
+        const IsolationViewKey key{source, state.selection_mask, scene.selectionGeneration(),
+                                   scene.renderGeneration(), source->deleted_mask_version(),
+                                   source == temporal_sample_.get() ? temporal_sample_revision_ : 0};
+        std::lock_guard lock(isolation_mutex_);
+        if (!isolation_view_ || isolation_view_key_ != key) {
+            auto hidden = state.selection_mask->to(core::DataType::Bool).logical_not();
+            if (hidden.device() != source->means_raw().device())
+                hidden = hidden.to(source->means_raw().device());
+            if (source->deleted_mask_matches_size())
+                hidden = hidden.logical_or(source->deleted());
+            // Publish a dense mask so readers never materialize deferred tensors concurrently.
+            isolation_view_ = std::make_shared<const core::SplatData>(
+                source->render_with_deleted_mask(hidden.contiguous(), ++isolation_revision_));
+            isolation_view_key_ = key;
+        }
+
+        state.combined_model = isolation_view_.get();
+        state.owned_combined_model = isolation_view_;
+        return true;
+    }
+
+    SceneRenderState RenderingManager::buildSelectionRenderState(SceneManager& scene_manager, const bool match_isolation) {
+        auto state = scene_manager.buildRenderState();
+        // Script-created splats can be editable before a file import sets the scene content type.
+        if (!state.combined_model)
+            state.combined_model = scene_manager.getModelForRendering();
+        applyTemporalPoseToSceneState(&scene_manager, state);
+        if (match_isolation) {
+            const auto [enabled, split_mode] = selectionIsolationSettings();
+            (void)applySelectionIsolation(scene_manager, state, enabled, split_mode);
+        }
+        return state;
+    }
+
+    std::pair<bool, SplitViewMode> RenderingManager::selectionIsolationSettings() const {
+        std::lock_guard lock(settings_mutex_);
+        return {settings_.isolate_selected_gaussians, settings_.split_view_mode};
+    }
+
+    bool RenderingManager::selectionIsolationEnabled() const {
+        return selectionIsolationSettings().first;
+    }
+
+    core::Tensor RenderingManager::selectionVisibility(SceneManager& scene_manager, const bool match_isolation) {
+        const auto [enabled, split_mode] = selectionIsolationSettings();
+        const bool isolation_requested = match_isolation && enabled;
+        if (!temporal_splat_seconds_ && !isolation_requested)
+            return {};
+        auto render_lock = acquireLiveModelRenderLock(&scene_manager);
+        auto state = buildSelectionRenderState(scene_manager);
+        if (!state.combined_model)
+            return {};
+        const bool temporal = state.combined_model == temporal_sample_.get();
+        const bool isolated = isolation_requested &&
+                              applySelectionIsolation(scene_manager, state, true, split_mode);
+        const auto* model = state.combined_model;
+        core::Tensor visible;
+        if (temporal) {
+            const auto& logits = model->opacity_raw();
+            logits.sync_to_stream(core::getCurrentCUDAStream());
+            visible = logits.flatten().gt(core::temporal_hidden_logit);
+        }
+        if (isolated) {
+            auto live = model->deleted().logical_not();
+            if (visible.is_valid())
+                live.and_live_(visible);
+            return live;
+        }
+        return visible;
+    }
+
+    void RenderingManager::applyTemporalPoseToSceneState(SceneManager* scene_manager, SceneRenderState& scene_state) {
+        const auto* model = scene_state.combined_model;
+        if (!scene_manager || !model || !temporal_splat_seconds_)
+            return;
+        const auto& scene = scene_manager->getScene();
+        const auto slots = scene.getCombinedSplatNodeSlots(model);
+        std::vector<TemporalMotionSlotKey> current_slots;
+        current_slots.reserve(slots.size());
+        for (const auto& slot : slots) {
+            const auto* source = slot.node ? slot.node->model.get() : nullptr;
+            current_slots.push_back(TemporalMotionSlotKey{
+                .uuid = slot.node ? slot.node->uuid : core::Uuid{},
+                .model = source,
+                .count = source ? source->size() : 0,
+                .rows = source ? static_cast<const void*>(source->temporal_rows.get()) : nullptr,
+                .timeline = source ? static_cast<const void*>(source->playback_timeline.get()) : nullptr,
+            });
+        }
+        if (temporal_sample_live_revision_ || temporal_source_ != model || temporal_motion_slots_ != current_slots) {
+            temporal_sample_live_revision_.reset();
+            temporal_motion_gpu_ = uploadTemporalMotion(scene, *model, temporal_motion_ranges_);
+            temporal_source_ = model;
+            temporal_motion_slots_ = std::move(current_slots);
+            temporal_sample_.reset();
+            temporal_sample_seconds_.reset();
+        }
+        if (temporal_motion_gpu_.is_valid()) {
+            const auto generation = scene.renderGeneration();
+            if (!temporal_sample_ || temporal_sample_seconds_ != temporal_splat_seconds_ || temporal_source_generation_ != generation ||
+                temporal_sample_->deleted_mask_version() != model->deleted_mask_version()) {
+                std::vector<lfs::training::TemporalRasterRange> ranges;
+                if (!temporal_motion_ranges_.empty()) {
+                    ranges.reserve(temporal_motion_ranges_.size());
+                    for (const auto& [uuid, count, timeline] : temporal_motion_ranges_) {
+                        const auto preview = temporal_preview_times_.find(uuid);
+                        const double seconds = preview == temporal_preview_times_.end()
+                                                   ? *temporal_splat_seconds_
+                                                   : preview->second;
+                        lfs::training::append_playback_ranges(ranges, count, timeline.get(), seconds);
+                    }
+                }
+                const cudaStream_t stream =
+                    vksplat_viewport_renderer_ ? vksplat_viewport_renderer_->renderStream() : nullptr;
+                auto pose = lfs::training::deform_temporal_tensors(
+                    model->means_raw(), model->rotation_raw(), model->opacity_raw(),
+                    {.motion = temporal_motion_gpu_, .gradient = {}, .seconds = *temporal_splat_seconds_, .batch_pose = nullptr},
+                    stream, makeViewerSplatTensorAllocator(), ranges);
+                temporal_sample_ = std::make_shared<const core::SplatData>(
+                    model->render_pose(std::move(pose.means), std::move(pose.rotations), std::move(pose.logits)));
+                ++temporal_sample_revision_;
+                temporal_sample_seconds_ = temporal_splat_seconds_;
+                temporal_source_generation_ = generation;
+            }
+            scene_state.combined_model = temporal_sample_.get();
+            scene_state.owned_combined_model = temporal_sample_;
+        }
     }
 
 } // namespace lfs::vis

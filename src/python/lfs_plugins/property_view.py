@@ -81,6 +81,11 @@ NUMBER_PROPS = (
     "scale_reg",
     "tv_loss_weight",
     "init_scaling",
+    "flat_init_ratio",
+    "flat_init_tangent_scale",
+    "max_flatness_ratio",
+    "max_elongation_ratio",
+    "lidar_solid_opacity",
     "init_num_pts",
     "init_extent",
     "init_mesh_resolution",
@@ -99,13 +104,17 @@ BOOL_PROPS = (
     "invert_masks",
     "use_alpha_as_mask",
     "use_depth_loss",
+    "use_lidar_priors",
+    "lidar_solid_field",
     "depth_auto_generate",
     "use_normal_loss",
     "normal_auto_generate",
+    "flat_init",
     "enable_sparsity",
     "gut",
     "undistort",
     "mip_filter",
+    "export_sky_shell",
     "ppisp",
     "ppisp_exposure_from_exif",
     "ppisp_use_controller",
@@ -130,6 +139,7 @@ BESPOKE_OR_HIDDEN = {
     "lambda_dssim": "scrub slider",
     "init_opacity": "scrub slider",
     "depth_loss_mode": "bespoke fixed-value string select",
+    "training_profile": "bespoke profile preset select",
     "strategy": "strategy conflict-confirmation select",
     "ppisp_controller_activation_step": "derived -1 schedule semantics",
     "bg_modulation": "legacy mirror controlled by bg_mode",
@@ -194,6 +204,9 @@ BASIC_RUNS = (
     _run("basic_depth_toggle", "use_depth_loss"),
     _run(
         "basic_depth_weight",
+        "use_lidar_priors",
+        "lidar_solid_field",
+        "lidar_solid_opacity",
         "depth_auto_generate",
         "depth_loss_weight",
         visibility_condition_id="dep_depth_loss",
@@ -220,6 +233,11 @@ BASIC_RUNS = (
     _run("basic_gut", "gut", disabled_condition_id="gut_disabled"),
     _run("basic_mip_filter", "mip_filter"),
     _run("bg_mode", "bg_mode"),
+    _run(
+        "bg_skysphere_shell",
+        "export_sky_shell",
+        visibility_condition_id="dep_bg_skysphere",
+    ),
 )
 
 APPEARANCE_RUNS = (
@@ -305,7 +323,16 @@ LOSS_RUNS = (
 )
 
 INIT_RUNS = (
-    _run("init_main", "init_scaling", "random"),
+    _run(
+        "init_main",
+        "init_scaling",
+        "flat_init",
+        "flat_init_ratio",
+        "flat_init_tangent_scale",
+        "max_flatness_ratio",
+        "max_elongation_ratio",
+        "random",
+    ),
     _run(
         "init_random",
         "init_num_pts",

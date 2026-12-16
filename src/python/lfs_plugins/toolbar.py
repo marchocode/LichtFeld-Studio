@@ -857,8 +857,11 @@ class _GizmoToolbarController:
                 _button_record("align-preview", "model_alignment_preview", "", _icon_src("scene/visible"),
                                tooltip_key="align.preview", tooltip_text="Preview alignment",
                                enabled=alignment.can_apply),
+                _button_record("align-pairs", "model_alignment_pairs", "", _icon_src("layout-list"),
+                               tooltip_key="align.pair_choose", tooltip_text="Choose a matching pair",
+                               enabled=alignment.has_pairs, separator_before=True),
                 _button_record("align-clear", "model_alignment_clear", "", _icon_src("reset"),
-                               tooltip_key="align.clear", tooltip_text="Clear", enabled=True, separator_before=True),
+                               tooltip_key="align.clear", tooltip_text="Clear", enabled=True),
             ]
             controls = (
                 ("swap", "align.swap_roles" if can_swap else "align.swap_unavailable", "Swap the fixed and moving models", "",
@@ -1279,6 +1282,17 @@ class _GizmoToolbarController:
             return
         if action == "model_alignment_apply":
             lf.ui.apply_model_alignment()
+            return
+        if action == "model_alignment_pairs":
+            pairs = lf.ui.get_model_alignment_pairs()
+            if pairs:
+                items = [
+                    {"label": lf.ui.tr("align.pair_menu_complete" if complete else "align.pair_menu_unmatched").format(number),
+                     "action": str(number)}
+                    for number, complete in pairs
+                ]
+                x, y = lf.ui.get_mouse_screen_pos()
+                lf.ui.show_context_menu(items, x, y, lambda number: lf.ui.select_model_alignment_pair(int(number)))
             return
         if action == "model_alignment_clear":
             lf.ui.clear_model_alignment_points()
@@ -1718,6 +1732,14 @@ class _ViewportToolbarController:
             lambda: _ui_label("toolbar.roi_growth_inside", "ROI growth inside"),
         )
         model.bind_func(
+            "cropbox_lr_scale_percent",
+            lambda: f"{round(self._cropbox_lr_scale * 100.0):.0f}%",
+        )
+        model.bind_func(
+            "cropbox_loss_weight_percent",
+            lambda: f"{round(self._cropbox_loss_weight * 100.0):.0f}%",
+        )
+        model.bind_func(
             "cropbox_growth_inside_percent",
             lambda: (
                 f"{round(self._cropbox_growth_inside * 100.0):.0f}%"
@@ -1956,8 +1978,14 @@ class _ViewportToolbarController:
             return dirty
         _node_name, _enabled, _available, lr_scale, loss_weight, growth_inside, crop_at_end = cropbox_toolbar_signature
 
-        dirty |= self._sync_value("cropbox_lr_scale", float(lr_scale))
-        dirty |= self._sync_value("cropbox_loss_weight", float(loss_weight))
+        if self._sync_value("cropbox_lr_scale", float(lr_scale)):
+            dirty = True
+            if self._handle:
+                self._handle.dirty("cropbox_lr_scale_percent")
+        if self._sync_value("cropbox_loss_weight", float(loss_weight)):
+            dirty = True
+            if self._handle:
+                self._handle.dirty("cropbox_loss_weight_percent")
         if self._sync_value("cropbox_growth_inside", float(growth_inside)):
             dirty = True
             if self._handle:
@@ -2123,8 +2151,8 @@ class _ViewportToolbarController:
             return
 
         self._sync_value(name, parsed)
-        if name == "cropbox_growth_inside" and self._handle:
-            self._handle.dirty("cropbox_growth_inside_percent")
+        if self._handle:
+            self._handle.dirty(f"{name}_percent")
         self._last_toolbar_signature = None
         if self._handle:
             request_update = getattr(self._handle, "request_update", None)
@@ -2270,7 +2298,7 @@ class _ViewportToolbarController:
             align_split_mode = split_mode
             if alignment.active:
                 align_split_mode = (split_mode, alignment.linked, alignment.display_mode,
-                                    alignment.can_swap_roles, alignment.can_delete_pair, alignment.can_undo)
+                                    alignment.can_swap_roles, alignment.can_delete_pair, alignment.can_undo, alignment.has_pairs)
             align_can_apply = alignment.can_apply if alignment.active else bool(call(False, getattr(lf.ui, "can_apply_align", None)))
             align_axis_snap = bool(call(True, getattr(lf.ui, "get_align_axis_snap", None)))
             align_edge_to_axis = lf.ui.get_align_edge_to_axis()
@@ -2412,6 +2440,7 @@ class _ViewportToolbarController:
             "model_alignment_preview",
             "model_alignment_apply",
             "model_alignment_clear",
+            "model_alignment_pairs",
             "align_toggle_preview",
             "align_apply",
             "align_clear",

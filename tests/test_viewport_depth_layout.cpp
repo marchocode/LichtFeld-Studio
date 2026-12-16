@@ -4,13 +4,17 @@
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
 #include "gui/gui_focus_state.hpp"
+#include "gui/gui_manager.hpp"
 #include "gui/panel_input_utils.hpp"
 #include "gui/rml_viewport_overlay.hpp"
 #include "gui/rmlui/rml_theme.hpp"
 #include "gui/viewport_gizmo_geometry.hpp"
 #include "input/frame_input_buffer.hpp"
+#include "licht_test_support.hpp"
+#include "scene/scene_manager.hpp"
 #include "theme/theme.hpp"
 #include "visualizer/app_store.hpp"
+#include "visualizer/visualizer_impl.hpp"
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/ElementDocument.h>
 #include <RmlUi/Core/ElementText.h>
@@ -284,6 +288,18 @@ namespace {
                         bar_pos.y + bar_size.y <= rail_pos.y || bar_pos.y >= rail_pos.y + rail_size.y);
             EXPECT_LE(bar_pos.y + bar_size.y, 668 * 1.5f);
             expectClearOfGizmo();
+
+            auto* content = document_->GetElementById("viewport-content");
+            for (const auto* corner : {"has-left-dock-corner", "has-right-dock-corner"}) {
+                SCOPED_TRACE(classes);
+                SCOPED_TRACE(corner);
+                content->SetClass(corner, true);
+                context_->Update();
+                EXPECT_LE(top() + panel()->GetBox().GetSize(Rml::BoxArea::Border).y, (668 - 28) * 1.5f);
+                content->SetClass(corner, false);
+                context_->Update();
+                EXPECT_FLOAT_EQ(top(), bar_pos.y);
+            }
         }
     }
 
@@ -398,6 +414,58 @@ namespace {
         if (!original_theme.empty()) {
             EXPECT_TRUE(lfs::vis::setThemeByName(original_theme));
         }
+    }
+
+    TEST_F(ViewportDepthLayoutTest, TemporalSourceScrubsWhileDraggingTheViewportSlider) {
+        lfs::vis::ViewerOptions options;
+        options.show_startup_overlay = false;
+        options.safe_mode = true;
+        lfs::vis::VisualizerImpl viewer(options);
+        auto& scene = viewer.getSceneManager()->getScene();
+        auto& sequencer = viewer.getGuiManager()->sequencerUI();
+        auto model = lfs::test::licht::make_splat(1);
+        model->temporal_rows = std::make_shared<const std::vector<lfs::core::TemporalSplatRow>>(1);
+        model->temporal_time_range = lfs::core::TemporalSplatTimeRange{0.0, 1.0};
+        const auto id = scene.addSplat("temporal source", std::move(model));
+        ASSERT_NE(id, lfs::core::NULL_NODE);
+        const auto uuid = scene.getNodeById(id)->uuid;
+
+        const auto path = std::filesystem::path(PROJECT_ROOT_PATH) / "src/visualizer/gui/rmlui/resources/viewport_overlay.rml";
+        real_context_ = Rml::CreateContext("viewport_depth_layout_real", {920, 840}, &renderer_);
+        ASSERT_NE(real_context_, nullptr);
+        std::ifstream input(path);
+        ASSERT_TRUE(input);
+        const std::string markup((std::istreambuf_iterator<char>(input)), {});
+        auto* const doc = real_context_->LoadDocumentFromMemory(markup, rmlSourceUrl(path));
+        ASSERT_NE(doc, nullptr);
+        lfs::vis::gui::ViewportDepthLayoutTestAccess::attach(overlay_, doc);
+        doc->Show();
+        overlay_.setSourceTransport(sequencer, sequencer.plySourceTransport(uuid));
+        real_context_->Update();
+
+        auto* const slider = doc->GetElementById("ply-source-frame");
+        ASSERT_TRUE(slider && slider->IsVisible(true));
+        Rml::Element* thumb = nullptr;
+        for (int child = 0; child < slider->GetNumChildren(true); ++child) {
+            auto* element = slider->GetChild(child);
+            if (element->GetTagName() == "sliderbar") {
+                thumb = element;
+                break;
+            }
+        }
+        ASSERT_NE(thumb, nullptr);
+        const auto left = thumb->GetAbsoluteOffset(Rml::BoxArea::Border) + thumb->GetBox().GetSize(Rml::BoxArea::Border) * 0.5f;
+        const auto travel = slider->GetBox().GetSize(Rml::BoxArea::Border).x * 0.7f;
+        ASSERT_GT(travel, 10.0f);
+        real_context_->ProcessMouseMove(int(left.x), int(left.y), 0);
+        real_context_->ProcessMouseButtonDown(0, 0);
+        real_context_->ProcessMouseMove(int(left.x + 5), int(left.y), 0);
+        real_context_->ProcessMouseMove(int(left.x + travel), int(left.y), 0);
+        const auto during_drag = sequencer.plySourceTransport(uuid);
+        ASSERT_TRUE(during_drag);
+        EXPECT_GT(during_drag->requested_frame, 0u);
+        real_context_->ProcessMouseButtonUp(0, 0);
+        EXPECT_EQ(sequencer.plySourceTransport(uuid), during_drag);
     }
 
     TEST_F(ViewportDepthLayoutTest, SideDockHandlesRemainReachableWhenNarrowAndScaled) {
@@ -581,13 +649,31 @@ namespace {
             if (auto* element = real_document->QuerySelector(std::format("[data-if='{}']", inactive)))
                 element->SetProperty("display", "none");
         lfs::vis::gui::ViewportDepthLayoutTestAccess::attach(overlay_, real_document);
-        const std::array cases{
-            std::pair{"transform-block", ".viewport-transform-panel"},
-            std::pair{"selection-block", ".viewport-transform-panel"},
-            std::pair{"depth-view-block", ".viewport-transform-panel"},
-            std::pair{"gt-compare-mode-block", ".viewport-transform-panel"},
-            std::pair{"viewport-export-block", ".viewport-transform-panel"},
+        struct PanelCase {
+            const char* id;
+            Rml::Element* block;
+            Rml::Element* panel;
+            Rml::ElementList controls;
         };
+        std::vector<PanelCase> cases;
+        for (const char* id : {"transform-block", "selection-block", "depth-view-block",
+                               "gt-compare-mode-block", "viewport-export-block"}) {
+            auto* block = real_document->GetElementById(id);
+            ASSERT_NE(block, nullptr) << id;
+            auto* panel = block->QuerySelector(".viewport-transform-panel");
+            ASSERT_NE(panel, nullptr) << id;
+            PanelCase item{id, block, panel, {}};
+            panel->QuerySelectorAll(item.controls, "button, input, select");
+            ASSERT_FALSE(item.controls.empty()) << id;
+            block->SetClass("hidden", true);
+            cases.push_back(std::move(item));
+        }
+        Rml::ElementList toolbar_controls;
+        real_document->QuerySelectorAll(toolbar_controls,
+                                        "#primary-utility-toolbar .icon-btn, #primary-utility-toolbar .toolbar-drag-handle, "
+                                        "#secondary-utility-toolbar .icon-btn, #secondary-utility-toolbar .toolbar-drag-handle");
+        ASSERT_FALSE(toolbar_controls.empty());
+        Rml::Element* visible_block = nullptr;
         const auto intersects = [](Rml::Element* a, Rml::Element* b) {
             const auto ap = a->GetAbsoluteOffset(Rml::BoxArea::Border), as = a->GetBox().GetSize(Rml::BoxArea::Border);
             const auto bp = b->GetAbsoluteOffset(Rml::BoxArea::Border), bs = b->GetBox().GetSize(Rml::BoxArea::Border);
@@ -622,17 +708,14 @@ namespace {
                         overlay_.setToolbarPanels(0, split ? half : width * scale, 5 * scale,
                                                   split, half, half);
                         lfs::vis::gui::ViewportDepthLayoutTestAccess::setToolbarPosition(overlay_, position);
-                        for (const auto& [id, selector] : cases) {
-                            auto* block = real_document->GetElementById(id);
-                            ASSERT_NE(block, nullptr);
-                            for (const auto& item : cases)
-                                real_document->GetElementById(item.first)->SetClass("hidden", item.first != id);
+                        for (const auto& [id, block, panel, controls] : cases) {
+                            if (visible_block)
+                                visible_block->SetClass("hidden", true);
                             block->SetClass("hidden", false);
+                            visible_block = block;
                             real_context_->Update();
                             if (lfs::vis::gui::ViewportDepthLayoutTestAccess::updateOverlayPanels(overlay_))
                                 real_context_->Update();
-                            auto* panel = block->QuerySelector(selector);
-                            ASSERT_NE(panel, nullptr);
                             EXPECT_FALSE(intersects(panel, primary)) << id;
                             if (!split && std::string(id) != "gt-compare-mode-block") {
                                 const auto p = panel->GetAbsoluteOffset(Rml::BoxArea::Border);
@@ -642,16 +725,11 @@ namespace {
                             }
                             if (split)
                                 EXPECT_FALSE(intersects(panel, secondary)) << id;
-                            Rml::ElementList controls;
-                            panel->QuerySelectorAll(controls, "button, input, select");
-                            ASSERT_FALSE(controls.empty()) << id;
                             for (auto* control : controls)
                                 if (control->IsVisible(true))
                                     hit(control);
                         }
-                        Rml::ElementList controls;
-                        real_document->QuerySelectorAll(controls, "#primary-utility-toolbar .icon-btn, #primary-utility-toolbar .toolbar-drag-handle, #secondary-utility-toolbar .icon-btn, #secondary-utility-toolbar .toolbar-drag-handle");
-                        for (auto* control : controls)
+                        for (auto* control : toolbar_controls)
                             if (control->IsVisible(true))
                                 hit(control);
                     }

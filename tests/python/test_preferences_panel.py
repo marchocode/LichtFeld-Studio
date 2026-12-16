@@ -274,7 +274,7 @@ def preferences_panel_module(monkeypatch, tmp_path):
             {
                 name: index
                 for index, name in enumerate(
-                    ("GLOBAL", "SELECTION", "TRANSLATE", "ROTATE", "SCALE", "ALIGN", "CROP_BOX", "WALK", "VR", "EDITOR", "IMAGE_PREVIEW")
+                    ("GLOBAL", "SELECTION", "TRANSLATE", "ROTATE", "SCALE", "ALIGN", "CROP_BOX", "WALK", "VR", "EDITOR", "IMAGE_PREVIEW", "CAPTURE")
                 )
             },
         ),
@@ -290,6 +290,11 @@ def preferences_panel_module(monkeypatch, tmp_path):
             IMAGE_PREVIEW_DELETE=SimpleNamespace(name="IMAGE_PREVIEW_DELETE", value=107),
             IMAGE_PREVIEW_GENERATE=SimpleNamespace(name="IMAGE_PREVIEW_GENERATE", value=108),
             IMAGE_PREVIEW_REMOVE_POINT=SimpleNamespace(name="IMAGE_PREVIEW_REMOVE_POINT", value=109),
+            CAPTURE_TOGGLE_TIMELINE=SimpleNamespace(name="CAPTURE_TOGGLE_TIMELINE", value=110),
+            CAPTURE_TOGGLE_MASK_OVERLAY=SimpleNamespace(name="CAPTURE_TOGGLE_MASK_OVERLAY", value=111),
+            CAPTURE_MASK_BRUSH=SimpleNamespace(name="CAPTURE_MASK_BRUSH", value=112),
+            CAPTURE_MASK_ERASE=SimpleNamespace(name="CAPTURE_MASK_ERASE", value=113),
+            CAPTURE_EXCLUDE_SPAN=SimpleNamespace(name="CAPTURE_EXCLUDE_SPAN", value=114),
             CAMERA_ORBIT=SimpleNamespace(name="CAMERA_ORBIT", value=1),
             CAMERA_PAN=SimpleNamespace(name="CAMERA_PAN", value=2),
             CAMERA_ZOOM=SimpleNamespace(name="CAMERA_ZOOM", value=3),
@@ -336,6 +341,8 @@ def preferences_panel_module(monkeypatch, tmp_path):
             APPLY_CROP_BOX=SimpleNamespace(name="APPLY_CROP_BOX", value=37),
             REMOVE_LAST_POINT=SimpleNamespace(name="REMOVE_LAST_POINT", value=94),
             APPLY_ALIGNMENT=SimpleNamespace(name="APPLY_ALIGNMENT", value=95),
+            ALIGN_PREVIOUS_PAIR=SimpleNamespace(name="ALIGN_PREVIOUS_PAIR", value=118),
+            ALIGN_NEXT_PAIR=SimpleNamespace(name="ALIGN_NEXT_PAIR", value=119),
             INSERT_CROP_POLYGON_VERTEX=SimpleNamespace(name="INSERT_CROP_POLYGON_VERTEX", value=96),
             REMOVE_CROP_POLYGON_VERTEX=SimpleNamespace(name="REMOVE_CROP_POLYGON_VERTEX", value=97),
             NODE_PICK=SimpleNamespace(name="NODE_PICK", value=38),
@@ -504,6 +511,30 @@ def test_language_selection_does_not_reload_active_language(preferences_panel_mo
     panel._set_language_index("1")
 
     assert state.set_language_calls == []
+
+
+def test_mask_overlay_color_select_and_appearance_reset(preferences_panel_module, tmp_path, monkeypatch):
+    module, _state = preferences_panel_module
+    for name in ("set_theme", "set_progress_bar_style", "set_viewport_chrome_style",
+                 "set_viewport_toolbar_position", "set_ui_scale", "set_scene_reconstruction",
+                 "reset_scene_reconstruction_preferences"):
+        monkeypatch.setattr(module.lf.ui, name, lambda *_args: None, raising=False)
+    from lfs_plugins import mask_overlay_preferences as prefs
+    panel = module.PreferencesPanel()
+    red = str(prefs.COLORS.index("red"))
+
+    assert panel._mask_overlay_color_index() == "0"
+    panel._set_mask_overlay_color_index(red)
+
+    assert panel._mask_overlay_color_index() == red
+    saved = json.loads((tmp_path / "image_preview.json").read_text(encoding="utf-8"))
+    assert saved["mask_overlay_color"] == "red"
+
+    panel._set_mask_overlay_color_index("99")
+    assert prefs.get_color() == "red"
+
+    panel._reset_section("appearance")
+    assert prefs.get_color() == "theme"
 
 
 def test_project_manager_preferences_round_trip_and_reset(preferences_panel_module):

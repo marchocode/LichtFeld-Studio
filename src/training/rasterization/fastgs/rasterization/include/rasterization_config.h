@@ -45,6 +45,43 @@ namespace fast_lfs::rasterization {
     struct DepthCoherenceLoss {
         const float* depth_map = nullptr;
         float weight = 0.0f;
+        // Optional LiDAR depth map [H, W] (0 where invalid): when valid at a pixel,
+        // replaces the 4-neighbor jump-gated rendered depth target with the 5-tap min LiDAR
+        // camera-z depth and adds a direct line-of-sight opacity penalty for splats in front of LiDAR.
+        // When `lidar_depth_is_radial` is true (e.g. undistorted fisheye cube-face subviews where
+        // the LiDAR projector writes radial Euclidean distance), each sampled depth is converted
+        // back to camera z-depth via `z = r / sqrt(1 + ((x+0.5-cx)/fx)^2 + ((y+0.5-cy)/fy)^2)`.
+        const float* lidar_depth_map = nullptr;
+        float lidar_los_weight = 0.0f;
+        const float* lidar_solid_depth_map = nullptr;
+        float lidar_solid_weight = 0.0f;
+        // Optional positive-only measured LiDAR surface depth [H, W] (> 0.25) used to run
+        // front-surface band_tau completeness alongside SfM/sentinel lidar_solid_depth_map
+        // after the early LiDAR depth-prior phase without modifying sky/FG seal labels.
+        const float* lidar_band_depth_map = nullptr;
+        float lidar_band_weight = 0.0f;
+        // Tangential gap-closing weight for front-surface band_tau -> grad_conic on measured
+        // solid LiDAR walls only (0 disables; never fires on sentinels, sky, or masked pixels).
+        float lidar_band_conic_scale = 0.0f;
+        // Optional valid-pixel mask [H, W] float32: pixels with mask < 0.5 (or NaN) are skipped
+        // so ignored pixels produce exact 0.0f gradient from all zconc/LOS/solid/band/sky terms.
+        const float* valid_pixel_mask = nullptr;
+        const bool* lidar_solid_band_mask = nullptr;
+        int lidar_solid_band_mask_n = 0;
+        // Optional capture-volume protection for SfM sentinel (-2.0f) sky carving:
+        // when sky_carve_cap_radius > 0, splats inside [0, r] get 0 carve gradient and
+        // ramp smoothly over [r, 2*r] unless multi-view free-space evidence confirms
+        // them as sky-dominant floaters (sky >= 2 && sky > 2 * fg).
+        float3 sky_carve_cap_center = {0.0f, 0.0f, 0.0f};
+        float sky_carve_cap_radius = 0.0f;
+        const int* sfm_sky_vote_fg = nullptr;
+        const int* sfm_sky_vote_sky = nullptr;
+        int sfm_sky_vote_n = 0;
+        bool lidar_depth_is_radial = false;
+        float lidar_ray_fx = 0.0f;
+        float lidar_ray_fy = 0.0f;
+        float lidar_ray_cx = 0.0f;
+        float lidar_ray_cy = 0.0f;
     };
 } // namespace fast_lfs::rasterization
 

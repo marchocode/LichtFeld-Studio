@@ -258,32 +258,8 @@ namespace lfs::app {
         }
 
         const char* export_format_to_string(const core::ExportFormat format) {
-            switch (format) {
-            case core::ExportFormat::PLY:
-                return "ply";
-            case core::ExportFormat::SOG:
-                return "sog";
-            case core::ExportFormat::SSOG:
-                return "ssog";
-            case core::ExportFormat::SPZ:
-                return "spz";
-            case core::ExportFormat::HTML_VIEWER:
-                return "html_viewer";
-            case core::ExportFormat::USD:
-                return "usd";
-            case core::ExportFormat::NUREC_USDZ:
-                return "usdz_nurec";
-            case core::ExportFormat::RAD:
-                return "rad";
-            case core::ExportFormat::COLMAP:
-                return "colmap";
-            case core::ExportFormat::GALLERY_SCENE:
-            case core::ExportFormat::GALLERY_SOG:
-            case core::ExportFormat::GALLERY_SSOG:
-            case core::ExportFormat::GALLERY_SPZ:
-                return "licht";
-            }
-            return "unknown";
+            // Preserve the existing runtime spelling used by MCP clients.
+            return format == core::ExportFormat::HTML_VIEWER ? "html_viewer" : mcp_export_format_name(format);
         }
 
         const char* modal_state_to_string(const vis::op::ModalState state) {
@@ -529,11 +505,13 @@ namespace lfs::app {
             const std::string stage = tasks.getImportStage();
             const std::string outcome = tasks.getImportOutcome();
             const bool success = tasks.getImportSuccess();
-            const bool cancellable = tasks.canCancelGalleryImport();
+            const bool cancellable = tasks.canCancelGalleryImport() || tasks.canCancelDatasetImport();
 
             std::string status = "idle";
             if (active) {
                 status = "running";
+            } else if (outcome == "cancelled") {
+                status = "cancelled";
             } else if (!error.empty() || outcome == "failed") {
                 status = "failed";
             } else if (outcome == "completed") {
@@ -1182,7 +1160,8 @@ namespace lfs::app {
             }
 
             if (job_id == "import.dataset") {
-                if (action == "cancel" && gui && gui->asyncTasks().requestGalleryImportCancel())
+                if (action == "cancel" && gui &&
+                    (gui->asyncTasks().requestGalleryImportCancel() || gui->asyncTasks().requestDatasetImportCancel()))
                     return {};
                 if (action != "dismiss") {
                     return std::unexpected("Action '" + action + "' is not supported for import.dataset");

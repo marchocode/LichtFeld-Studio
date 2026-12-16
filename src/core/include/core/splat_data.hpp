@@ -8,6 +8,8 @@
 #include "core/export.hpp"
 #include "core/mapped_file.hpp"
 #include "core/point_cloud.hpp"
+#include "core/temporal_playback.hpp"
+#include "core/temporal_splat_row.hpp"
 #include "core/tensor.hpp"
 
 #include <atomic>
@@ -18,6 +20,8 @@
 #include <functional>
 #include <glm/glm.hpp>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -228,6 +232,8 @@ namespace lfs::core {
         // Deep-copies scalars and tensors, including q16 bounds. Skips allocator,
         // capacity hook, LOD tree, frozen ranges, and layout generation.
         [[nodiscard]] SplatData clone() const;
+        [[nodiscard]] SplatData render_pose(Tensor means, Tensor rotations, Tensor logits) const;
+        [[nodiscard]] SplatData render_with_deleted_mask(Tensor mask, std::uint64_t revision) const;
 
         // Deep-copy tensor state onto an already-created CUDA stream. Device
         // copies remain ordered on `stream`; callers synchronize before using
@@ -248,6 +254,7 @@ namespace lfs::core {
         // ========== Simple inline getters ==========
         int get_active_sh_degree() const { return _active_sh_degree; }
         int get_max_sh_degree() const { return _max_sh_degree; }
+        [[nodiscard]] int sh_degree_for_export(int requested_degree) const;
         float get_scene_scale() const { return _scene_scale; }
         void set_scene_scale(float scene_scale) { _scene_scale = scene_scale; }
         unsigned long size() const { return static_cast<unsigned long>(_means.shape()[0]); }
@@ -520,8 +527,15 @@ namespace lfs::core {
 
         // Optional LOD tree (populated by RAD loader, null for training/non-RAD scenes)
         std::unique_ptr<SplatLodTree> lod_tree;
+        std::shared_ptr<const std::vector<TemporalSplatRow>> temporal_rows;
+        std::optional<TemporalSplatTimeRange> temporal_time_range;
+        std::shared_ptr<const TemporalPlaybackTimeline> playback_timeline;
+        [[nodiscard]] bool has_temporal_motion() const noexcept {
+            return temporal_time_range && temporal_rows && temporal_rows->size() == size();
+        }
 
     private:
+        void copy_temporal_rows_from(const SplatData& source, std::span<const int> indices);
         template <typename CopyTensor>
         [[nodiscard]] SplatData copy_with(const CopyTensor& copy_tensor) const;
 
@@ -581,5 +595,11 @@ namespace lfs::core {
         const PointCloud& point_cloud,
         int capacity = 0,
         SplatTensorAllocator tensor_allocator = {});
+
+    // Each end identifies a contiguous seed cohort for spatial nearest-neighbor initialization.
+    LFS_CORE_API std::expected<SplatData, lfs::Error> init_model_from_pointcloud(
+        const param::TrainingParameters& params, Tensor scene_center,
+        const PointCloud& point_cloud, int capacity, SplatTensorAllocator tensor_allocator,
+        std::span<const std::size_t> cohort_ends);
 
 } // namespace lfs::core

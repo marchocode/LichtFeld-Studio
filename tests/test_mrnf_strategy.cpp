@@ -36,6 +36,7 @@ class MRNFStrategyTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSp
 class MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
 class MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
 class MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
+class MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMortonAndDeserialize_Test;
 
 #include "core/camera.hpp"
 #include "core/cuda/memory_arena.hpp"
@@ -59,6 +60,8 @@ class MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSol
 #include "lfs/training/sh_value_storage.hpp"
 #include "training/checkpoint.hpp"
 #include "training/components/background_sh.hpp"
+
+#include "training/components/temporal_motion_state.hpp"
 #include "training/dataset.hpp"
 #include "training/kernels/densification_kernels.hpp"
 #include "training/kernels/mrnf_kernels.hpp"
@@ -1350,6 +1353,15 @@ TEST(MRNFStrategyTest, GrowAndSplitReusesFreeSlotsBeforeAppending) {
     opt_params.grow_fraction = 1.0f;
     opt_params.grow_until_iter = 10'000;
     strategy.initialize(opt_params);
+    std::vector<TemporalMotion> initial(splat_data.size());
+    initial[0].center_seconds = 0.75;
+    strategy.initialize_temporal_motion(initial);
+    auto& motion = *strategy.temporal_motion();
+    const auto* parameters = motion.sample(0).motion.ptr<std::int32_t>();
+    motion.for_each_row_tensor([&](Tensor& rows) {
+        if (rows.ptr<std::int32_t>() != parameters)
+            rows.slice(0, 0, 1).fill_(7);
+    });
 
     const auto free_indices = Tensor::from_vector(std::vector<int>{8, 9}, TensorShape({2}), Device::CUDA).to(DataType::Int64);
     strategy.mark_as_free(free_indices);
@@ -1370,6 +1382,92 @@ TEST(MRNFStrategyTest, GrowAndSplitReusesFreeSlotsBeforeAppending) {
     EXPECT_EQ(splat_data.size(), initial_size);
     EXPECT_EQ(strategy.active_count(), initial_size - 1);
     EXPECT_EQ(strategy.free_count(), 1u);
+    const auto host_motion = motion.sample(0).motion.cpu();
+    TemporalMotion parent;
+    std::memcpy(&parent, host_motion.ptr<std::int32_t>(), sizeof(parent));
+    EXPECT_EQ(parent.center_seconds, initial[0].center_seconds);
+    motion.for_each_row_tensor([&](Tensor& rows) {
+        if (rows.ptr<std::int32_t>() != parameters)
+            EXPECT_EQ(rows.slice(0, 0, 1).count_nonzero(), 0u);
+    });
+}
+
+TEST(MRNFStrategyTest, TemporalMotionFollowsReusedAppendedAndCompactedRows) {
+    auto splats = create_mrnf_test_splat_data();
+    MRNF strategy(splats);
+    auto params = vanilla_mrnf_params();
+    params.max_cap = 32;
+    strategy.initialize(params);
+
+    const auto initial_size = static_cast<size_t>(splats.size());
+    ASSERT_GE(initial_size, 3u);
+    std::vector<lfs::training::TemporalMotion> initial(initial_size);
+    for (size_t row = 0; row < initial.size(); ++row)
+        initial[row].center_seconds = static_cast<double>(row + 1);
+    strategy.initialize_temporal_motion(initial);
+
+    const auto rows = [](std::vector<int> indices) {
+        const auto count = indices.size();
+        return Tensor::from_vector(indices, TensorShape({count}), Device::CUDA).to(DataType::Int64);
+    };
+    auto* motion_state = strategy.temporal_motion();
+    strategy.soft_delete_rows(rows({2}));
+    const auto motion_data = motion_state->sample(0).motion.ptr<std::int32_t>();
+    motion_state->for_each_row_tensor([&](Tensor& buffer) {
+        if (buffer.ptr<std::int32_t>() != motion_data) {
+            for (size_t row = 0; row < initial_size; ++row)
+                buffer.slice(0, row, row + 1).fill_(static_cast<float>(row + 1));
+        }
+    });
+
+    const auto [reused, appended] = strategy.split_parents_into_children(rows({0, 1}), 2, false);
+    ASSERT_EQ(reused, 1u);
+    ASSERT_EQ(appended, 1u);
+
+    const auto verify_motion = [&](const std::vector<double>& expected) {
+        const auto motion = strategy.temporal_motion()->sample(0).motion.cpu();
+        ASSERT_EQ(motion.size(0), expected.size());
+        ASSERT_EQ(motion.size(0), static_cast<size_t>(splats.size()));
+        const auto* values = motion.ptr<std::int32_t>();
+        for (size_t row = 0; row < expected.size(); ++row) {
+            lfs::training::TemporalMotion value;
+            std::memcpy(&value, values + row * motion.size(1), sizeof(value));
+            EXPECT_EQ(value.center_seconds, expected[row]) << row;
+        }
+    };
+
+    std::vector<double> expected;
+    for (const auto& row : initial)
+        expected.push_back(row.center_seconds);
+    expected[2] = expected[0];
+    expected.push_back(expected[1]);
+    verify_motion(expected);
+
+    const auto verify_optimizer_rows = [&](const std::vector<int>& expected_rows) {
+        const auto* motion_data = motion_state->sample(0).motion.ptr<std::int32_t>();
+        motion_state->for_each_row_tensor([&](Tensor& buffer) {
+            if (buffer.ptr<std::int32_t>() == motion_data)
+                return;
+            const auto host = buffer.cpu();
+            ASSERT_EQ(host.size(0), expected_rows.size());
+            for (size_t row = 0; row < expected_rows.size(); ++row)
+                EXPECT_EQ(host.ptr<std::int32_t>()[row * host.size(1)], expected_rows[row]) << row;
+        });
+    };
+    std::vector<int> optimizer_rows;
+    for (size_t row = 0; row < initial_size; ++row)
+        optimizer_rows.push_back(static_cast<int>(row + 1));
+    optimizer_rows[2] = 0;
+    optimizer_rows.push_back(0);
+    verify_optimizer_rows(optimizer_rows);
+
+    auto prune = Tensor::zeros_bool({initial_size + 1}, Device::CUDA);
+    prune.index_put_(rows({0}), Tensor::ones_bool({1}, Device::CUDA));
+    strategy.remove_gaussians(prune);
+    expected.erase(expected.begin());
+    verify_motion(expected);
+    optimizer_rows.erase(optimizer_rows.begin());
+    verify_optimizer_rows(optimizer_rows);
 }
 
 TEST(MRNFStrategyTest, FreeSlotCountIsExactPastFloat32Precision) {
@@ -1409,6 +1507,8 @@ TEST(MRNFStrategyTest, RefineOutOfVramIsUndoneToTheRowsItStartedFrom) {
         EXPECT_TRUE(!splat.has_deleted_mask() || splat.deleted_mask_matches_size());
         // The free mask spans the reserved capacity, not just the live rows.
         EXPECT_GE(strategy._free_mask.numel(), n);
+        if (auto* motion = strategy.temporal_motion())
+            motion->for_each_row_tensor([&](Tensor& rows) { EXPECT_EQ(rows.size(0), n); });
         for (const auto type : {ParamType::Means, ParamType::Sh0, ParamType::Scaling, ParamType::Rotation,
                                 ParamType::Opacity}) {
             const auto* state = strategy.get_optimizer().get_state(type);
@@ -1417,59 +1517,66 @@ TEST(MRNFStrategyTest, RefineOutOfVramIsUndoneToTheRowsItStartedFrom) {
         }
     };
 
-    bool completed = false;
-    int undone = 0;
-    for (int allowed = 0; !completed && allowed < 256; ++allowed) {
-        SCOPED_TRACE(::testing::Message() << "allocations allowed: " << allowed);
-        auto splat = create_mrnf_test_splat_data(300);
-        MRNF strategy(splat);
-        auto params = vanilla_mrnf_params();
-        params.iterations = 10'000;
-        params.sh_degree_interval = 10'000;
-        params.max_cap = 1000;
-        params.grow_fraction = 1.0f;
-        params.grow_until_iter = 10'000;
-        strategy.initialize(params);
-        prepare(strategy, splat);
-        const size_t before = splat.size();
-        const auto shN_before = splat.shN().numel();
-        const RefineRowSnapshot rows_before(
-            splat, strategy.get_optimizer(),
-            [&](const std::function<void(Tensor&)>& visit) { strategy.for_each_gaussian_row(visit); });
+    for (const bool temporal : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "temporal: " << temporal);
+        bool completed = false;
+        int undone = 0;
+        for (int allowed = 0; !completed && allowed < 256; ++allowed) {
+            SCOPED_TRACE(::testing::Message() << "allocations allowed: " << allowed);
+            auto splat = create_mrnf_test_splat_data(300);
+            MRNF strategy(splat);
+            auto params = vanilla_mrnf_params();
+            params.iterations = 10'000;
+            params.sh_degree_interval = 10'000;
+            params.max_cap = 1000;
+            params.grow_fraction = 1.0f;
+            params.grow_until_iter = 10'000;
+            strategy.initialize(params);
+            if (temporal) {
+                const std::vector<lfs::training::TemporalMotion> initial_motion(splat.size());
+                strategy.initialize_temporal_motion(initial_motion);
+            }
+            prepare(strategy, splat);
+            const size_t before = splat.size();
+            const auto shN_before = splat.shN().numel();
+            const RefineRowSnapshot rows_before(
+                splat, strategy.get_optimizer(),
+                [&](const std::function<void(Tensor&)>& visit) { strategy.for_each_gaussian_row(visit); });
 
-        int calls = 0;
-        pressure.set_allocation_probe([&](const lfs::core::MemoryDomain domain, size_t) {
-            return domain == lfs::core::MemoryDomain::CudaDevice && ++calls > allowed;
-        });
-        bool failed = false;
-        try {
-            strategy.grow_and_split(1, 0);
-        } catch (const lfs::core::MemoryAllocationError&) {
-            failed = true;
+            int calls = 0;
+            pressure.set_allocation_probe([&](const lfs::core::MemoryDomain domain, size_t) {
+                return domain == lfs::core::MemoryDomain::CudaDevice && ++calls > allowed;
+            });
+            bool failed = false;
+            try {
+                strategy.grow_and_split(1, 0);
+            } catch (const lfs::core::MemoryAllocationError&) {
+                failed = true;
+            }
+            pressure.set_allocation_probe(nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            if (failed) {
+                ++undone;
+                ASSERT_TRUE(rows_before.restore());
+                EXPECT_EQ(splat.size(), before);
+                EXPECT_EQ(splat.shN().numel(), shN_before);
+            } else {
+                completed = true;
+                EXPECT_GT(splat.size(), before);
+            }
+            expect_whole(strategy, splat);
+
+            const size_t grown_from = splat.size();
+            prepare(strategy, splat);
+            ASSERT_NO_THROW(strategy.grow_and_split(2, 0));
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            EXPECT_GT(splat.size(), grown_from);
+            expect_whole(strategy, splat);
         }
-        pressure.set_allocation_probe(nullptr);
-        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-
-        if (failed) {
-            ++undone;
-            ASSERT_TRUE(rows_before.restore());
-            EXPECT_EQ(splat.size(), before);
-            EXPECT_EQ(splat.shN().numel(), shN_before);
-        } else {
-            completed = true;
-            EXPECT_GT(splat.size(), before);
-        }
-        expect_whole(strategy, splat);
-
-        const size_t grown_from = splat.size();
-        prepare(strategy, splat);
-        ASSERT_NO_THROW(strategy.grow_and_split(2, 0));
-        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-        EXPECT_GT(splat.size(), grown_from);
-        expect_whole(strategy, splat);
+        EXPECT_TRUE(completed);
+        EXPECT_GT(undone, 0);
     }
-    EXPECT_TRUE(completed);
-    EXPECT_GT(undone, 0);
 }
 
 TEST(MRNFStrategyTest, SerializeRoundTripPreservesFreeMask) {
@@ -2867,6 +2974,16 @@ TEST(MRNFStrategyTest, GrowthExchangeRanksByContributionPerView) {
     strategy._exchange_windows = strategy.exchange_warmup_windows() + 1;
     EXPECT_EQ(selected_rows(strategy.select_exchange_victims(1)), (std::vector<int64_t>{1}));
     EXPECT_EQ(selected_rows(strategy.select_exchange_victims(2)), (std::vector<int64_t>{1, 2}));
+    EXPECT_FLOAT_EQ(strategy.exchange_view_floor(), 5.0f);
+
+    // Multi-thousand-view linear walks must cap the view floor at 12 so once-visited walls aren't penalized.
+    std::vector<std::shared_ptr<Camera>> walk_cams;
+    walk_cams.reserve(600);
+    for (int i = 0; i < 600; ++i)
+        walk_cams.push_back(make_hull_camera(0.0f, 0.0f, 0.2f * static_cast<float>(i), i));
+    strategy.set_training_dataset(
+        std::make_shared<CameraDataset>(std::move(walk_cams), cfg, CameraDataset::Split::ALL));
+    EXPECT_FLOAT_EQ(strategy.exchange_view_floor(), 12.0f);
 }
 
 // Keep covered scales both decays by the row's reach: reach 1 gives the plain decay bit for bit, reach 0
@@ -3563,4 +3680,262 @@ TEST(MRNFStrategyTest, DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbor
     strategy.post_backward(static_cast<int>(opt.stop_refine), dummy_out);
     EXPECT_EQ(splat_data.deleted().cpu().to_vector_bool(),
               (std::vector<bool>{true, true, false, false, false, false, false, true}));
+}
+
+TEST(MRNFStrategyTest, CellCoverageGuardProtectsOccupiedCellsAndAllowsFloaters) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    // 8 splats across 2 cells (one at origin, one 500m away to verify 21-bit packed cell keys):
+    // Cell A (0,0,0):
+    //   0, 1: opaque raw-support surfels (at floor K=2 -> NEITHER may be evicted)
+    //   2:    off-surface floater (!raw_support) in Cell A -> MUST be accepted
+    //   3:    transparent raw-support splat (op=0.05 < 0.15) in Cell A -> MUST be accepted
+    // Cell B (500, 0, 0):
+    //   4, 5, 6, 7: 4 opaque raw-support surfels (s_tan=0.05m -> area ~0.00785 m^2 each)
+    //               With min_cell_count=2 and min_cell_area_m2=0.00736 (1.15 * 0.08^2),
+    //               at most 2 of 4 may be accepted so >= 2 survive!
+    constexpr size_t n = 8;
+    const float ls_tan = std::log(0.05f);
+    const float ls_nrm = std::log(0.004f);
+    const std::vector<float> means_h = {
+        0.02f,
+        0.02f,
+        0.02f,
+        0.03f,
+        0.03f,
+        0.02f,
+        0.02f,
+        0.02f,
+        0.03f,
+        0.03f,
+        0.02f,
+        0.02f,
+        500.02f,
+        0.02f,
+        0.02f,
+        500.03f,
+        0.02f,
+        0.02f,
+        500.02f,
+        0.03f,
+        0.02f,
+        500.03f,
+        0.03f,
+        0.02f,
+    };
+    std::vector<float> scales_h;
+    scales_h.reserve(n * 3);
+    for (size_t i = 0; i < n; ++i) {
+        scales_h.push_back(ls_tan);
+        scales_h.push_back(ls_tan);
+        scales_h.push_back(ls_nrm);
+    }
+    const std::vector<float> op_h = {
+        raw_of(0.95f),
+        raw_of(0.95f),
+        raw_of(0.95f),
+        raw_of(0.05f),
+        raw_of(0.95f),
+        raw_of(0.95f),
+        raw_of(0.95f),
+        raw_of(0.95f),
+    };
+    const std::vector<bool> raw_sup_h = {true, true, false, true, true, true, true, true};
+    const std::vector<bool> free_h(n, false);
+    const std::vector<bool> pruned_h(n, false);
+
+    const Tensor means = Tensor::from_vector(means_h, {n, 3}, Device::CUDA);
+    const Tensor log_scales = Tensor::from_vector(scales_h, {n, 3}, Device::CUDA);
+    const Tensor raw_op = Tensor::from_vector(op_h, {n}, Device::CUDA);
+    const Tensor raw_sup = Tensor::from_vector(raw_sup_h, {n}, Device::CUDA);
+    const Tensor free_mask = Tensor::from_vector(free_h, {n}, Device::CUDA);
+    const Tensor pruned = Tensor::from_vector(pruned_h, {n}, Device::CUDA);
+
+    // Candidate victims: all 8 rows in order.
+    Tensor cands_cpu = Tensor::empty({n}, Device::CPU, DataType::Int64);
+    for (size_t i = 0; i < n; ++i)
+        cands_cpu.ptr<int64_t>()[i] = static_cast<int64_t>(i);
+    const Tensor cands = cands_cpu.cuda();
+    Tensor accepted = Tensor::zeros({n}, Device::CUDA, DataType::Bool);
+
+    mrnf_strategy::launch_filter_victims_by_cell_coverage(
+        means.ptr<float>(), log_scales.ptr<float>(), raw_op.ptr<float>(),
+        raw_sup.ptr<bool>(), free_mask.ptr<bool>(), pruned.ptr<bool>(),
+        n, cands.ptr<int64_t>(), n,
+        /*cell_size=*/0.08f, /*min_cell_count=*/2, /*min_cell_area_m2=*/1.15f * 0.08f * 0.08f,
+        accepted.ptr<bool>());
+    cudaDeviceSynchronize();
+
+    const auto acc_h = accepted.cpu().to_vector_bool();
+    // Cell A: rows 0 & 1 MUST be protected (at K=2 floor); rows 2 (floater) & 3 (transparent) accepted.
+    EXPECT_FALSE(acc_h[0]);
+    EXPECT_FALSE(acc_h[1]);
+    EXPECT_TRUE(acc_h[2]);
+    EXPECT_TRUE(acc_h[3]);
+
+    // Cell B (500m away): at most 2 of 4 accepted so >= 2 opaque surfels always survive!
+    int cell_b_accepted = 0;
+    for (size_t i = 4; i < 8; ++i)
+        cell_b_accepted += acc_h[i] ? 1 : 0;
+    EXPECT_EQ(cell_b_accepted, 2);
+}
+
+TEST(MRNFStrategyTest, ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    constexpr size_t n = 8;
+    auto splat_data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
+    std::vector<float> o_host(n, raw_of(0.85f));
+    o_host[2] = raw_of(0.01f); // low-opacity victim
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {n, 1}, Device::CUDA));
+
+    MRNF strategy(splat_data);
+    auto opt = vanilla_mrnf_params();
+    opt.max_cap = static_cast<int>(n);
+    strategy.initialize(opt);
+    strategy.ensure_peak_rows();
+    strategy._blend_peak.copy_(Tensor::full({n}, 0.005f, Device::CUDA));
+    strategy._renders.copy_(Tensor::full({n}, 50.0f, Device::CUDA));
+    strategy._exchange_windows = 7;
+    strategy._exchange_birth = Tensor::zeros({n}, Device::CUDA);
+    strategy._exchange_importance_sum = Tensor::full({n}, 12.0f, Device::CUDA);
+    strategy._exchange_view_count = Tensor::full({n}, 9.0f, Device::CUDA);
+    strategy.set_raw_support_mask(Tensor::ones({n}, Device::CUDA, DataType::Bool));
+    strategy.set_flat_class_mask(Tensor::ones({n}, Device::CUDA, DataType::Bool));
+    // Also mark row 5 as a freed slot in _free_mask so BOTH the free-slot reuse path AND the
+    // low-opacity recycle path are exercised and verified for full per-row state reset.
+    {
+        std::vector<bool> free_h(n, false);
+        free_h[5] = true;
+        strategy._free_mask = Tensor::from_vector(free_h, {n}, Device::CUDA);
+    }
+
+    const std::vector<float> means = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    const std::vector<float> colors = {0.4f, 0.5f, 0.6f, 0.2f, 0.3f, 0.4f};
+    const std::vector<float> log_scales = {-3.0f, -2.5f};
+    const size_t inserted = strategy.replace_lowest_opacity_with_seeds(means, colors, log_scales, /*opacity=*/0.25f);
+    ASSERT_EQ(inserted, 2u);
+
+    const auto peaks = strategy._blend_peak.cpu().to_vector();
+    const auto renders = strategy._renders.cpu().to_vector();
+    const auto births = strategy._exchange_birth.cpu().to_vector();
+    const auto imp = strategy._exchange_importance_sum.cpu().to_vector();
+    const auto views = strategy._exchange_view_count.cpu().to_vector();
+    const auto raw_sup = strategy._raw_support_mask.cpu().to_vector_bool();
+    const auto flat_cls = strategy._flat_class_mask.cpu().to_vector_bool();
+    for (const size_t row : {size_t{2}, size_t{5}}) {
+        EXPECT_FLOAT_EQ(peaks[row], 1.0f) << "row=" << row;
+        EXPECT_FLOAT_EQ(renders[row], 0.0f) << "row=" << row;
+        EXPECT_FLOAT_EQ(births[row], 7.0f) << "row=" << row;
+        EXPECT_FLOAT_EQ(imp[row], 0.0f) << "row=" << row;
+        EXPECT_FLOAT_EQ(views[row], 0.0f) << "row=" << row;
+        EXPECT_FALSE(raw_sup[row]) << "row=" << row;
+        EXPECT_FALSE(flat_cls[row]) << "row=" << row;
+    }
+    EXPECT_TRUE(raw_sup[0]);
+    EXPECT_TRUE(flat_cls[0]);
+}
+
+TEST(MRNFStrategyTest, PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMortonAndDeserialize) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    const auto sigmoid = [](const float x) { return 1.0f / (1.0f + std::exp(-x)); };
+    constexpr size_t n = 8;
+    auto splat_data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
+    // Distinct coordinates so Morton reorder produces a non-trivial permutation we can verify via x-coord.
+    std::vector<float> means_h = {
+        7.0f, 0.0f, 0.0f, // row 0: planar
+        1.0f, 0.0f, 0.0f, // row 1: non-planar
+        5.0f, 0.0f, 0.0f, // row 2: low-opacity victim -> overwritten by seed
+        2.0f, 0.0f, 0.0f, // row 3: planar
+        6.0f, 0.0f, 0.0f, // row 4: removed via remove_gaussians
+        3.0f, 0.0f, 0.0f, // row 5: free slot -> overwritten by seed
+        0.0f, 0.0f, 0.0f, // row 6: non-planar
+        4.0f, 0.0f, 0.0f, // row 7: planar
+    };
+    splat_data.means().copy_(Tensor::from_vector(means_h, {n, 3}, Device::CUDA));
+    std::vector<float> o_host(n, raw_of(0.999f));
+    o_host[2] = raw_of(0.01f);
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {n, 1}, Device::CUDA));
+    splat_data.scaling_raw().copy_(Tensor::full({n, 3}, std::log(0.10f), Device::CUDA));
+
+    MRNF strategy(splat_data);
+    auto opt = vanilla_mrnf_params();
+    opt.max_cap = static_cast<int>(n);
+    opt.flat_init = true;
+    opt.max_flatness_ratio = 0.08f;
+    opt.use_lidar_priors = true;
+    opt.opacity_decay = 0.04f;
+    opt.scale_decay = 0.10f;
+    opt.opacity_decay_rendered_only = false;
+    strategy.initialize(opt);
+
+    std::vector<bool> planar_init = {true, false, true, true, true, true, false, true};
+    strategy.set_planar_surfel_mask(Tensor::from_vector(planar_init, {n}, Device::CUDA));
+    {
+        std::vector<bool> free_h(n, false);
+        free_h[5] = true;
+        strategy._free_mask = Tensor::from_vector(free_h, {n}, Device::CUDA);
+    }
+
+    // 1. Seed replacement clears planar bit on both the recycled low-op row (2) and free slot (5).
+    const size_t inserted = strategy.replace_lowest_opacity_with_seeds(
+        {5.5f, 0.0f, 0.0f, 3.5f, 0.0f, 0.0f},
+        {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f},
+        {-2.3f, -2.3f},
+        /*opacity=*/0.999f);
+    ASSERT_EQ(inserted, 2u);
+    {
+        const auto pm = strategy._planar_surfel_mask.cpu().to_vector_bool();
+        ASSERT_EQ(pm.size(), n);
+        EXPECT_TRUE(pm[0]);
+        EXPECT_FALSE(pm[1]);
+        EXPECT_FALSE(pm[2]); // overwritten victim cleared
+        EXPECT_TRUE(pm[3]);
+        EXPECT_TRUE(pm[4]);
+        EXPECT_FALSE(pm[5]); // overwritten free slot cleared
+        EXPECT_FALSE(pm[6]);
+        EXPECT_TRUE(pm[7]);
+    }
+
+    // 2. remove_gaussians (which calls compact_splats) preserves planar alignment on surviving rows.
+    std::vector<bool> rem_h(n, false);
+    rem_h[4] = true;
+    strategy.remove_gaussians(Tensor::from_vector(rem_h, {n}, Device::CUDA));
+    ASSERT_EQ(static_cast<size_t>(splat_data.size()), n - 1);
+    ASSERT_EQ(strategy._planar_surfel_mask.numel(), n - 1);
+
+    // 3. Morton reorder keeps _planar_surfel_mask aligned with each splat's x-coordinate.
+    const auto morton_res = morton::apply_morton_reorder(
+        splat_data, &strategy.get_optimizer(), nullptr,
+        [&](const morton::RowVisitor& visit) { strategy.for_each_gaussian_row(visit); });
+    ASSERT_TRUE(morton_res.applied);
+    const auto means_reordered = splat_data.means().cpu().to_vector();
+    const auto pm_reordered = strategy._planar_surfel_mask.cpu().to_vector_bool();
+    ASSERT_EQ(pm_reordered.size(), n - 1);
+    for (size_t i = 0; i < n - 1; ++i) {
+        const float x = means_reordered[i * 3 + 0];
+        const bool expected_planar = (std::fabs(x - 7.0f) < 1e-3f) ||
+                                     (std::fabs(x - 2.0f) < 1e-3f) ||
+                                     (std::fabs(x - 4.0f) < 1e-3f);
+        EXPECT_EQ(pm_reordered[i], expected_planar) << "row=" << i << " x=" << x;
+    }
+
+    // 4. apply_decay grants opaque-preserving relief ONLY on planar rows after Morton reorder.
+    splat_data.opacity_raw().copy_(Tensor::full({n - 1, 1}, raw_of(0.999f), Device::CUDA));
+    strategy.apply_decay(/*iter=*/100);
+    cudaDeviceSynchronize();
+    const auto op_after = splat_data.opacity_raw().cpu().to_vector();
+    for (size_t i = 0; i < n - 1; ++i) {
+        const float op = sigmoid(op_after[i]);
+        if (pm_reordered[i]) {
+            EXPECT_NEAR(op, 0.999f, 1e-4f) << "planar row=" << i;
+        } else {
+            EXPECT_LT(op, 0.97f) << "non-planar row=" << i;
+        }
+    }
+
+    // 5. deserialize() clears any stale _planar_surfel_mask.
+    std::stringstream ss;
+    strategy.serialize(ss);
+    ASSERT_TRUE(strategy._planar_surfel_mask.is_valid());
+    strategy.deserialize(ss);
+    EXPECT_FALSE(strategy._planar_surfel_mask.is_valid());
 }

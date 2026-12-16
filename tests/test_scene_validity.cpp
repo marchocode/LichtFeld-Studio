@@ -1871,6 +1871,50 @@ namespace lfs::python {
         (void)mode_handler;
     }
 
+    TEST_F(SceneValidityTest, StandalonePointCloudPlyEnablesPointCloudModeWithScaleAwareVoxelSize) {
+        const ScopedTestDirectory temp_dir("lfs_scene_manager_point_cloud_render_mode");
+        const auto pc_path = temp_dir.path() / "standalone-cloud.ply";
+        {
+            std::ofstream pc_file(pc_path);
+            pc_file << "ply\n"
+                       "format ascii 1.0\n"
+                       "element vertex 8\n"
+                       "property float x\n"
+                       "property float y\n"
+                       "property float z\n"
+                       "property uchar red\n"
+                       "property uchar green\n"
+                       "property uchar blue\n"
+                       "end_header\n"
+                       "0 0 0 200 100 50\n"
+                       "2 0 0 200 100 50\n"
+                       "0 2 0 200 100 50\n"
+                       "0 0 2 200 100 50\n"
+                       "2 2 0 200 100 50\n"
+                       "2 0 2 200 100 50\n"
+                       "0 2 2 200 100 50\n"
+                       "2 2 2 200 100 50\n";
+            ASSERT_TRUE(pc_file.good());
+        }
+
+        std::vector<core::events::ui::PointCloudModeChanged> mode_events;
+        auto mode_handler = core::events::ui::PointCloudModeChanged::when(
+            [&](const auto& event) { mode_events.push_back(event); });
+
+        lfs::vis::SceneManager scene_manager;
+        scene_manager.loadSplatFile(pc_path);
+
+        ASSERT_FALSE(mode_events.empty());
+        EXPECT_TRUE(mode_events.back().enabled);
+        EXPECT_GT(mode_events.back().voxel_size, 0.0f);
+        EXPECT_LT(mode_events.back().voxel_size, 0.01f);
+        const auto* node = scene_manager.getScene().getNode("standalone-cloud");
+        ASSERT_NE(node, nullptr);
+        EXPECT_TRUE(node->point_cloud_source);
+
+        (void)mode_handler;
+    }
+
     TEST_F(SceneValidityTest, SceneManagerClearReleasesMeshRayPickCpuCache) {
         lfs::vis::SceneManager scene_manager;
         auto mesh = make_test_mesh(core::Device::CUDA);
@@ -2265,6 +2309,46 @@ namespace lfs::python {
         const auto non_camera_group_counts = scene.getCameraTrainingCounts(cameras);
         EXPECT_EQ(non_camera_group_counts.enabled, 0u);
         EXPECT_EQ(non_camera_group_counts.total, 0u);
+    }
+
+    TEST_F(SceneValidityTest, TemporalViewTrainingSelectionAndViewportTimeAreIndependent) {
+        core::Scene scene;
+        const auto dataset = scene.addDataset("Temporal");
+        const auto left = scene.addCameraGroup("Left", dataset, 2);
+        const auto right = scene.addCameraGroup("Right", dataset, 2);
+        const auto add_observation = [&](const auto group, const char* name, const double seconds) {
+            auto camera = make_test_camera();
+            camera->set_capture_seconds(seconds);
+            return scene.addCamera(name, group, std::move(camera));
+        };
+        const auto left_first = add_observation(left, "Left 1", 1.0);
+        add_observation(left, "Left 2", 2.0);
+        add_observation(right, "Right 1", 1.0);
+        add_observation(right, "Right 2", 2.0);
+
+        scene.setCameraTrainingEnabled(left_first, false);
+        EXPECT_EQ(scene.getCameraTrainingCounts(left).enabled, 0u);
+        EXPECT_EQ(scene.getCameraTrainingCounts(right).enabled, 2u);
+        EXPECT_EQ(scene.getActiveCameraCount(), 2u);
+        EXPECT_EQ(scene.getActiveCameras().size(), 2u);
+        EXPECT_TRUE(scene.hasTrainingData());
+        EXPECT_FALSE(scene.hasTrainingData(false));
+
+        scene.setTemporalCameraFrame(1.0);
+        const auto first = scene.getVisibleCamerasCached();
+        ASSERT_EQ(first->size(), 2u);
+        EXPECT_EQ(first->front()->capture_seconds(), 1.0);
+        EXPECT_EQ(scene.getVisibleCameraSceneTransforms().size(), first->size());
+
+        scene.setNodeVisibility(left, false);
+        scene.setTemporalCameraFrame(2.0);
+        const auto second = scene.getVisibleCamerasCached();
+        ASSERT_EQ(second->size(), 1u);
+        EXPECT_EQ(second->front()->capture_seconds(), 2.0);
+        EXPECT_EQ(scene.getVisibleCameraSceneTransforms().size(), second->size());
+        EXPECT_EQ(scene.getCameraTrainingCounts(right).enabled, 2u);
+        scene.setCameraTrainingEnabled(left_first, true);
+        EXPECT_EQ(scene.getCameraTrainingCounts(left).enabled, 2u);
     }
 
     TEST_F(SceneValidityTest, CameraTrainingToggleIdentifiesEffectiveChanges) {

@@ -13,12 +13,16 @@
 #include "components/popspa_controller.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
+#include "components/temporal_motion.hpp"
+#include "components/temporal_motion_state.hpp"
 #include "core/camera.hpp"
 #include "core/error.hpp"
 #include "core/event_bridge/control_boundary.hpp"
 #include "core/exif.hpp"
 #include "core/nn/weight_file.hpp"
 #include "core/parameters.hpp"
+#include "core/skybox_shell.hpp"
+#include "core/temporal_splat_row.hpp"
 #include "core/tensor.hpp"
 #include "dataset.hpp"
 #include "io/project_recovery.hpp"
@@ -27,6 +31,7 @@
 #include "kernels/gradient_residual.hpp"
 #include "kernels/thin_structure.hpp"
 #include "lfs/kernels/ssim.cuh"
+#include "lidar_prior_projector.hpp"
 #include "losses/mask_loss.hpp"
 #include "losses/photometric_loss.hpp"
 #include "metrics/metrics.hpp"
@@ -49,6 +54,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <stop_token>
 #include <string_view>
 #include <thread>
@@ -75,6 +81,7 @@ namespace lfs::vis {
     class VisualizerImplResetTest_TemporaryPauseRequestIsObservedAtNextSafePoint_Test;
     class VisualizerImplResetTest_SaveAsWhilePausedTrainingRoutesThroughLiveTrainer_Test;
     class VisualizerImplResetTest_AsyncPausedExplicitPreparationAdoptsItsSnapshot_Test;
+    class VisualizerImplResetTest_FirstTrainingProgressTracksSessionTransitions_Test;
     class VisualizerImplResetTest_SaveAsRoutesThroughFailedTerminalSnapshotAftermath_Test;
     class VisualizerImplResetTest_InfoSurvivesFailedTerminalSnapshotAftermath_Test;
     class VisualizerImplResetTest_AdoptCompletedTrainingSnapshotSkipsOpenWhenCountersEqual_Test;
@@ -90,6 +97,7 @@ namespace lfs::vis {
     class VisualizerImplResetTest_FailedFreshTrainingStartSaveAsPreservesSourceHistory_Test;
     class VisualizerImplResetTest_CompletedAutoCreatedTrainingSavesRealMasterOnClose_Test;
     class VisualizerImplResetTest_SaveAsAfterUntitledTrainingRoutesThroughFinishedTrainer_Test;
+    class VisualizerImplResetTest_StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure_Test;
     class VisualizerImplResetTest_FinishedTrainingStartReportsOverwriteConflict_Test;
 } // namespace lfs::vis
 
@@ -188,6 +196,7 @@ namespace lfs::training {
             TrainingSnapshotServiceMetrics capture;
             std::filesystem::path last_path;
             std::string last_writer_error;
+            std::optional<lfs::Error> last_writer_typed_error;
             double pre_snapshot_step_mean_ms = 0.0;
             double post_resume_step_mean_ms = 0.0;
             double post_resume_step_regression_percent = 0.0;
@@ -236,8 +245,23 @@ namespace lfs::training {
 
         ~Trainer();
 
+        struct TemporalInitialization {
+            std::span<const TemporalMotion> motion;
+        };
+
         // Initialize trainer - must be called before training
-        std::expected<void, std::string> initialize(const lfs::core::param::TrainingParameters& params);
+        std::expected<void, std::string> initialize(
+            const lfs::core::param::TrainingParameters& params,
+            std::vector<std::shared_ptr<core::Camera>> capture_cameras = {},
+            std::optional<TemporalInitialization> temporal = std::nullopt,
+            bool defer_initial_publication = false);
+
+        // A staged checkpoint keeps the model and camera objects when the
+        // graph is transferred to the live scene.
+        void adoptRestoredScene(lfs::core::Scene& scene);
+        void publishInitialTrainingState(bool reporting_best_effort = false);
+
+        [[nodiscard]] std::optional<core::TemporalSplatTimeRange> temporal_observation_range() const { return temporal_range_; }
 
         // Check if trainer is initialized
         bool isInitialized() const { return initialized_.load(); }
@@ -299,9 +323,31 @@ namespace lfs::training {
         [[nodiscard]] const std::optional<EvalMetrics>& latest_evaluation() const { return latest_evaluation_; }
 
         // Get current training state
+        struct TemporalFrameProgress {
+            int index;
+            int total;
+        };
+        bool isTemporalTraining() const {
+            std::lock_guard lock(params_mutex_);
+            return params_.temporal_training;
+        }
+        // Called on the trainer thread at the reporting or post-step boundary.
+        std::optional<core::TemporalFrameSample> currentTemporalSample() const {
+            if (!temporal_range_)
+                return std::nullopt;
+            const auto frame = activeTemporalFrame();
+            if (frame.index == 0)
+                return std::nullopt;
+            return core::TemporalFrameSample{frame.index, frame.total, activeTemporalSeconds()};
+        }
+        double activeTemporalSeconds() const { return active_temporal_seconds_.load(std::memory_order_relaxed); }
+        TemporalFrameProgress activeTemporalFrame() const { return active_temporal_frame_.load(std::memory_order_relaxed); }
         int get_current_iteration() const { return current_iteration_.load(); }
-        // A paused step has not run yet. Report the model's completed step,
-        // while retaining the executing iteration for hooks and schedules.
+        [[nodiscard]] bool hasCompletedFirstTrainingStep() const noexcept;
+        void resetFirstTrainingStep() noexcept {
+            first_training_step_.store(FirstTrainingStep::NotRecorded, std::memory_order_release);
+        }
+
         int get_progress_iteration() const {
             return is_running() ? project_snapshot_iteration() : get_current_iteration();
         }
@@ -335,7 +381,7 @@ namespace lfs::training {
         // on reader_stream: beginModelRead orders the reads after the last
         // consistent parameter state; endModelRead records the reads so the next
         // optimizer step waits for them (GPU-side, no CPU blocking).
-        void beginModelRead(cudaStream_t reader_stream);
+        std::uint64_t beginModelRead(cudaStream_t reader_stream);
         void endModelRead(cudaStream_t reader_stream);
 
         cudaStream_t trainingStream() const { return training_stream_; }
@@ -430,10 +476,30 @@ namespace lfs::training {
 
         PPISPControllerPool* getPPISPControllerPool() const { return ppisp_controller_pool_.get(); }
         const CalibrationCorrection* getCalibrationCorrection() const { return calibration_correction_.get(); }
-        // The learned sky of --bg-mode skybox; null until a run uses that mode.
+        enum class SkyboxState : std::uint8_t {
+            Off,
+            Active,
+        };
+
+        enum class SkyboxNotice : std::uint8_t {
+            None,
+            WeakDetectionNeutral,
+        };
+
+        // The learned skysphere of --bg-mode skysphere; null until a run uses that mode.
         const BackgroundSH* getSkybox() const { return skybox_.get(); }
-        // Thread-safe host snapshot of the learned skybox coefficients for viewport rendering.
+        [[nodiscard]] SkyboxState skybox_state() const noexcept {
+            return skybox_state_.load(std::memory_order_acquire);
+        }
+        [[nodiscard]] bool skybox_active() const noexcept {
+            return skybox_state() == SkyboxState::Active;
+        }
+        [[nodiscard]] SkyboxNotice skybox_notice() const noexcept {
+            return skybox_notice_.load(std::memory_order_acquire);
+        }
+        // Thread-safe host snapshot of the learned skysphere coefficients for viewport rendering.
         [[nodiscard]] std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snapshot() const;
+        [[nodiscard]] lfs::core::SkyboxShellOptions export_shell_options() const;
         PPISP* getPPISP() const { return ppisp_.get(); }
         std::unique_ptr<PPISP> takePPISP() { return std::move(ppisp_); }
         std::unique_ptr<PPISPControllerPool> takePPISPControllerPool() { return std::move(ppisp_controller_pool_); }
@@ -516,6 +582,7 @@ namespace lfs::training {
         friend class lfs::vis::VisualizerImplResetTest_TemporaryPauseRequestIsObservedAtNextSafePoint_Test;
         friend class lfs::vis::VisualizerImplResetTest_SaveAsWhilePausedTrainingRoutesThroughLiveTrainer_Test;
         friend class lfs::vis::VisualizerImplResetTest_AsyncPausedExplicitPreparationAdoptsItsSnapshot_Test;
+        friend class lfs::vis::VisualizerImplResetTest_FirstTrainingProgressTracksSessionTransitions_Test;
         friend class lfs::vis::VisualizerImplResetTest_SaveAsRoutesThroughFailedTerminalSnapshotAftermath_Test;
         friend class lfs::vis::VisualizerImplResetTest_InfoSurvivesFailedTerminalSnapshotAftermath_Test;
         friend class lfs::vis::VisualizerImplResetTest_AdoptCompletedTrainingSnapshotSkipsOpenWhenCountersEqual_Test;
@@ -531,6 +598,7 @@ namespace lfs::training {
         friend class lfs::vis::VisualizerImplResetTest_FailedFreshTrainingStartSaveAsPreservesSourceHistory_Test;
         friend class lfs::vis::VisualizerImplResetTest_CompletedAutoCreatedTrainingSavesRealMasterOnClose_Test;
         friend class lfs::vis::VisualizerImplResetTest_SaveAsAfterUntitledTrainingRoutesThroughFinishedTrainer_Test;
+        friend class lfs::vis::VisualizerImplResetTest_StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure_Test;
         friend class lfs::vis::VisualizerImplResetTest_FinishedTrainingStartReportsOverwriteConflict_Test;
         friend class lfs::vis::project::ProjectLifecycle;
         friend struct TrainerBilateralGridTestAccess;
@@ -560,7 +628,8 @@ namespace lfs::training {
 
         // Frozen: .codex_tmp/error-architecture-analysis.md Section 7.3.
         enum class StepDisposition : std::uint8_t { Continue,
-                                                    Stop };
+                                                    Stop,
+                                                    AccumulatedView };
         enum class StepPhase : std::uint8_t {
             AcquireData,
             Forward,
@@ -616,8 +685,11 @@ namespace lfs::training {
         lfs::core::Tensor get_random_background_for_camera(int width, int height, int iteration);
 
         BackgroundSH& ensure_skybox();
-        void publish_skybox_snapshot();
+        void publish_skybox_snapshot(const std::optional<lfs::core::SkyboxShellBounds>& shell_bounds = std::nullopt);
         void clear_skybox_snapshot();
+        [[nodiscard]] bool has_skybox_segment_masks() const;
+        void compute_sky_capture_volume();
+        void resolve_skybox_state_after_load();
         // The photometric mask the loss of a Segment or SegmentAndIgnore view reads; empty for the other modes.
         [[nodiscard]] std::optional<BackgroundSHMask> skybox_segment_mask(
             lfs::core::Camera& camera, const lfs::core::param::OptimizationParameters& opt);
@@ -627,11 +699,21 @@ namespace lfs::training {
                                                            const BackgroundSHMask* mask);
 
         // Protected method for processing a single training step
+
+        struct CameraBatch {
+            size_t size = 1;
+            size_t completed = 0;
+            bool committed = false;
+            core::Tensor loss;
+            TemporalRasterTensors temporal_pose;
+            TemporalRasterTensors fastgs_temporal_gradients;
+        };
         [[nodiscard]] lfs::Result<StepDisposition> train_step(
             int iter,
             lfs::core::Camera* cam,
             lfs::core::Tensor gt_image,
-            std::stop_token stop_token = {});
+            CameraBatch& batch,
+            std::stop_token stop_token);
 
         [[nodiscard]] static RetryDecision classify_forward_retry(
             const lfs::Error& forward_error, MutationStamp stamp, unsigned attempts) noexcept;
@@ -760,6 +842,19 @@ namespace lfs::training {
             AdamOptimizer& optimizer);
         // Removes the splats outside the training crop box (inside it when inverse).
         [[nodiscard]] lfs::Status crop_to_training_cropbox();
+        // Removes splats lying outside the materialized skybox shell sphere (for both LiDAR and SfM).
+        [[nodiscard]] lfs::Status fit_model_inside_skybox(int terminal_iteration);
+        void initialize_lidar_priors(bool want_depth_priors, bool want_normal_priors);
+        void clear_lidar_buffers();
+        static constexpr int kLidarPriorStride = 4;
+        [[nodiscard]] bool lidar_surface_clamp_active(int iter) const;
+        [[nodiscard]] bool lidar_depth_prior_active(int iter) const;
+        [[nodiscard]] bool lidar_prior_step_due(int iter) const;
+        [[nodiscard]] float effective_lidar_flatness_ratio(int iter, float configured_ratio) const;
+        size_t enforce_lidar_support_shell(
+            const lfs::core::param::OptimizationParameters& step_params,
+            int iter,
+            bool readback_count = false);
         // Whether the camera stands inside the crop box (host pose, no device read).
         [[nodiscard]] bool cropbox_contains_camera(const lfs::core::Camera& camera) const;
         [[nodiscard]] bool morton_reorder_due(int iter) const;
@@ -770,6 +865,8 @@ namespace lfs::training {
 
         // Cleanup method for re-initialization
         void cleanup();
+        [[nodiscard]] lfs::Result<core::TemporalSplatTimeRange> compute_temporal_range() const;
+        [[nodiscard]] lfs::Status initialize_temporal_state(TemporalInitialization input);
 
         lfs::Result<int> camera_slot_count() const;
         // After a checkpoint load: per-camera state that indexes views by the ids of earlier versions is renamed
@@ -809,6 +906,8 @@ namespace lfs::training {
                                             HoldoutAppearanceCache* cache = nullptr) const;
         // PPISP camera index of a view: its training frame's camera, else its own camera when PPISP knows it, else 0.
         [[nodiscard]] int ppisp_camera_index(int camera_uid, int camera_id) const;
+        [[nodiscard]] bool has_multiview_undistort_views() const;
+        [[nodiscard]] int ppisp_frame_uid(const lfs::core::Camera& cam) const;
         void log_eval_appearance() const;
         void evaluate_at(int iteration, std::stop_token stop_token = {});
         // With --pose-opt each held-out camera is refitted to the model first (RefittedCameraPoses).
@@ -921,6 +1020,7 @@ namespace lfs::training {
 
         lfs::core::Scene* scene_ = nullptr;
         std::shared_ptr<CameraDataset> train_dataset_;
+        std::optional<core::TemporalSplatTimeRange> temporal_range_;
         std::shared_ptr<CameraDataset> val_dataset_;
         std::unordered_map<int, lfs::core::PhotoExif> photograph_exif_;
         std::shared_ptr<lfs::io::PipelinedImageLoader> active_image_loader_;
@@ -951,6 +1051,12 @@ namespace lfs::training {
         lfs::core::Tensor random_bg_buffer_{}; // Reusable buffer for random background
         // --bg-mode skybox: the learned sky and its reusable [3, H, W] renders for training and evaluation.
         std::unique_ptr<BackgroundSH> skybox_;
+        std::atomic<SkyboxState> skybox_state_{SkyboxState::Off};
+        std::atomic<SkyboxNotice> skybox_notice_{SkyboxNotice::None};
+        bool skybox_disable_nullspace_reg_ = false;
+        std::array<float, 3> sky_capture_center_{0.0f, 0.0f, 0.0f};
+        float sky_capture_radius_ = 0.0f;
+        float sky_camera_extent_ = 0.0f;
         lfs::core::Tensor skybox_bg_buffer_{};
         lfs::core::Tensor eval_skybox_bg_buffer_{};
         lfs::core::Tensor skybox_black_bg_{};
@@ -972,6 +1078,7 @@ namespace lfs::training {
         int pipelined_prior_target_height_ = 0;
         bool pipelined_depth_own_size_ = false;
         bool pipelined_normal_own_size_ = false;
+        std::optional<bool> pipelined_prior_step_hint_ = std::nullopt;
 
         // Bilateral grid for appearance modeling (optional)
         std::unique_ptr<BilateralGrid> bilateral_grid_;
@@ -1152,6 +1259,37 @@ namespace lfs::training {
         bool depth_anchor_fit_attempted_ = false;
         lfs::training::kernels::DepthPriorType resolved_depth_prior_ =
             lfs::training::kernels::DepthPriorType::Auto;
+        std::unique_ptr<LidarPriorProjector> lidar_prior_projector_;
+        bool lidar_priors_active_ = false;
+        int last_freespace_sweep_iter_ = 0;
+        core::Tensor lidar_depth_buffer_;
+        core::Tensor lidar_normal_buffer_;
+        core::Tensor lidar_fused_depth_buffer_;
+        core::Tensor lidar_fused_depth_weight_;
+        core::Tensor lidar_fused_normal_buffer_;
+        core::Tensor lidar_fused_normal_weight_;
+        std::unordered_map<int, lfs::training::kernels::DepthAnchor> lidar_mono_depth_anchors_;
+        std::unordered_map<int, int> lidar_mono_depth_anchor_attempts_;
+        int lidar_mono_depth_anchors_accepted_ = 0;
+        int lidar_mono_depth_anchors_rejected_ = 0;
+        std::optional<bool> lidar_mono_normals_aligned_;
+        core::Tensor lidar_fg_mask_;
+        core::Tensor lidar_fg_bwd_mask_;
+        core::Tensor lidar_behind_porous_mask_;
+        core::Tensor lidar_solid_only_mask_;
+        core::Tensor lidar_solid_depth_buffer_;
+        core::Tensor lidar_band_depth_buffer_;
+        core::Tensor lidar_seal_depth_buffer_;
+        core::Tensor sfm_fg_seal_mask_;
+        core::Tensor sfm_fg_bwd_mask_;
+        core::Tensor sfm_seal_depth_buffer_;
+        core::Tensor sky_vote_vis_;
+        core::Tensor sky_vote_sky_;
+        core::Tensor sky_vote_fg_;
+        int sky_vote_views_ = 0;
+        std::vector<float> pending_void_means_;
+        std::vector<float> pending_void_colors_;
+        std::vector<float> pending_void_log_scales_;
 
         // Pre-allocated SSIM-map workspace for densification error maps.
         lfs::training::kernels::SSIMMapWorkspace densification_ssim_workspace_;
@@ -1221,10 +1359,17 @@ namespace lfs::training {
         std::atomic<bool> training_complete_{false};
         std::atomic<bool> saving_model_{false};
         std::atomic<bool> ready_to_start_{false};
+        void activateInitializationGlobals();
+        void configureTrainingImageCache();
+        void releaseInitializationGlobals();
+        bool owns_training_pool_budget_ = false;
+        bool staged_initialization_ = false;
         std::atomic<bool> initialized_{false};
         std::atomic<bool> shutdown_complete_{false};
 
         // Current training state
+        std::atomic<double> active_temporal_seconds_{-1.0};
+        std::atomic<TemporalFrameProgress> active_temporal_frame_{TemporalFrameProgress{0, 0}};
         std::atomic<int> current_iteration_{0};
         std::atomic<float> current_loss_{0.0f};
 
@@ -1259,6 +1404,7 @@ namespace lfs::training {
         static constexpr size_t READER_DONE_RING = 4;
         cudaEvent_t params_ready_event_ = nullptr;
         bool params_ready_recorded_ = false;
+        std::uint64_t params_ready_revision_ = 0;
         std::array<cudaEvent_t, READER_DONE_RING> reader_done_events_{};
         uint32_t reader_done_head_ = 0;
         uint32_t reader_done_pending_ = 0;
@@ -1295,10 +1441,16 @@ namespace lfs::training {
             float* pinned = nullptr; // [loss, weight of the reported region]
             cudaEvent_t done = nullptr;
             int iter = 0;
+            std::optional<core::TemporalFrameSample> temporal;
             bool in_flight = false;
         };
         std::array<LossReadbackSlot, LOSS_RING> loss_slots_{};
         size_t loss_slot_head_ = 0;
+        cudaEvent_t first_training_step_event_ = nullptr;
+        enum class FirstTrainingStep { NotRecorded,
+                                       Recorded,
+                                       Complete };
+        mutable std::atomic<FirstTrainingStep> first_training_step_{FirstTrainingStep::NotRecorded};
 
         // Always-compiled fault-injection seam used only by the OOM
         // recovery tests. Empty in production, where cudaDeviceSynchronize is

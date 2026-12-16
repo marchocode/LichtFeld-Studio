@@ -21,6 +21,7 @@ namespace lfs::slam::lidar {
         Eigen::Vector3d ba = Eigen::Vector3d::Zero();
         Eigen::Vector3d g = Eigen::Vector3d(0.0, 0.0, -9.80665); // Z-up world gravity
         Eigen::Matrix<double, 18, 18> P = Eigen::Matrix<double, 18, 18>::Identity() * 1e-4;
+        bool gravity_locked = false;
     };
 
     struct ImuInitResult {
@@ -49,9 +50,13 @@ namespace lfs::slam::lidar {
 
     struct ScanUpdateResult {
         bool accepted = false;
+        bool degenerate_translation = false;
+        bool innovation_rejected = false;
         size_t inliers = 0;
         double rmse_m = 0.0;
         size_t extrapolated_imu_steps = 0;
+        Eigen::Vector3d calm_accel_body_sum = Eigen::Vector3d::Zero();
+        size_t calm_accel_count = 0;
         std::vector<Eigen::Vector3d> deskewed_imu;
         std::vector<Eigen::Vector3d> scan_reg;
         std::vector<TimedPose> scan_imu_poses;
@@ -83,6 +88,13 @@ namespace lfs::slam::lidar {
         std::deque<Ros1ImuSample> imu_queue_;
         std::deque<LivoxLidarScan> scan_queue_;
     };
+
+    // Filters Livox CustomMsg points for valid confidence tags, range bounds, and per-scanline
+    // flying-pixel / isolated sky-return spikes. Returns a 1/0 mask aligned with scan.points.
+    [[nodiscard]] std::vector<uint8_t> filterLivoxScanInliers(
+        const LivoxLidarScan& scan,
+        double min_range_m,
+        double max_range_m);
 
     // Propagates IMU across one LiDAR scan, deskews Livox per-point offsets into scan-end IMU frame,
     // and runs Iterated Extended Kalman Filter (IESKF) point-to-plane registration against surfel_map.

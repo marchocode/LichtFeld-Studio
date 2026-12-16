@@ -2,12 +2,17 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "recording_calibration.hpp"
 #include "recording_metadata.hpp"
+#include "rig_self_calibration.hpp"
+#include "vi_mcap.hpp"
+#include <Eigen/Geometry>
 #include <Eigen/LU>
 #include <core/native_fs.hpp>
+#include <core/path_utils.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 
@@ -163,6 +168,179 @@ namespace lfs::slam {
         return false;
     }
 
+    std::array<float, 2> RecordingPreviewLens::project(const std::array<float, 3>& ray) const {
+        const auto& m = lens_from_view;
+        const Eigen::Vector3d direction{
+            m[0] * ray[0] + m[1] * ray[1] + m[2] * ray[2],
+            m[3] * ray[0] + m[4] * ray[1] + m[5] * ray[2],
+            m[6] * ray[0] + m[7] * ray[1] + m[8] * ray[2]};
+        if (theta_calibration) {
+            const rig::ImageAffine raster{.output_width = theta_calibration->width,
+                                          .output_height = theta_calibration->height};
+            const auto pixel = rig::project(*theta_calibration, direction, raster, /*require_output_bounds=*/true);
+            if (!pixel) {
+                const auto invalid = std::numeric_limits<float>::quiet_NaN();
+                return {invalid, invalid};
+            }
+            return {static_cast<float>((pixel->x() + 0.5) / theta_calibration->width),
+                    static_cast<float>((pixel->y() + 0.5) / theta_calibration->height)};
+        }
+        const double denominator = direction.z() + xi;
+        const double x = direction.x() / denominator;
+        const double y = direction.y() / denominator;
+        const double r2 = x * x + y * y;
+        const double r4 = r2 * r2;
+        const auto& d = distortion;
+        const double radial = 1.0 + r2 * (d[0] + r2 * (d[1] + r2 * (d[2] + r2 * (d[3] + r2 * d[4]))));
+        const double px = d[5] + r2 * d[7];
+        const double py = d[6] + r2 * d[8];
+        const double xy2 = 2.0 * x * y;
+        const double u = x * radial + (r2 + 2.0 * x * x) * px + xy2 * py + r2 * d[9] + r4 * d[11];
+        const double v = y * radial + (r2 + 2.0 * y * y) * py + xy2 * px + r2 * d[10] + r4 * d[12];
+        return {static_cast<float>(cx + fx * u), static_cast<float>(cy + fy * v)};
+    }
+
+    namespace {
+        std::shared_ptr<const RecordingPreviewCalibration> osmoPreviewCalibration(const RecordingMetadata& metadata) {
+            const auto product = metadata.report.find("product");
+            const auto tracks_it = metadata.report.find("video_tracks");
+            if (product == metadata.report.end() || *product != "Osmo 360" ||
+                tracks_it == metadata.report.end() || !tracks_it->is_array() || tracks_it->size() != 2)
+                return {};
+            const auto& tracks = *tracks_it;
+            const auto matches_integer = [](const json& track, const char* field, const int expected) {
+                const auto it = track.find(field);
+                return it != track.end() && it->is_number_integer() && *it == expected;
+            };
+            if (!matches_integer(tracks[0], "stream_index", 0) || !matches_integer(tracks[1], "stream_index", 1))
+                return {};
+
+            RecordingLensProfile master, slave;
+            if (!selectBestOsmoProfilePair(metadata, master, slave) ||
+                master.name != "native_refine_master" || slave.name != "native_refine_slave" ||
+                master.metadata_stream_index != slave.metadata_stream_index)
+                return {};
+
+            // The original OQ101 sample aligns stream 0 to slave and stream 1 to master.
+            // Metadata alone does not establish that association. The preview
+            // uses the slave as its orientation reference. Tracking verifies its
+            // rig assignment and transforms independently.
+            const std::array profiles{&slave, &master};
+            std::array<Eigen::Quaterniond, 2> rotations;
+            for (size_t i = 0; i < profiles.size(); ++i) {
+                const auto& profile = *profiles[i];
+                const auto& calibration = profile.calibration;
+                const auto& geometry = profile.raw_geometry;
+                const auto present = geometry.find("has_camera_rotation");
+                const auto rotation = geometry.find("camera_rotation_wxyz");
+                if (!matches_integer(tracks[i], "width", calibration.width) ||
+                    !matches_integer(tracks[i], "height", calibration.height) ||
+                    present == geometry.end() || *present != true ||
+                    rotation == geometry.end() || !rotation->is_array() || rotation->size() != 4 ||
+                    !std::ranges::all_of(*rotation, [](const json& component) { return component.is_number(); }))
+                    return {};
+                const auto q = rotation->get<std::array<double, 4>>();
+                rotations[i] = Eigen::Quaterniond{q[0], q[1], q[2], q[3]};
+                if (!rotations[i].coeffs().allFinite() || std::abs(rotations[i].norm() - 1.0) > 0.01)
+                    return {};
+                rotations[i].normalize();
+            }
+
+            const Eigen::Matrix3d relative = (rotations[1] * rotations[0].conjugate()).toRotationMatrix();
+            const Eigen::Matrix3d opposed = Eigen::Vector3d{-1.0, 1.0, -1.0}.asDiagonal();
+            const double deviation = Eigen::AngleAxisd(relative * opposed).angle();
+            // The renderer clips at the nominal hemispheres with a 0.06 ray-space overlap.
+            const double needed_angle = std::numbers::pi_v<double> / 2 + std::asin(static_cast<double>(kRecordingPreviewLensOverlap)) + deviation;
+            if (deviation > 0.10 || slave.calibration.theta_max < needed_angle ||
+                master.calibration.theta_max < needed_angle)
+                return {};
+
+            const Eigen::Matrix3d rear = Eigen::Vector3d{1.0, -1.0, -1.0}.asDiagonal();
+            const std::array<Eigen::Matrix3d, 2> transform{rear, relative * rear};
+            RecordingPreviewCalibration result{};
+            for (size_t i = 0; i < result.size(); ++i) {
+                for (int row = 0; row < 3; ++row)
+                    for (int col = 0; col < 3; ++col)
+                        result[i].lens_from_view[3 * row + col] = transform[i](row, col);
+                result[i].theta_calibration = std::make_shared<const rig::LensCalibration>(profiles[i]->calibration);
+            }
+            return std::make_shared<const RecordingPreviewCalibration>(std::move(result));
+        }
+    } // namespace
+
+    std::shared_ptr<const RecordingPreviewCalibration> recordingPreviewCalibration(const RecordingMetadata& metadata) {
+        if (!metadata.dji_osmo.empty())
+            return osmoPreviewCalibration(metadata);
+        if (!metadata.insta360 || !metadata.insta360->maker)
+            return {};
+        const auto& maker = *metadata.insta360->maker;
+        // These V6 layouts share the same opposed-lens axes and centered crop.
+        int lens_type;
+        if (maker.camera_type == "Insta360 X6")
+            lens_type = 193;
+        else if (maker.camera_type == "Insta360 X5")
+            lens_type = 113;
+        else
+            return {};
+        const auto tracks_it = metadata.report.find("video_tracks");
+        if (tracks_it == metadata.report.end() || !tracks_it->is_array())
+            return {};
+        const auto& tracks = *tracks_it;
+        if (tracks.size() != 2 || tracks[0].value("stream_index", -1) != 0 ||
+            tracks[1].value("stream_index", -1) != 1)
+            return {};
+        const auto field = [&](const uint32_t key) {
+            const auto it = maker.window_crop_info.find(key);
+            return it != maker.window_crop_info.end() && it->second.size() == 1 ? it->second.front() : 0;
+        };
+        const auto sensor = field(1);
+        const auto window = field(3);
+        if (sensor == 0 || sensor != field(2) || window == 0 || window != field(4) ||
+            window > sensor || sensor > 65536 || field(5) != 0 || field(6) != 0)
+            return {};
+
+        const auto profile = std::ranges::find(maker.calibration_profiles, 111u,
+                                               &InsvCalibrationProfile::protobuf_field);
+        if (profile == maker.calibration_profiles.end() || profile->lenses.size() != 2)
+            return {};
+
+        RecordingPreviewCalibration result;
+        for (size_t i = 0; i < result.size(); ++i) {
+            const auto& lens = profile->lenses[i];
+            if (!lens.distortion_v6 || lens.lens_type != lens_type || lens.xi <= 1.0 ||
+                lens.width != 2 * static_cast<int>(sensor) || lens.height != static_cast<int>(sensor))
+                return {};
+            const double sensor_size = static_cast<double>(sensor);
+            const double window_size = static_cast<double>(window);
+            const double crop_margin = (sensor_size - window_size) * 0.5;
+            const double cx = (lens.cx - static_cast<double>(i) * sensor_size - crop_margin) / window_size;
+            const double cy = (lens.cy - crop_margin) / window_size;
+            if (!(cx > 0.4 && cx < 0.6 && cy > 0.4 && cy < 0.6))
+                return {};
+
+            constexpr double deg = std::numbers::pi_v<double> / 180.0;
+            const double sign = i == 0 ? 1.0 : -1.0;
+            const Eigen::Matrix3d axes = Eigen::Vector3d{sign, -1.0, -sign}.asDiagonal();
+            const Eigen::Matrix3d rotation =
+                (Eigen::AngleAxisd(-(lens.roll - 90.0) * deg, Eigen::Vector3d::UnitZ()) *
+                 Eigen::AngleAxisd(-lens.yaw * deg, Eigen::Vector3d::UnitX()) *
+                 Eigen::AngleAxisd(-lens.pitch * deg, Eigen::Vector3d::UnitY()))
+                    .toRotationMatrix() *
+                axes;
+            auto& out = result[i];
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col < 3; ++col)
+                    out.lens_from_view[3 * row + col] = rotation(row, col);
+            out.distortion = *lens.distortion_v6;
+            out.xi = lens.xi;
+            out.fx = lens.fx / window_size;
+            out.fy = lens.fy / window_size;
+            out.cx = cx;
+            out.cy = cy;
+        }
+        return std::make_shared<const RecordingPreviewCalibration>(std::move(result));
+    }
+
     std::vector<RecordingLensProfile> recordingLensProfiles(const RecordingMetadata& metadata) {
         std::vector<RecordingLensProfile> output;
         if (metadata.insta360 && metadata.insta360->maker) {
@@ -171,12 +349,14 @@ namespace lfs::slam {
                     continue;
                 for (size_t i = 0; i < profile.lenses.size(); ++i) {
                     const auto& lens = profile.lenses[i];
+                    if (lens.distortion_v6)
+                        continue; // V6 coefficients cannot enter the tracking projection.
                     RecordingLensProfile p;
                     p.id = "insta360:" + profile.field_name + ":" + std::to_string(i);
                     p.name = profile.field_name;
                     p.role = "lens_" + std::to_string(i);
                     p.lens_index = static_cast<unsigned>(i);
-                    p.source = metadata.source.string() + "#maker." + profile.field_name;
+                    p.source = core::path_to_utf8(metadata.source) + "#maker." + profile.field_name;
                     p.raw_geometry = {{"canvas_width", lens.width}, {"canvas_height", lens.height}, {"fx", lens.fx}, {"fy", lens.fy}, {"cx", lens.cx}, {"cy", lens.cy}, {"yaw_pitch_roll", {lens.yaw, lens.pitch, lens.roll}}, {"translation", {lens.tx, lens.ty, lens.tz}}, {"lens_type", lens.lens_type}, {"protobuf_field", profile.protobuf_field}, {"translation_units_verified", false}};
                     auto& c = p.calibration;
                     c.model = rig::LensModel::Insta360Unified;
@@ -207,7 +387,7 @@ namespace lfs::slam {
                 p.lens_index = lens.schema_slot % 2 == 0 ? 1 : 0;
                 p.role = lens.kind.ends_with("_master") ? "master" : lens.kind.ends_with("_slave") ? "slave"
                                                                                                    : "unknown";
-                p.source = metadata.source.string() + "#CAM" + std::to_string(stream.metadata_stream_index) + "." + lens.kind;
+                p.source = core::path_to_utf8(metadata.source) + "#CAM" + std::to_string(stream.metadata_stream_index) + "." + lens.kind;
                 p.raw_geometry = {{"schema_slot", lens.schema_slot}, {"lens_model", lens.lens_model}, {"yaw_pitch_roll", {lens.yaw, lens.pitch, lens.roll}}, {"has_camera_rotation", lens.cam_extri_q.present}, {"camera_rotation_wxyz", {lens.cam_extri_q.w, lens.cam_extri_q.x, lens.cam_extri_q.y, lens.cam_extri_q.z}}, {"camera_rotation_direction", lens.cam_extri_q.direction}, {"distortion_present", lens.distortion_present}, {"occlusion_pt_x", lens.occlusion_pt_x}, {"occlusion_pt_y", lens.occlusion_pt_y}};
                 auto& c = p.calibration;
                 c.model = rig::LensModel::ThetaPolynomial5Tangential;
@@ -297,6 +477,85 @@ namespace lfs::slam {
 
     rig::RigFrontendOptions loadRecordingRigConfiguration(const RecordingMetadata& metadata,
                                                           const std::filesystem::path& path, int width) {
+        if (metadata.vi_mcap && (path.empty() || !lfs::core::native_fs::is_regular_file(path))) {
+            const auto& vi = *metadata.vi_mcap;
+            if (!vi.cameras[0].has_intrinsics || !vi.cameras[1].has_intrinsics)
+                throw std::invalid_argument("Visual-inertial MCAP is missing embedded dual-camera intrinsics");
+            if (!vi.cameras[0].has_extrinsics || !vi.cameras[1].has_extrinsics)
+                throw std::invalid_argument("Visual-inertial MCAP is missing calibrated dual-camera extrinsics (/tf)");
+
+            auto to_mat3 = [](const std::array<double, 9>& a) {
+                Eigen::Matrix3d m;
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        m(r, c) = a[size_t(3 * r + c)];
+                return m;
+            };
+            const Eigen::Matrix3d R_c0_i = to_mat3(vi.cameras[0].R_cam_imu);
+            const Eigen::Matrix3d R_c1_i = to_mat3(vi.cameras[1].R_cam_imu);
+            const Eigen::Vector3d t_c0_i(vi.cameras[0].t_cam_imu[0], vi.cameras[0].t_cam_imu[1], vi.cameras[0].t_cam_imu[2]);
+            const Eigen::Vector3d t_c1_i(vi.cameras[1].t_cam_imu[0], vi.cameras[1].t_cam_imu[1], vi.cameras[1].t_cam_imu[2]);
+            const Eigen::Matrix3d R_c1_c0 = R_c1_i * R_c0_i.transpose();
+            const Eigen::Vector3d t_c1_c0 = t_c1_i - R_c1_c0 * t_c0_i;
+
+            auto proc_size_for = [&](const ViCameraCalibration& vc) {
+                const int pw = (width > 0 && width < vc.width) ? width : vc.width;
+                const int ph = (pw == vc.width) ? vc.height : std::max(2, (vc.height * pw) / std::max(1, vc.width));
+                return std::pair{pw, ph};
+            };
+            const auto [proc_w0, proc_h0] = proc_size_for(vi.cameras[0]);
+            rig::RigFrontendOptions result;
+            result.processing_width_per_camera = proc_w0;
+            result.processing_height_per_camera = proc_h0;
+            for (size_t lens = 0; lens < 2; ++lens) {
+                const auto& vc = vi.cameras[lens];
+                std::string dm_lower = vc.distortion_model;
+                std::transform(dm_lower.begin(), dm_lower.end(), dm_lower.begin(),
+                               [](unsigned char ch) { return char(std::tolower(ch)); });
+                const bool supported_equidistant =
+                    dm_lower.empty() || dm_lower == "equidistant" || dm_lower == "kannala_brandt" ||
+                    dm_lower == "fisheye" || dm_lower == "opencv_fisheye";
+                if (!supported_equidistant) {
+                    throw std::invalid_argument("Unsupported VI-MCAP distortion_model '" + vc.distortion_model +
+                                                "' for cam" + std::to_string(lens));
+                }
+                const auto [lens_w, lens_h] = proc_size_for(vc);
+                rig::LensCalibration cal;
+                cal.model = rig::LensModel::ThetaPolynomial4;
+                cal.width = vc.width;
+                cal.height = vc.height;
+                cal.camera_matrix = Eigen::Matrix3d::Identity();
+                cal.camera_matrix(0, 0) = vc.fx;
+                cal.camera_matrix(1, 1) = vc.fy;
+                cal.camera_matrix(0, 2) = vc.cx;
+                cal.camera_matrix(1, 2) = vc.cy;
+                cal.theta_polynomial = vc.k;
+                const double f_min = std::max(1.0, std::min(vc.fx, vc.fy));
+                const double r_nat = 0.5 * std::hypot(double(vc.width), double(vc.height));
+                cal.theta_max = computeMonotonicThetaMax4(cal.theta_polynomial, (r_nat + 16.0) / f_min, 2.02);
+                cal.provenance = "Embedded visual-inertial MCAP equidistant calibration";
+
+                auto& cam = result.cameras[lens];
+                cam.video_stream_index = int(lens);
+                cam.calibration = cal;
+                cam.image.scale_x = double(lens_w) / double(cal.width);
+                cam.image.scale_y = double(lens_h) / double(cal.height);
+                cam.image.offset_x = 0.5 * cam.image.scale_x - 0.5;
+                cam.image.offset_y = 0.5 * cam.image.scale_y - 0.5;
+                cam.image.output_width = lens_w;
+                cam.image.output_height = lens_h;
+                cam.inverse_branch = rig::InverseBranch::RejectAmbiguous;
+                if (lens == 0) {
+                    cam.R_sr = Eigen::Matrix3d::Identity();
+                    cam.t_sr = Eigen::Vector3d::Zero();
+                } else {
+                    cam.R_sr = R_c1_c0;
+                    cam.t_sr = t_c1_c0;
+                }
+                cam.provenance = cal.provenance;
+            }
+            return result;
+        }
         if (!lfs::core::native_fs::is_regular_file(path) || lfs::core::native_fs::file_size(path) > 1024 * 1024)
             throw std::invalid_argument("Two-lens tracking needs a fixed rig calibration JSON. Lens intrinsics were imported from the video.");
         std::ifstream input(lfs::core::native_fs::native_path(path));
@@ -437,7 +696,7 @@ namespace lfs::slam {
         auto& report = metadata.report;
         const auto sidecar = recordingRigSidecar(metadata.source);
         if (lfs::core::native_fs::is_regular_file(sidecar))
-            report["rig_calibration_path"] = sidecar.string();
+            report["rig_calibration_path"] = core::path_to_utf8(sidecar);
         const auto profiles = recordingLensProfiles(metadata);
         report["lens_calibration_profiles"] = json::array();
         report["lenses"] = json::array();
@@ -482,7 +741,7 @@ namespace lfs::slam {
                 : c.model == Calibration::Model::Fisheye          ? "OPENCV_FISHEYE"
                 : c.model == Calibration::Model::RadialTangential ? "OPENCV"
                                                                   : "PINHOLE";
-            report["lenses"].push_back({{"profile_id", "single:active"}, {"profile_name", "active"}, {"source", metadata.source.string()}, {"stream_index", tracks[0].at("stream_index")}, {"role", "single"}, {"model", proj}, {"width", c.width}, {"height", c.height}, {"camera_matrix", {{c.fx, 0.0, c.cx}, {0.0, c.fy, c.cy}, {0.0, 0.0, 1.0}}}, {"distortion_k1_k2_k3_k4", c.k}, {"assignment_verified", true}, {"centered_principal_point", c.centered_principal_point}, {"status", c.source}});
+            report["lenses"].push_back({{"profile_id", "single:active"}, {"profile_name", "active"}, {"source", core::path_to_utf8(metadata.source)}, {"stream_index", tracks[0].at("stream_index")}, {"role", "single"}, {"model", proj}, {"width", c.width}, {"height", c.height}, {"camera_matrix", {{c.fx, 0.0, c.cx}, {0.0, c.fy, c.cy}, {0.0, 0.0, 1.0}}}, {"distortion_k1_k2_k3_k4", c.k}, {"assignment_verified", true}, {"centered_principal_point", c.centered_principal_point}, {"status", c.source}});
         }
         RecordingLensProfile osmo_master, osmo_slave;
         if (tracks.size() == 2 && selectBestOsmoProfilePair(metadata, osmo_master, osmo_slave)) {
@@ -504,6 +763,6 @@ namespace lfs::slam {
             }
         }
         report["has_per_lens_calibration"] = !profiles.empty() || metadata.tracking_calibration.has_value();
-        report["lens_calibration_source"] = metadata.source.string();
+        report["lens_calibration_source"] = core::path_to_utf8(metadata.source);
     }
 } // namespace lfs::slam

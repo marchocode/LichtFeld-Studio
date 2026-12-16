@@ -9,6 +9,8 @@
 #include "sequencer/timeline.hpp"
 #include "shaders/shader_service.hpp"
 #include <algorithm>
+#include <charconv>
+#include <cmath>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -27,6 +29,36 @@ namespace lfs::vis {
     inline constexpr float MIN_SEQUENCE_FPS = 1.0f;
     inline constexpr float MAX_SEQUENCE_FPS = 240.0f;
 
+    inline std::optional<float> parsePlySequenceFps(std::string_view value) {
+        const auto first = value.find_first_not_of(" \t");
+        if (first == std::string_view::npos)
+            return std::nullopt;
+        value = value.substr(first, value.find_last_not_of(" \t") - first + 1);
+        if (value.starts_with('+'))
+            value.remove_prefix(1);
+        if (value.empty())
+            return std::nullopt;
+
+        float fps = 0.0f;
+        const auto end = value.data() + value.size();
+        const auto converted = std::from_chars(value.data(), end, fps);
+        return converted.ec == std::errc{} && converted.ptr == end && std::isfinite(fps)
+                   ? std::optional{fps}
+                   : std::nullopt;
+    }
+
+    struct PlyDropCandidate {
+        std::vector<std::filesystem::path> frames;
+        std::optional<float> fps;
+        bool duplicate = false;
+        bool gap = false;
+    };
+
+    struct PlyDropProbe {
+        std::vector<PlyDropCandidate> groups;
+        std::vector<std::filesystem::path> separate;
+    };
+
     struct PlySequenceFrame {
         std::filesystem::path path;
         std::string node_name;
@@ -34,6 +66,7 @@ namespace lfs::vis {
     };
 
     struct PlySequenceClip {
+        [[nodiscard]] std::optional<size_t> frameIndex(float time, float playback_fps) const;
         std::filesystem::path directory;
         std::string node_name;
         core::Uuid node_uuid;
@@ -82,7 +115,8 @@ namespace lfs::vis {
         [[nodiscard]] uint64_t timelineRevision() const { return timeline_revision_; }
         [[nodiscard]] uint64_t selectionRevision() const { return selection_revision_; }
         [[nodiscard]] uint64_t timelineGeneration() const { return timeline_generation_; }
-        using KeyframeTimeCommitCallback = std::function<void(sequencer::KeyframeId, float, float)>;
+        // Arguments: keyframe, time before, time after, clip duration before, clip duration after.
+        using KeyframeTimeCommitCallback = std::function<void(sequencer::KeyframeId, float, float, float, float)>;
         void setKeyframeTimeCommitCallback(KeyframeTimeCommitCallback callback) {
             keyframe_time_commit_callback_ = std::move(callback);
         }
@@ -91,6 +125,8 @@ namespace lfs::vis {
         void pause();
         void stop();
         void togglePlayPause();
+        [[nodiscard]] bool playbackReverse() const { return reverse_direction_; }
+        void setPlaybackReverse(bool reverse) { reverse_direction_ = reverse; }
 
         void seek(float time);
         void seekToFirstKeyframe();
@@ -155,7 +191,7 @@ namespace lfs::vis {
         [[nodiscard]] const PlySequenceClip* plySequence() const { return hasPlySequence() ? &*ply_sequence_ : nullptr; }
         [[nodiscard]] float plySequenceFps() const { return ply_sequence_ ? ply_sequence_->fps : DEFAULT_SEQUENCE_FPS; }
         void setPlySequenceFps(float fps);
-        [[nodiscard]] std::optional<size_t> plySequenceFrameIndex(float time) const;
+        [[nodiscard]] std::optional<size_t> plySequenceFrameIndex(float time, std::optional<float> preview_fps = std::nullopt) const;
         [[nodiscard]] std::optional<size_t> currentPlySequenceFrameIndex() const { return plySequenceFrameIndex(playhead_); }
 
         bool selectKeyframe(size_t index);
@@ -171,8 +207,11 @@ namespace lfs::vis {
         [[nodiscard]] bool isStopped() const { return state_ == PlaybackState::STOPPED; }
         [[nodiscard]] bool hasPlayableContent() const;
 
-        [[nodiscard]] float clipDuration() const { return timeline_.clipDuration(); }
+        [[nodiscard]] float clipDuration() const { return source_playback_duration_.value_or(timeline_.clipDuration()); }
         void setClipDuration(float duration);
+        [[nodiscard]] static bool supportsSourcePlaybackDuration(double duration);
+        bool setSourcePlaybackDuration(double duration);
+        void setTemporalCaptureActive(bool active) { temporal_capture_active_ = active; }
         void editClipDuration(float duration);
         using ClipDurationCommitCallback = std::function<void(float, float)>;
         void setClipDurationCommitCallback(ClipDurationCommitCallback callback) {
@@ -196,6 +235,7 @@ namespace lfs::vis {
         bool adoptTimeline(sequencer::Timeline loaded);
         void rebuildLoopKeyframe();
         void removeLoopKeyframe();
+        void extendClipToLastKeyframe();
         void markTimelineChanged();
         void markSelectionChanged();
 
@@ -208,6 +248,8 @@ namespace lfs::vis {
         LoopMode loop_mode_ = LoopMode::ONCE;
 
         float playhead_ = 0.0f;
+        std::optional<float> source_playback_duration_;
+        bool temporal_capture_active_ = false;
         float playback_speed_ = 1.0f;
         bool reverse_direction_ = false;
 

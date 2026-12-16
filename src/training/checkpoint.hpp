@@ -68,7 +68,8 @@ namespace lfs::training {
         const POPSpaController* popspa_controller = nullptr,
         const AdamOptimizer* popspa_optimizer = nullptr,
         const CalibrationCorrection* calibration_correction = nullptr,
-        const BackgroundSH* skybox = nullptr);
+        const BackgroundSH* skybox = nullptr,
+        std::optional<core::TemporalSplatTimeRange> capture_range = {});
 
     /// True when the checkpoint carries a calibration correction field. Moves the read position of `source`.
     [[nodiscard]] bool checkpoint_has_calibration_correction(
@@ -82,6 +83,9 @@ namespace lfs::training {
     /// Returns std::nullopt when the checkpoint has no skybox block or the block is damaged.
     [[nodiscard]] std::optional<lfs::core::SkyboxSHSnapshot> load_checkpoint_skybox(
         std::istream& source, std::uint64_t source_bytes, const lfs::core::CheckpointHeader& header);
+
+    [[nodiscard]] std::string validate_checkpoint_training_mode(
+        const core::CheckpointHeader& header, const IStrategy& strategy, bool temporal_training);
 
     /// Import a standalone legacy checkpoint.
     std::expected<int, std::string> load_checkpoint(

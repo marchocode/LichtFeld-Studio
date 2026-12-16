@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "components/temporal_motion_state.hpp"
 #include "core/camera.hpp"
 #include "core/cuda/memory_arena.hpp"
 #include "core/error.hpp"
@@ -11,6 +12,7 @@
 #include "optimizer/adam_optimizer.hpp"
 #include "optimizer/render_output.hpp"
 #include <expected>
+#include <optional>
 #include <rasterization_api.h>
 #include <string>
 #include <utility>
@@ -50,6 +52,8 @@ namespace lfs::training {
         lfs::core::Tensor raw_rotations;
         lfs::core::Tensor raw_opacities;
         lfs::core::Tensor shN;
+        std::optional<GsplatTemporalSample> temporal;
+        TemporalRasterTensors canonical;
 
         const float* w2c_ptr = nullptr;
         const float* cam_position_ptr = nullptr;
@@ -111,6 +115,8 @@ namespace lfs::training {
             raw_rotations = std::move(other.raw_rotations);
             raw_opacities = std::move(other.raw_opacities);
             shN = std::move(other.shN);
+            temporal = std::move(other.temporal);
+            canonical = std::move(other.canonical);
             w2c_ptr = std::exchange(other.w2c_ptr, nullptr);
             cam_position_ptr = std::exchange(other.cam_position_ptr, nullptr);
             forward_ctx = std::exchange(other.forward_ctx, {});
@@ -140,20 +146,63 @@ namespace lfs::training {
         float erank_reg_weight = 0.0f;
         float dc_reg_weight = 0.0f;
         float sh_rest_reg_weight = 0.0f;
+        bool sh_rest_band_weighted = false;
         float vis_opacity_entropy_reg_weight = 0.0f;
         float sky_nullspace_reg_weight = 0.0f;
+        const bool* sky_nullspace_exclude_mask = nullptr;
+        int sky_nullspace_exclude_mask_n = 0;
+        const uint8_t* sky_fg_render_mask = nullptr;
+        const uint8_t* sky_fg_bwd_mask = nullptr;
+        int sky_mask_w = 0;
+        int sky_mask_h = 0;
+        const uint8_t* splat_zone_flags = nullptr;
+        int splat_zone_flags_n = 0;
         const float* sky_sh_coeffs = nullptr;
         int sky_sh_degree = 3;
         float sky_up_x = 0.0f;
         float sky_up_y = -1.0f;
         float sky_up_z = 0.0f;
+        // SfM foreground protection for sky_nullspace_reg (ignored when LiDAR zone/fg masks are bound):
+        // - capture-volume smoothstep gate over distance from camera centroid [r_g, 2 * r_g]
+        // - open-sky transmittance gate from current tile render alpha at mean2d
+        float sky_cap_center_x = 0.0f;
+        float sky_cap_center_y = 0.0f;
+        float sky_cap_center_z = 0.0f;
+        float sky_cap_radius = 0.0f;
+        const float* sky_render_alpha = nullptr;
+        int sky_render_alpha_w = 0;
+        int sky_render_alpha_h = 0;
         float depth_coherence_reg_weight = 0.0f;
+        const float* lidar_depth_map = nullptr;
+        float lidar_los_weight = 0.0f;
+        const float* lidar_solid_depth_map = nullptr;
+        float lidar_solid_weight = 0.0f;
+        const float* lidar_band_depth_map = nullptr;
+        float lidar_band_weight = 0.0f;
+        float lidar_band_conic_scale = 0.0f;
+        const float* valid_pixel_mask = nullptr;
+        const bool* lidar_solid_band_mask = nullptr;
+        int lidar_solid_band_mask_n = 0;
+        float sky_carve_cap_center_x = 0.0f;
+        float sky_carve_cap_center_y = 0.0f;
+        float sky_carve_cap_center_z = 0.0f;
+        float sky_carve_cap_radius = 0.0f;
+        const int* sfm_sky_vote_fg = nullptr;
+        const int* sfm_sky_vote_sky = nullptr;
+        int sfm_sky_vote_n = 0;
+        bool lidar_depth_is_radial = false;
+        float lidar_ray_fx = 0.0f;
+        float lidar_ray_fy = 0.0f;
+        float lidar_ray_cx = 0.0f;
+        float lidar_ray_cy = 0.0f;
         float flatten_reg_weight = 0.0f;
         float opacity_reg_weight = 0.0f;
         float* rendered_count = nullptr;
         // Optional [N] peak blend weight row (see FusedAdamSettings).
         float* blend_peak = nullptr;
         bool reg_rendered_only = false;
+        // Route depth & normal gradients through primitive values only (fog-safe: zero alpha/opacity/conic haze).
+        bool value_only_geometry_grad = false;
         // Optional persistent device scalars (caller zeros each step). Accumulated in
         // preprocess_backward so loss-only reg kernels can be skipped on the FastGS path.
         float* scale_reg_loss_out = nullptr;
@@ -223,7 +272,8 @@ namespace lfs::training {
         bool render_normal = false,
         bool render_depth = true,
         float dilation_scale = 1.0f,
-        bool update_screen_share = true);
+        bool update_screen_share = true,
+        const GsplatTemporalSample* temporal = nullptr);
 
     // Backward pass with optional extra alpha gradient for masked training
     void fast_rasterize_backward(
@@ -239,7 +289,8 @@ namespace lfs::training {
         const lfs::core::Tensor& grad_depth = {},
         const lfs::core::Tensor& grad_normal = {},
         bool defer_optimizer_step = false,
-        const FastGSColorVarianceLoss& color_variance = {});
+        const FastGSColorVarianceLoss& color_variance = {},
+        TemporalRasterTensors* temporal_gradient_scratch = nullptr);
 
     // Flush deferred closed-form lazy Adam updates for all pending rows up to `iteration`.
     // No-op when the sparse lazy step buffer has not been initialized.
@@ -249,7 +300,8 @@ namespace lfs::training {
         int iteration,
         float dc_reg_weight = 0.0f,
         float sh_rest_reg_weight = 0.0f,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        bool sh_rest_band_weighted = false);
 
     // The camera gradient (as in FastGSFusedExtraGradients) of a forward against a frozen model: nothing in
     // gaussian_model or its optimizer changes.

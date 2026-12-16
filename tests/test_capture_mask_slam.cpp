@@ -1,0 +1,459 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include <gtest/gtest.h>
+
+#include "licht_test_support.hpp"
+#include "recording_calibration.hpp"
+#include "recording_metadata.hpp"
+#include "slam/capture_mask.hpp"
+#include "slam/capture_ops.hpp"
+#include "slam/capture_source.hpp"
+#include "slam/session.hpp"
+
+#include <core/image_io.hpp>
+#include <core/native_fs.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <numbers>
+#include <vector>
+
+namespace {
+
+    using namespace lfs::slam;
+
+    TEST(CaptureMaskSlamTest, CaptureReviewedJobRejectsExcludedSeedAndCleansFailedWork) {
+        const lfs::test::licht::TemporaryDirectory output("lfs-capture-reviewed-job");
+        const auto images = output.path / "images";
+        const auto cache = output.path / "cache";
+        lfs::core::native_fs::create_directories(images);
+        const std::vector<uint8_t> rgb(32 * 32 * 3, 127);
+        ASSERT_TRUE(lfs::core::save_png(images / "00000.png", rgb.data(), 32, 32, 3, 8, 1));
+        ASSERT_TRUE(lfs::core::save_png(images / "00001.png", rgb.data(), 32, 32, 3, 8, 1));
+        const auto source = CaptureSource::open(images);
+        ASSERT_EQ(source->frameCount(0), 2u);
+        lfs::io::CaptureRange range;
+        range.in_time = source->frameTime(0, 1);
+        range.out_time = range.in_time;
+        CaptureMaskRangeRequest request;
+        request.cache_dir = cache;
+        request.reviewed_border_offset = 2;
+        EXPECT_THROW((void)source->maskRange(range, request), std::invalid_argument);
+        request.seed_mask = lfs::core::Tensor::ones({1, 1, 8, 8}, lfs::core::Device::CPU);
+        {
+            const auto job = source->maskRange(range, request);
+            job->wait();
+            EXPECT_NE(job->status().error.find("outside the selected capture range"), std::string::npos);
+        }
+        EXPECT_FALSE(lfs::core::native_fs::exists(cache));
+
+        request.seed_source_frame = 1;
+        request.weights = output.path / "missing-weights.safetensors";
+        {
+            const auto job = source->maskRange(range, request);
+            job->wait();
+            EXPECT_FALSE(job->status().error.empty());
+            EXPECT_TRUE(lfs::core::native_fs::exists(cache));
+        }
+        EXPECT_TRUE(std::filesystem::is_empty(cache));
+    }
+
+    TEST(CaptureMaskSlamTest, PanoramaIntrinsicsUseTheCenteredRecordingWindow) {
+        auto insv = std::make_shared<InsvMetadata>();
+        auto& maker = insv->maker.emplace();
+        maker.camera_type = "Insta360 X6";
+        maker.window_crop_info = {{1, {1000}}, {2, {1000}}, {3, {800}}, {4, {800}}, {5, {0}}, {6, {0}}};
+        auto& profile = maker.calibration_profiles.emplace_back();
+        profile.protobuf_field = 111;
+        for (int i = 0; i < 2; ++i) {
+            auto& lens = profile.lenses.emplace_back();
+            lens.width = 2000;
+            lens.height = 1000;
+            lens.lens_type = 193;
+            lens.xi = 2.4;
+            lens.fx = lens.fy = 720;
+            lens.cx = 540 + i * 1000;
+            lens.cy = 460;
+            lens.distortion_v6.emplace();
+        }
+        RecordingMetadata metadata;
+        metadata.insta360 = insv;
+        metadata.report["video_tracks"] = {{{"stream_index", 0}}, {{"stream_index", 1}}};
+
+        const auto calibrated = recordingPreviewCalibration(metadata);
+        ASSERT_TRUE(calibrated);
+        for (const auto& lens : *calibrated) {
+            EXPECT_DOUBLE_EQ(lens.cx, 0.55);
+            EXPECT_DOUBLE_EQ(lens.cy, 0.45);
+            EXPECT_DOUBLE_EQ(lens.fx, 0.9);
+        }
+        maker.window_crop_info[5] = {1};
+        EXPECT_FALSE(recordingPreviewCalibration(metadata));
+    }
+
+    TEST(CaptureMaskSlamTest, OsmoPreviewUsesTheEmbeddedRearAndFrontLensProfiles) {
+        RecordingMetadata metadata;
+        metadata.detected_vendor = CameraVendor::DJI;
+        metadata.report["product"] = "Osmo 360";
+        metadata.report["video_tracks"] = {
+            {{"stream_index", 0}, {"width", 3840}, {"height", 3840}},
+            {{"stream_index", 1}, {"width", 3840}, {"height", 3840}},
+        };
+        auto& recording = metadata.dji_osmo.emplace_back();
+        recording.metadata_stream_index = 4;
+        constexpr double tilt = 2.0 * std::numbers::pi_v<double> / 180.0;
+        const auto sx = static_cast<float>(std::sin(tilt / 2));
+        const auto cx = static_cast<float>(std::cos(tilt / 2));
+        constexpr float sz = 0.1f;
+        const float cz = std::sqrt(1.0f - sz * sz);
+        for (const bool master : {true, false}) {
+            auto& profile = recording.dewarp_profiles.emplace_back();
+            profile.schema_slot = master ? 1 : 2;
+            profile.kind = master ? "native_refine_master" : "native_refine_slave";
+            profile.width = profile.height = 3840;
+            profile.fx = profile.fy = 1000;
+            profile.cx = master ? 1900 : 1920;
+            profile.cy = 1920;
+            profile.lens_model = 8;
+            profile.has_intrinsics = true;
+            std::fill_n(profile.distortion_present.begin(), 5, true);
+            profile.tangent_coeff = {0, 0};
+            // q_master = Rx(tilt) * Ry(pi) * q_slave.
+            profile.cam_extri_q = master ? osmo::Quaternion{.w = -sx * sz, .x = cx * sz, .y = cx * cz, .z = sx * cz, .present = true}
+                                         : osmo::Quaternion{.w = cz, .z = sz, .present = true};
+        }
+
+        const auto calibrated = recordingPreviewCalibration(metadata);
+        ASSERT_TRUE(calibrated);
+        const auto rear = (*calibrated)[0].project({0, 0, -1});
+        const auto front = (*calibrated)[1].project({0, 0, 1});
+        EXPECT_FLOAT_EQ(rear[0], 1920.5f / 3840);
+        EXPECT_FLOAT_EQ(front[0], 1900.5f / 3840);
+        EXPECT_FLOAT_EQ(front[1], static_cast<float>((1920.5 - 1000 * tilt) / 3840));
+
+        auto narrow_raster = (*calibrated)[0];
+        auto lens = *narrow_raster.theta_calibration;
+        lens.camera_matrix(0, 0) = 1500;
+        narrow_raster.theta_calibration = std::make_shared<const lfs::slam::rig::LensCalibration>(lens);
+        const auto center = narrow_raster.project({0, 0, -1});
+        EXPECT_FLOAT_EQ(center[0], rear[0]);
+        // This ray is inside theta_max but projects beyond the left raster edge.
+        const auto outside = narrow_raster.project({-1, 0, 0});
+        EXPECT_TRUE(std::isnan(outside[0]));
+        EXPECT_TRUE(std::isnan(outside[1]));
+
+        metadata.report["product"] = "Osmo 360 II";
+        EXPECT_FALSE(recordingPreviewCalibration(metadata));
+        metadata.report["product"] = "Osmo 360";
+        metadata.report["video_tracks"][0]["width"] = 1920;
+        EXPECT_FALSE(recordingPreviewCalibration(metadata));
+        metadata.report["video_tracks"][0]["width"] = 3840;
+
+        const auto tracks = metadata.report["video_tracks"];
+        metadata.report["video_tracks"] = "invalid";
+        EXPECT_FALSE(recordingPreviewCalibration(metadata));
+        EXPECT_FALSE(recordingPreviewInfo(metadata).calibration);
+        metadata.report["video_tracks"] = tracks;
+        metadata.report["video_tracks"][0].erase("stream_index");
+        EXPECT_FALSE(recordingPreviewCalibration(metadata));
+        metadata.report["video_tracks"] = tracks;
+        metadata.report["video_tracks"][1]["height"] = "3840";
+        EXPECT_FALSE(recordingPreviewCalibration(metadata));
+        EXPECT_FALSE(recordingPreviewInfo(metadata).calibration);
+        metadata.report["video_tracks"] = tracks;
+        ASSERT_TRUE(recordingPreviewInfo(metadata).calibration);
+
+        auto& master = recording.dewarp_profiles.front();
+        master.k1 = -0.15f; // Monotonic radial domain ends before the seam.
+        EXPECT_FALSE(recordingPreviewCalibration(metadata));
+        master.k1 = 0;
+        master.cam_extri_q = {};
+        EXPECT_FALSE(recordingPreviewCalibration(metadata));
+    }
+
+    TEST(CaptureMaskSlamTest, UnifiedMaskRejectsEveryMaskedPixelAndComposesNativeMask) {
+        constexpr int kSize = 100;
+        CaptureMaskSpec spec;
+        spec.enable_lens_circle = true;
+        spec.lens_circle_radius_fraction = 0.455;
+        spec.enable_rim_occluder = false;
+
+        // Static mask on lens 0 blocks top-left quadrant inside circle (x in [25..45], y in [25..45])
+        auto static_t = lfs::core::Tensor::full({kSize, kSize}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        auto* sp = static_t.ptr<uint8_t>();
+        for (int y = 25; y <= 45; ++y)
+            for (int x = 25; x <= 45; ++x)
+                sp[y * kSize + x] = 0;
+        spec.static_lens_valid_mask[0] = std::move(static_t);
+
+        // Per-frame mask on lens 0, frame 3 blocks [55..75] x [55..75]
+        auto frame_t = lfs::core::Tensor::full({kSize, kSize}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        auto* fp = frame_t.ptr<uint8_t>();
+        for (int y = 55; y <= 75; ++y)
+            for (int x = 55; x <= 75; ++x)
+                fp[y * kSize + x] = 0;
+        spec.frame_valid_masks[0][3] = {std::move(frame_t)};
+
+        EXPECT_TRUE(spec.hasExternalMasks());
+
+        // Built-in fisheye circle mask
+        const auto circle = buildFisheyeCircleMask(kSize, kSize, 50.0, 50.0, 0.455);
+        ASSERT_TRUE(circle.is_valid());
+        const auto* cp = circle.ptr<uint8_t>();
+
+        // 0 keypoints inside static mask, per-frame mask, or outside circle may pass isPixelValid.
+        int rejected = 0;
+        int accepted_inside_mask = 0;
+        int accepted_valid = 0;
+        for (int y = 0; y < kSize; ++y) {
+            for (int x = 0; x < kSize; ++x) {
+                const double u = (x + 0.5) / double(kSize);
+                const double v = (y + 0.5) / double(kSize);
+                const bool ok = spec.isPixelValid(0, 3, u, v, cp, kSize, kSize, 0);
+                const bool in_static = (x >= 25 && x <= 45 && y >= 25 && y <= 45);
+                const bool in_frame = (x >= 55 && x <= 75 && y >= 55 && y <= 75);
+                const bool in_circle = (cp[y * kSize + x] != 0);
+                const bool should_be_masked = in_static || in_frame || !in_circle;
+                if (ok) {
+                    ++accepted_valid;
+                    if (should_be_masked)
+                        ++accepted_inside_mask;
+                } else {
+                    ++rejected;
+                }
+            }
+        }
+        EXPECT_GT(rejected, 0);
+        EXPECT_GT(accepted_valid, 0);
+        EXPECT_EQ(accepted_inside_mask, 0);
+
+        // On frame 4 (no per-frame mask), [65, 65] should be valid while static [35, 35] stays rejected
+        EXPECT_FALSE(spec.isPixelValid(0, 4, 0.355, 0.355, cp, kSize, kSize, 0));
+        EXPECT_TRUE(spec.isPixelValid(0, 4, 0.655, 0.655, cp, kSize, kSize, 0));
+
+        // Compose native 200x200 mask for export and verify exact 0/255 values
+        const auto base_native = buildFisheyeCircleMask(200, 200, 100.0, 100.0, 0.455);
+        const auto unified = spec.composeNativeValidMask(0, 3, 200, 200, base_native);
+        ASSERT_TRUE(unified.is_valid());
+        ASSERT_EQ(unified.shape()[0], 200u);
+        ASSERT_EQ(unified.shape()[1], 200u);
+        const auto* up = unified.ptr<uint8_t>();
+        EXPECT_EQ(up[70 * 200 + 70], 0u);   // inside static mask
+        EXPECT_EQ(up[130 * 200 + 130], 0u); // inside frame 3 mask
+        EXPECT_EQ(up[2 * 200 + 2], 0u);     // outside fisheye circle
+        EXPECT_EQ(up[100 * 200 + 100], 255u);
+
+        // An existing non-image file exercises decode failure rather than a missing file.
+        const std::filesystem::path invalid_mask(__FILE__);
+        ASSERT_TRUE(std::filesystem::is_regular_file(invalid_mask));
+        spec.frame_mask_paths[0][3] = invalid_mask;
+        const auto fallback = spec.composeNativeValidMask(0, 3, 200, 200, base_native);
+        ASSERT_TRUE(fallback.is_valid());
+        ASSERT_EQ(fallback.shape(), unified.shape());
+        EXPECT_TRUE(std::equal(up, up + 200 * 200, fallback.ptr<uint8_t>()));
+    }
+
+    TEST(CaptureMaskSlamTest, EditedFrameCanRestoreStaticPaintWithoutRestoringBaseMask) {
+        CaptureMaskSpec spec;
+        const auto all_valid = lfs::core::Tensor::full({2, 2}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        auto static_mask = all_valid.clone();
+        static_mask.ptr<uint8_t>()[0] = 0;
+        spec.static_lens_valid_mask[0] = std::move(static_mask);
+        spec.frame_valid_masks[0][3] = {all_valid, true, true};
+        auto base = all_valid.clone();
+        base.ptr<uint8_t>()[1] = 0;
+
+        EXPECT_TRUE(spec.isPixelValid(0, 3, 0.25, 0.25));
+        EXPECT_FALSE(spec.isPixelValid(0, 4, 0.25, 0.25));
+        EXPECT_FALSE(spec.isPixelValid(0, 3, 0.75, 0.25, base.ptr<uint8_t>(), 2, 2));
+        EXPECT_EQ(spec.composeLowresValidMask(0, 3, 2, 2, {255, 0, 255, 255}),
+                  (std::vector<uint8_t>{255, 0, 255, 255}));
+        const auto native = spec.composeNativeValidMask(0, 3, 2, 2, base);
+        EXPECT_EQ(native.ptr<uint8_t>()[0], 255);
+        EXPECT_EQ(native.ptr<uint8_t>()[1], 0);
+    }
+
+    TEST(CaptureMaskSlamTest, ClipPaintIsScopedToTheLensAndFrameSpan) {
+        CaptureMaskSpec spec;
+        auto paint = lfs::core::Tensor::full({2, 2}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        paint.ptr<uint8_t>()[0] = 0;
+        spec.clip_masks.push_back({1, 10, 20, paint});
+
+        EXPECT_TRUE(spec.hasExternalMasksForLens(1));
+        EXPECT_FALSE(spec.hasExternalMasksForLens(0));
+        EXPECT_TRUE(spec.isPixelValid(1, 9, 0.25, 0.25));
+        EXPECT_FALSE(spec.isPixelValid(1, 10, 0.25, 0.25));
+        EXPECT_FALSE(spec.isPixelValid(1, 19, 0.25, 0.25));
+        EXPECT_TRUE(spec.isPixelValid(1, 20, 0.25, 0.25));
+        EXPECT_EQ(spec.composeLowresValidMask(1, 10, 2, 2, {}), (std::vector<uint8_t>{0, 255, 255, 255}));
+        const auto native = spec.composeNativeValidMask(1, 10, 2, 2, {});
+        ASSERT_TRUE(native.is_valid());
+        EXPECT_EQ(native.ptr<uint8_t>()[0], 0);
+        EXPECT_FALSE(spec.composeNativeValidMask(1, 20, 2, 2, {}).is_valid());
+    }
+
+    TEST(CaptureMaskSlamTest, ExternalLensMaskPreservesErasureOfClipPaint) {
+        const lfs::test::licht::TemporaryDirectory temporary("lfs-capture-lens-mask");
+        const auto mask_path = temporary.path / "lens.png";
+        using lfs::core::DataType;
+        using lfs::core::Device;
+        using lfs::core::Tensor;
+
+        auto lens = Tensor::full({2, 2, 3}, 255.0f, Device::CPU, DataType::UInt8);
+        std::fill_n(lens.ptr<uint8_t>() + 3, 3, 0);
+        lfs::core::save_image_u8(mask_path, lens);
+
+        CaptureMaskSpec spec;
+        const auto all_valid = Tensor::full({2, 2}, 255.0f, Device::CPU, DataType::UInt8);
+        auto clip = all_valid.clone();
+        clip.ptr<uint8_t>()[0] = 0;
+        spec.clip_masks.push_back({0, 10, 20, clip});
+        spec.frame_valid_masks[0][10] = {all_valid, true, true};
+        ASSERT_TRUE(spec.setStaticLensMaskFromFile(0, mask_path));
+
+        EXPECT_TRUE(spec.isPixelValid(0, 10, 0.25, 0.25));
+        EXPECT_FALSE(spec.isPixelValid(0, 11, 0.25, 0.25));
+        EXPECT_FALSE(spec.isPixelValid(0, 10, 0.75, 0.25));
+        EXPECT_EQ(spec.composeLowresValidMask(0, 10, 2, 2, {}), (std::vector<uint8_t>{255, 0, 255, 255}));
+        const auto native = spec.composeNativeValidMask(0, 10, 2, 2, {});
+        ASSERT_TRUE(native.is_valid());
+        EXPECT_EQ(native.ptr<uint8_t>()[0], 255);
+        EXPECT_EQ(native.ptr<uint8_t>()[1], 0);
+    }
+
+    TEST(CaptureMaskSlamTest, ExternalLensMaskPreservesSingleClipStaticPaintAndErase) {
+        const lfs::test::licht::TemporaryDirectory temporary("lfs-capture-static-ext");
+        const auto lens_path = temporary.path / "lens.png";
+        const auto frame_path = temporary.path / "frame0.png";
+        using lfs::core::DataType;
+        using lfs::core::Device;
+        using lfs::core::Tensor;
+
+        // External lens mask masks pixel [1] (top-right).
+        auto lens = Tensor::full({2, 2, 3}, 255.0f, Device::CPU, DataType::UInt8);
+        std::fill_n(lens.ptr<uint8_t>() + 3, 3, 0);
+        lfs::core::save_image_u8(lens_path, lens);
+
+        // External frame directory PNG masks pixel [2] (bottom-left).
+        auto ext_frame = Tensor::full({2, 2, 3}, 255.0f, Device::CPU, DataType::UInt8);
+        std::fill_n(ext_frame.ptr<uint8_t>() + 6, 3, 0);
+        lfs::core::save_image_u8(frame_path, ext_frame);
+
+        CaptureMaskSpec spec;
+        const auto all_valid = Tensor::full({2, 2}, 255.0f, Device::CPU, DataType::UInt8);
+        // Single-clip static paint masks pixel [0] (top-left).
+        auto static_paint = all_valid.clone();
+        static_paint.ptr<uint8_t>()[0] = 0;
+        spec.static_lens_valid_mask[0] = std::move(static_paint);
+        ASSERT_TRUE(spec.setStaticLensMaskFromFile(0, lens_path));
+
+        // Frame 1 (unedited): both static paint [0] and external lens mask [1] apply.
+        EXPECT_FALSE(spec.isPixelValid(0, 1, 0.25, 0.25));
+        EXPECT_FALSE(spec.isPixelValid(0, 1, 0.75, 0.25));
+        EXPECT_TRUE(spec.isPixelValid(0, 1, 0.25, 0.75));
+        const auto native_unedited = spec.composeNativeValidMask(0, 1, 2, 2, {});
+        ASSERT_TRUE(native_unedited.is_valid());
+        EXPECT_EQ(native_unedited.ptr<uint8_t>()[0], 0);
+        EXPECT_EQ(native_unedited.ptr<uint8_t>()[1], 0);
+        EXPECT_EQ(native_unedited.ptr<uint8_t>()[2], 255);
+
+        // Frame 2 (erased static paint): pixel [0] restored, external lens mask [1] preserved.
+        spec.frame_valid_masks[0][2] = {all_valid, true, true, true};
+        EXPECT_TRUE(spec.isPixelValid(0, 2, 0.25, 0.25));
+        EXPECT_FALSE(spec.isPixelValid(0, 2, 0.75, 0.25));
+        const auto native_erased = spec.composeNativeValidMask(0, 2, 2, 2, {});
+        ASSERT_TRUE(native_erased.is_valid());
+        EXPECT_EQ(native_erased.ptr<uint8_t>()[0], 255);
+        EXPECT_EQ(native_erased.ptr<uint8_t>()[1], 0);
+
+        // Frame 0 (frame_add without erase + external frame PNG): both [2] and [3] apply.
+        auto frame_add = all_valid.clone();
+        frame_add.ptr<uint8_t>()[3] = 0;
+        spec.frame_valid_masks[0][0] = {std::move(frame_add), false, false, true};
+        spec.frame_mask_paths[0][0] = frame_path;
+        const auto native_added = spec.composeNativeValidMask(0, 0, 2, 2, {});
+        ASSERT_TRUE(native_added.is_valid());
+        EXPECT_EQ(native_added.ptr<uint8_t>()[0], 0);
+        EXPECT_EQ(native_added.ptr<uint8_t>()[1], 0);
+        EXPECT_EQ(native_added.ptr<uint8_t>()[2], 0);
+        EXPECT_EQ(native_added.ptr<uint8_t>()[3], 0);
+    }
+
+    TEST(CaptureMaskSlamTest, SnapshotHygieneAndPhaseNames) {
+        EXPECT_EQ(slamPhaseName(SlamPhase::Idle), "idle");
+        EXPECT_EQ(slamPhaseName(SlamPhase::Initializing), "initializing");
+        EXPECT_EQ(slamPhaseName(SlamPhase::Tracking), "tracking");
+        EXPECT_EQ(slamPhaseName(SlamPhase::LoopClosure), "loop_closure");
+        EXPECT_EQ(slamPhaseName(SlamPhase::Refining), "refining");
+        EXPECT_EQ(slamPhaseName(SlamPhase::Colorizing), "colorizing");
+        EXPECT_EQ(slamPhaseName(SlamPhase::Finished), "finished");
+        EXPECT_EQ(slamPhaseName(SlamPhase::Stopped), "stopped");
+        EXPECT_EQ(slamPhaseName(SlamPhase::Error), "error");
+
+        Snapshot snap;
+        EXPECT_EQ(snap.phase, SlamPhase::Idle);
+        EXPECT_DOUBLE_EQ(snap.lidar_rmse_m, 0.0);
+        EXPECT_DOUBLE_EQ(snap.reprojection_median_px, 0.0);
+        EXPECT_EQ(snap.masked_keypoints_rejected, 0u);
+        EXPECT_EQ(snap.masked_keypoints_in_mask, 0u);
+    }
+
+    TEST(CaptureMaskSlamTest, SingleMaskPreviewPreservesTheEditingView) {
+        constexpr size_t width = 32;
+        constexpr size_t height = 24;
+        const auto frame = lfs::core::Tensor::zeros({height, width, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        auto paint = lfs::core::Tensor::zeros({height, width}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        stampBrushSegment(paint, 14.0, 12.0, 18.0, 12.0, 4.0, true);
+        const CaptureMaskCursor cursor{0.5f, 0.5f, 4.0f};
+        CaptureMaskWellStyle style;
+        const auto split = composeMaskWell(frame, {}, {}, {}, paint, {}, style, {}, {}, cursor);
+        style.show_training_view = false;
+        const auto single = composeMaskWell(frame, {}, {}, {}, paint, {}, style, {}, {}, cursor);
+
+        ASSERT_EQ(split.shape()[1], 2 * width);
+        ASSERT_EQ(single.shape()[1], width);
+        for (size_t y = 0; y < height; ++y) {
+            const auto* expected = split.ptr<uint8_t>() + y * 2 * width * 3;
+            const auto* actual = single.ptr<uint8_t>() + y * width * 3;
+            EXPECT_TRUE(std::equal(actual, actual + width * 3, expected));
+        }
+    }
+
+    TEST(CaptureMaskSlamTest, CaptureOpsBrushCombineCoverageAndRibbon) {
+        auto paint = lfs::core::Tensor::zeros({64, 64}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        EXPECT_FALSE(maskAnyNonzeroU8(paint));
+
+        stampBrushSegment(paint, 16.0, 32.0, 48.0, 32.0, 5.0, true);
+        EXPECT_TRUE(maskAnyNonzeroU8(paint));
+        EXPECT_EQ(paint.ptr<uint8_t>()[32 * 64 + 32], 255u);
+        EXPECT_EQ(paint.ptr<uint8_t>()[0], 0u);
+
+        auto erase = lfs::core::Tensor::zeros({64, 64}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        stampBrushSegment(erase, 32.0, 32.0, 32.0, 32.0, 4.0, true);
+
+        const auto valid = combineMasksToValidU8(64, 64, paint, {}, erase, {});
+        ASSERT_TRUE(valid.is_valid());
+        EXPECT_EQ(valid.ptr<uint8_t>()[32 * 64 + 16], 0u);   // painted -> masked (0)
+        EXPECT_EQ(valid.ptr<uint8_t>()[32 * 64 + 32], 255u); // erased -> valid (255)
+        EXPECT_EQ(valid.ptr<uint8_t>()[0], 255u);            // untouched -> valid (255)
+
+        const auto cov = computeMaskCoverage(64, 64, {}, {}, {}, validToMaskedU8(valid, 64, 64));
+        EXPECT_GT(cov.paint, 0.0);
+        EXPECT_DOUBLE_EQ(cov.masked, cov.paint);
+
+        const auto ribbon = buildPathRibbon({{0.0, 0.0, 0.0}, {10.0, 0.0, 0.0}}, {40, 180, 255}, 5000);
+        ASSERT_TRUE(ribbon.has_value());
+        EXPECT_EQ(ribbon->first.shape()[0], 2000u);
+        EXPECT_EQ(ribbon->second.shape()[0], 2000u);
+        EXPECT_NEAR(ribbon->first.ptr<float>()[0], 0.0f, 1e-5f);
+        EXPECT_NEAR(ribbon->first.ptr<float>()[(2000 - 1) * 3], 10.0f, 1e-4f);
+        EXPECT_EQ(ribbon->second.ptr<uint8_t>()[0], 40u);
+        EXPECT_EQ(ribbon->second.ptr<uint8_t>()[1], 180u);
+        EXPECT_EQ(ribbon->second.ptr<uint8_t>()[2], 255u);
+    }
+
+} // namespace

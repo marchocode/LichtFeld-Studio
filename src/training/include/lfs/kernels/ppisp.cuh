@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include <cstdint>
 #include <cuda_runtime.h>
 
 namespace lfs::training::kernels {
@@ -27,7 +28,8 @@ namespace lfs::training::kernels {
                                    const float* grad_rgb_out, float* grad_exposure_params,
                                    float* grad_vignetting_params, float* grad_color_params, float* grad_crf_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
-                                   int camera_idx, int frame_idx, cudaStream_t stream = nullptr);
+                                   int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
+                                   bool restoring_highlight_clamp = false);
 
     // Adam optimizer update
     void launch_ppisp_adam_update(float* params, float* exp_avg, float* exp_avg_sq, const float* grad, int num_elements,
@@ -40,6 +42,8 @@ namespace lfs::training::kernels {
         float* exp_avg_sq = nullptr;
         const float* grad = nullptr;
         int n = 0;
+        int32_t* sparse_steps = nullptr;
+        float lr_scale = 1.0f;
     };
 
     // One launch covering the four PPISP Adam groups. A group with n==0 is skipped.
@@ -48,11 +52,34 @@ namespace lfs::training::kernels {
                                           float beta2, float bc1_rcp, float bc2_sqrt_rcp, float eps,
                                           cudaStream_t stream = nullptr);
 
+    // One-shot GPU analytical exposure warm-start from unclipped opaque pixels on a frame's first draw.
+    void launch_ppisp_warm_start_exposure_f32(const float* raw_rgb, const float* gt_rgb, const float* alpha,
+                                              const float* mask_f32, const uint8_t* mask_u8, const float* roi_weight,
+                                              bool segment_and_ignore, float* exposure_params, int32_t* warm_started,
+                                              const int32_t* exposure_steps, int frame_idx, int num_pixels,
+                                              int min_valid_pixels, float damping, float max_abs_ev,
+                                              cudaStream_t stream = nullptr);
+
+    void launch_ppisp_warm_start_exposure_u8(const float* raw_rgb, const uint8_t* gt_rgb, const float* alpha,
+                                             const float* mask_f32, const uint8_t* mask_u8, const float* roi_weight,
+                                             bool segment_and_ignore, float* exposure_params, int32_t* warm_started,
+                                             const int32_t* exposure_steps, int frame_idx, int num_pixels,
+                                             int min_valid_pixels, float damping, float max_abs_ev,
+                                             cudaStream_t stream = nullptr);
+
     // Fused vignetting regulariser. Layout [num_cameras, 3, 5]. Null grad or loss
     // skips that output. Grad is accumulated (+=). Caller zeros *loss if writing it.
+    // vig_magnitude weights mean(alpha^2) over all alphas of either sign.
     void launch_ppisp_vignetting_reg(const float* vignetting_params, float* vignetting_grad, float* loss,
                                      int num_cameras, float vig_center, float vig_channel, float vig_non_pos,
-                                     cudaStream_t stream = nullptr);
+                                     float vig_magnitude, cudaStream_t stream = nullptr);
+
+    // Adam on the vignetting group [num_cameras, 3, 5], then each channel's alphas are projected onto
+    // alpha <= 0 with falloff 1 + a0 r^2 + a1 r^4 + a2 r^6 >= min_falloff at r^2 = bound_r2.
+    void launch_ppisp_vignetting_step(float* params, float* exp_avg, float* exp_avg_sq, const float* grad,
+                                      int num_cameras, float lr, float beta1, float beta2, float bc1_rcp,
+                                      float bc2_sqrt_rcp, float eps, float bound_r2, float min_falloff,
+                                      cudaStream_t stream = nullptr);
 
     // Subtract per-vector mean of exposure [N] and colour [N, 8] in one launch.
     void launch_ppisp_project_mean(float* exposure_params, float* color_params, int num_frames,

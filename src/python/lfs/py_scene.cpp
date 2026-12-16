@@ -41,13 +41,13 @@ namespace lfs::python {
 
     namespace {
         template <typename F>
-        auto point_cloud_access(core::Scene* scene, F&& access) -> std::invoke_result_t<F> {
+        auto scene_access(core::Scene* scene, const char* operation, F&& access) -> std::invoke_result_t<F> {
             using T = std::invoke_result_t<F>;
             auto* viewer = scene ? get_visualizer() : nullptr;
             if (!viewer || viewer->isOnViewerThread())
                 return access();
             const core::TaskContext context{
-                .name = "python.point_cloud.access",
+                .name = operation,
                 .domain = lfs::ErrorDomain::Python,
                 .operation_id = lfs::OperationId::generate(),
                 .site = LFS_SOURCE_SITE_CURRENT(),
@@ -71,6 +71,11 @@ namespace lfs::python {
                     }
                 },
                 cancelled));
+        }
+
+        template <typename F>
+        auto point_cloud_access(core::Scene* scene, F&& access) {
+            return scene_access(scene, "python.point_cloud.access", std::forward<F>(access));
         }
 
         void register_scene_node_properties() {
@@ -278,7 +283,6 @@ namespace lfs::python {
             auto& live = node();
             if (live.type != core::NodeType::POINTCLOUD || !live.point_cloud)
                 return std::nullopt;
-            live.point_cloud->render_cache_revision = 0;
             return PyPointCloud(&live, scene_);
         });
     }
@@ -308,9 +312,21 @@ namespace lfs::python {
         });
     }
 
+    namespace {
+        void bump_point_cloud_revision(core::PointCloud& pc, const bool replaced_all_buffers) {
+            if (pc.render_cache_revision != 0) {
+                ++pc.render_cache_revision;
+            } else if (replaced_all_buffers) {
+                pc.render_cache_revision = 1;
+            }
+        }
+    } // namespace
+
     PyTensor PyPointCloud::means() const {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
+            // Handing out a mutable view allows in-place Python edits without a setter.
+            pc->render_cache_revision = 0;
             return PyTensor(pc->means, false);
         });
     }
@@ -318,6 +334,7 @@ namespace lfs::python {
     PyTensor PyPointCloud::colors() const {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
+            pc->render_cache_revision = 0;
             return PyTensor(pc->colors, false);
         });
     }
@@ -400,14 +417,14 @@ namespace lfs::python {
     void PyPointCloud::normalize_colors() {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
-            return pc->normalize_colors();
+            pc->normalize_colors();
+            bump_point_cloud_revision(*pc, false);
         });
     }
 
     int64_t PyPointCloud::filter(const PyTensor& keep_mask) {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
-            pc->render_cache_revision = 0;
             const auto& mask = keep_mask.tensor();
             assert(mask.dtype() == core::DataType::Bool && "Mask must be boolean");
             assert(mask.shape().rank() == 1 && "Mask must be 1D");
@@ -426,6 +443,7 @@ namespace lfs::python {
             pc->opacity = pc->opacity.is_valid() ? pc->opacity[mask_dev] : pc->opacity;
             pc->scaling = pc->scaling.is_valid() ? pc->scaling[mask_dev] : pc->scaling;
             pc->rotation = pc->rotation.is_valid() ? pc->rotation[mask_dev] : pc->rotation;
+            bump_point_cloud_revision(*pc, true);
 
             if (scene_) {
                 scene_->setPointCloudModified(true);
@@ -438,7 +456,6 @@ namespace lfs::python {
     int64_t PyPointCloud::filter_indices(const PyTensor& indices) {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
-            pc->render_cache_revision = 0;
             const auto& idx = indices.tensor();
             assert(idx.shape().rank() == 1 && "Indices must be 1D");
 
@@ -454,6 +471,7 @@ namespace lfs::python {
             pc->opacity = pc->opacity.is_valid() ? pc->opacity[idx_dev] : pc->opacity;
             pc->scaling = pc->scaling.is_valid() ? pc->scaling[idx_dev] : pc->scaling;
             pc->rotation = pc->rotation.is_valid() ? pc->rotation[idx_dev] : pc->rotation;
+            bump_point_cloud_revision(*pc, true);
 
             if (scene_) {
                 scene_->setPointCloudModified(true);
@@ -466,7 +484,6 @@ namespace lfs::python {
     void PyPointCloud::set_data(const PyTensor& points, const PyTensor& colors) {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
-            pc->render_cache_revision = 0;
             auto* const node = scene_ ? &resolve_node() : nullptr;
             const auto& pts = points.tensor();
             const auto& cols = colors.tensor();
@@ -476,6 +493,7 @@ namespace lfs::python {
 
             pc->means = pts.to(core::Device::CUDA);
             pc->colors = cols.to(core::Device::CUDA);
+            bump_point_cloud_revision(*pc, true);
 
             const int64_t n = pc->size();
             if (node) {
@@ -496,11 +514,11 @@ namespace lfs::python {
     void PyPointCloud::set_colors(const PyTensor& colors) {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
-            pc->render_cache_revision = 0;
             const auto& cols = colors.tensor();
             assert(cols.shape().rank() == 2 && cols.shape()[1] == 3);
             assert(cols.shape()[0] == pc->size());
             pc->colors = cols.to(pc->means.device());
+            bump_point_cloud_revision(*pc, false);
             if (scene_) {
                 scene_->setPointCloudModified(true);
                 scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
@@ -511,12 +529,12 @@ namespace lfs::python {
     void PyPointCloud::set_means(const PyTensor& points) {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
-            pc->render_cache_revision = 0;
             auto* const node = scene_ ? &resolve_node() : nullptr;
             const auto& pts = points.tensor();
             assert(pts.shape().rank() == 2 && pts.shape()[1] == 3);
             assert(pts.shape()[0] == pc->size());
             pc->means = pts.to(pc->colors.device());
+            bump_point_cloud_revision(*pc, false);
             if (node && pc->size() > 0) {
                 auto centroid = pc->means.mean(0).cpu();
                 auto acc = centroid.accessor<float, 1>();
@@ -588,6 +606,20 @@ namespace lfs::python {
             throw std::runtime_error("Scene reference is no longer valid");
         }
         return scene_->renderGeneration();
+    }
+
+    uint64_t PyScene::camera_list_generation() const {
+        if (!is_valid()) {
+            throw std::runtime_error("Scene reference is no longer valid");
+        }
+        return scene_->cameraListGeneration();
+    }
+
+    uint64_t PyScene::camera_training_generation() const {
+        if (!is_valid()) {
+            throw std::runtime_error("Scene reference is no longer valid");
+        }
+        return scene_->cameraTrainingGeneration();
     }
 
     int32_t PyScene::add_group(const std::string& name, int32_t parent) {
@@ -744,6 +776,7 @@ namespace lfs::python {
             throw nb::value_error("colors must have dtype uint8 or float32");
 
         auto pc = std::make_shared<core::PointCloud>(pts.to(core::Device::CUDA), cols.to(core::Device::CUDA));
+        pc->render_cache_revision = 1;
         const int32_t node_id = scene_->addPointCloud(name, std::move(pc), parent);
         if (node_id == core::NULL_NODE) {
             return core::NULL_NODE;
@@ -769,11 +802,6 @@ namespace lfs::python {
                               std::optional<PyTensor> colors,
                               std::optional<PyTensor> normals,
                               const int32_t parent) {
-        std::optional<vis::op::SceneGraphStateSnapshot> history_before;
-        if (auto* const scene_manager = get_scene_manager()) {
-            history_before = vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {name});
-        }
-
         const auto& verts = vertices.tensor();
         const auto& idx = indices.tensor();
         assert(verts.shape().rank() == 2 && verts.shape()[1] == 3);
@@ -798,23 +826,30 @@ namespace lfs::python {
             mesh->compute_normals();
         }
 
-        const int32_t node_id = scene_->addMesh(name, std::move(mesh), parent);
-        if (node_id == core::NULL_NODE) {
-            return core::NULL_NODE;
-        }
+        return scene_access(scene_, "python.scene.add_mesh", [&] {
+            std::optional<vis::op::SceneGraphStateSnapshot> history_before;
+            if (auto* const scene_manager = get_scene_manager()) {
+                history_before = vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {name});
+            }
 
-        if (auto* const scene_manager = get_scene_manager()) {
-            ensure_scene_manager_content_type(*scene_manager, vis::SceneManager::ContentType::SplatFiles);
-            const auto* const added = scene_->getNodeById(node_id);
-            const std::string added_name = added ? added->name : name;
-            vis::op::undoHistory().push(std::make_unique<vis::op::SceneGraphPatchEntry>(
-                *scene_manager,
-                "Add Mesh",
-                std::move(*history_before),
-                vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {added_name})));
-        }
+            const int32_t node_id = scene_->addMesh(name, std::move(mesh), parent);
+            if (node_id == core::NULL_NODE) {
+                return core::NULL_NODE;
+            }
 
-        return node_id;
+            if (auto* const scene_manager = get_scene_manager()) {
+                ensure_scene_manager_content_type(*scene_manager, vis::SceneManager::ContentType::SplatFiles);
+                const auto* const added = scene_->getNodeById(node_id);
+                const std::string added_name = added ? added->name : name;
+                vis::op::undoHistory().push(std::make_unique<vis::op::SceneGraphPatchEntry>(
+                    *scene_manager,
+                    "Add Mesh",
+                    std::move(*history_before),
+                    vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {added_name})));
+            }
+
+            return node_id;
+        });
     }
 
     int32_t PyScene::add_camera_group(const std::string& name, const int32_t parent, const size_t camera_count) {
@@ -933,11 +968,18 @@ namespace lfs::python {
 
     void PyScene::remove_node(const std::string& name, bool keep_children) {
         if (auto* const scene_manager = get_scene_manager()) {
-            if (auto result = scene_manager->removePLYWithResult(name, keep_children); !result) {
+            // Removal can retire buffers referenced by a frame being recorded.
+            // Keep lookup, history and resource release together on the viewer.
+            const auto result = scene_access(scene_, "python.scene.remove_node", [scene_manager, name, keep_children] {
+                return scene_manager->removePLYWithResult(name, keep_children);
+            });
+            if (!result) {
                 throw std::runtime_error(result.error());
             }
             return;
         }
+        if (const auto error = scene_->cameraRemovalError(scene_->getNodeIdByName(name)))
+            throw std::runtime_error(std::string(*error));
         scene_->removeNode(name, keep_children);
     }
 
@@ -1722,6 +1764,7 @@ namespace lfs::python {
                 result["target_uuid"] = collider ? target->uuid.to_string() : "";
                 result["target_name"] = collider ? target->name : "";
                 result["source_name"] = source ? target->name : "";
+                result["temporal_blocked"] = source && target->model && target->model->temporal_time_range.has_value();
                 result["resolved_voxel_size"] = tasks.collisionResolvedSize();
                 result["generation_settings"] = nb::make_tuple(settings.voxel_size, settings.opacity,
                                                                settings.auto_resolution, settings.cleanup, settings.max_gaussian_area);
@@ -2011,6 +2054,10 @@ namespace lfs::python {
                          "Generation counter when scene was acquired")
             .def_prop_ro("render_generation", &PyScene::render_generation,
                          "Scene content revision, excluding Gaussian selection changes")
+            .def_prop_ro("camera_list_generation", &PyScene::camera_list_generation,
+                         "Camera node list revision")
+            .def_prop_ro("camera_training_generation", &PyScene::camera_training_generation,
+                         "Camera training selection revision")
             // Node CRUD
             .def("add_group", &PyScene::add_group,
                  nb::arg("name"), nb::arg("parent") = core::NULL_NODE,

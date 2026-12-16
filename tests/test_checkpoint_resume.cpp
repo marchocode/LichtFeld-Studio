@@ -61,9 +61,12 @@
 #include "training/components/background_sh.hpp"
 #include "training/components/calibration_correction.hpp"
 #include "training/components/popspa_controller.hpp"
+#include "training/components/temporal_motion_state.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/rasterization/fastgs/rasterization/include/rasterization_api.h"
+#include "training/strategies/improved_gs_plus.hpp"
 #include "training/strategies/mcmc.hpp"
+#include "training/strategies/mrnf.hpp"
 #include "training/strategies/strategy_factory.hpp"
 #include "training/strategies/strategy_utils.hpp"
 #include "training/trainer.hpp"
@@ -99,6 +102,52 @@ namespace lfs::training {
                                  const bool refine_undone = false) {
             return Trainer::classify_step_oom(
                 error, Trainer::MutationStamp{.iteration = 7, .epoch = 3, .phase = phase, .persistent_commit = committed, .refine_undone = refine_undone});
+        }
+
+        static void check_temporal_view_retry(Trainer& trainer, core::Camera* first, core::Camera* second, bool inject) {
+            Trainer::CameraBatch batch;
+            batch.size = 2;
+            // Break image symmetry so the first Adam update has a defined direction on both axes.
+            std::vector<float> pixels(3 * 32 * 32);
+            for (size_t i = 0; i < pixels.size(); ++i)
+                pixels[i] = static_cast<float>(i % 32 + 2 * (i / 32 % 32)) / 93.f;
+            const auto image = core::Tensor::from_vector(pixels, {3, 32, 32}, core::Device::CUDA);
+            auto first_view = trainer.train_step(1, first, image, batch, {});
+            ASSERT_TRUE(first_view) << lfs::format_for_developer(first_view.error());
+            ASSERT_EQ(*first_view, Trainer::StepDisposition::AccumulatedView);
+            const auto first_contribution = batch.loss.item<float>();
+            ASSERT_GT(first_contribution, 0.f);
+            ++batch.completed;
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+            auto& arena = core::GlobalArenaManager::instance();
+            bool recovered = false;
+            if (inject) {
+                core::RasterizerMemoryArena::Config small;
+                small.enable_vmm = false;
+                small.max_physical = 1024;
+                small.virtual_size = 1024;
+                arena.reconfigure_for_testing(small);
+                trainer.recovery_sync_for_testing_ = [&] {
+                    const auto status = cudaDeviceSynchronize();
+                    // Release the injected cap after recovery has drained the failed forward.
+                    if (!recovered && status == cudaSuccess) {
+                        recovered = true;
+                        arena.reset();
+                    }
+                    return status;
+                };
+            }
+            auto second_view = trainer.train_step(1, second, image, batch, {});
+            trainer.recovery_sync_for_testing_ = {};
+            const auto drained = cudaDeviceSynchronize();
+            arena.reset();
+            EXPECT_EQ(drained, cudaSuccess);
+            ASSERT_TRUE(second_view) << lfs::format_for_developer(second_view.error());
+            EXPECT_EQ(recovered, inject);
+            EXPECT_TRUE(batch.committed);
+            // Both cameras have the same pose, image and weight in this fixture.
+            EXPECT_NEAR(batch.loss.item<float>(), 2 * first_contribution, 1.e-5f);
         }
 
         static lfs::Status recover_with_sync_status(
@@ -564,6 +613,296 @@ namespace {
         EXPECT_EQ(target_strategy.get_model().size(), 3);
 
         std::filesystem::remove_all(temp_dir, ec);
+    }
+
+    class TemporalStrategyCheckpointTest : public ::testing::TestWithParam<std::string> {};
+
+    INSTANTIATE_TEST_SUITE_P(FastGS, TemporalStrategyCheckpointTest,
+                             ::testing::Values("mrnf", "mcmc", "igs+"));
+
+    TEST_P(TemporalStrategyCheckpointTest, RestoresMotionAndOptimizerMoments) {
+        const auto temp_dir = std::filesystem::temp_directory_path() / ("lfs_checkpoint_temporal_motion_" + GetParam());
+        std::error_code ec;
+        std::filesystem::remove_all(temp_dir, ec);
+        std::filesystem::create_directories(temp_dir / "checkpoints");
+
+        lfs::core::param::TrainingParameters params;
+        params.optimization = lfs::core::param::OptimizationParameters::defaults_for_strategy(GetParam());
+        params.temporal_training = true;
+        params.apply_temporal_defaults();
+        params.dataset.output_path = temp_dir;
+        params.optimization.iterations = 20;
+        params.optimization.sh_degree = 0;
+        params.optimization.max_cap = 16;
+        auto source_model = make_checkpoint_test_splat(3, lfs::core::Device::CUDA);
+        auto source = lfs::training::StrategyFactory::instance().create(GetParam(), *source_model);
+        ASSERT_TRUE(source) << source.error();
+        if (GetParam() != "mrnf") // Keep coverage of the cold MRNF checkpoint.
+            (*source)->initialize(params.optimization);
+        auto& source_motion = dynamic_cast<lfs::training::ITemporalTrainingStrategy&>(**source);
+        std::array<lfs::training::TemporalMotion, 3> rows{};
+        rows[1].center_seconds = 1.5;
+        source_motion.initialize_temporal_motion(rows);
+
+        // The scratch gradient is not persisted. Use distinct nonzero values in
+        // both Adam moments, including bits that would be lost through float32.
+        size_t index = 0;
+        source_motion.temporal_motion()->for_each_row_tensor([&](lfs::core::Tensor& tensor) {
+            if (index >= 2) {
+                auto moment = rows;
+                moment[0].anchor.x = 1.0 + std::ldexp(1.0, -40) * index;
+                lfs::training::TemporalMotionState values(moment);
+                tensor.copy_from(values.sample(0).motion);
+            }
+            ++index;
+        });
+        const auto values_of = [](lfs::training::TemporalMotionState& state) {
+            std::vector<lfs::core::TemporalSplatRow> result;
+            state.for_each_row_tensor([&](lfs::core::Tensor& tensor) {
+                const auto host = tensor.cpu();
+                for (size_t i = 0; i < host.size(0); ++i)
+                    result.push_back(lfs::training::encode_temporal_motion_row(host.ptr<int32_t>(), i));
+            });
+            return result;
+        };
+        if (GetParam() == "igs+") {
+            const auto prune = lfs::core::Tensor::from_vector(std::vector<int>{0, 0, 1}, {3}, lfs::core::Device::CUDA);
+            (*source)->remove_gaussians(prune.to(lfs::core::DataType::Bool));
+        }
+        const auto expected = values_of(*source_motion.temporal_motion());
+        ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
+                        temp_dir, 4, **source, params, nullptr, nullptr, nullptr)
+                        .has_value());
+        std::ostringstream indexed(std::ios::binary);
+        const lfs::core::TemporalSplatTimeRange interval{.first_seconds = .25, .last_seconds = 2.5};
+        const auto written = lfs::training::serialize_checkpoint(indexed, 4, **source, params,
+                                                                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, interval);
+        ASSERT_TRUE(written);
+        const auto extract = [&](const std::string& bytes) {
+            std::istringstream in(bytes, std::ios::binary);
+            std::vector<lfs::core::TemporalSplatRow> playback;
+            std::optional<lfs::core::TemporalSplatTimeRange> range;
+            auto model = lfs::core::load_checkpoint_splat_data(in, bytes.size(), {},
+                                                               lfs::core::CheckpointModelUse::StaticAsset, &playback, &range);
+            if (model) {
+                EXPECT_EQ(playback.size(), model->size());
+                EXPECT_TRUE(std::ranges::equal(playback, std::span(expected).first(model->size())));
+                EXPECT_TRUE(range && range->first_seconds == interval.first_seconds && range->last_seconds == interval.last_seconds);
+            }
+            return model.has_value();
+        };
+        auto indexed_wire = indexed.str();
+        EXPECT_TRUE(extract(indexed_wire));
+        {
+            using namespace lfs::io::project;
+            using namespace lfs::test::licht;
+            auto document = require_result_ptr(ProjectDocument::create(fixed_uuid(15), 100));
+            const auto node_id = fixed_uuid(16);
+            const auto checkpoint_id = fixed_uuid(17);
+            require_status(document->edit_scene_graph().upsert_node({.uuid = node_id, .type = "splat", .name = "Training", .payload = PayloadBinding{.fourcc = "CKPT", .instance_uuid = checkpoint_id, .source_kind = "training"}}));
+            require_status(document->edit_scene_graph().set_training_model_uuid(node_id));
+            const auto bytes = std::as_bytes(std::span(indexed_wire));
+            require_status(document->set_checkpoint(checkpoint_id, require_result(LazyChunkValue::from_owned(
+                                                                       std::vector<std::byte>(bytes.begin(), bytes.end()), checkpoint_id))));
+            lfs::core::Scene display;
+            auto hydrated = document->hydrate(display, {}, {}, lfs::core::CheckpointModelUse::RestoreTraining);
+            ASSERT_TRUE(hydrated) << lfs::format_for_developer(hydrated.error());
+            const auto* canonical = display.getTrainingModel();
+            ASSERT_NE(canonical, nullptr);
+            ASSERT_TRUE(canonical->temporal_time_range);
+            EXPECT_DOUBLE_EQ(canonical->temporal_time_range->first_seconds, interval.first_seconds);
+            EXPECT_DOUBLE_EQ(canonical->temporal_time_range->last_seconds, interval.last_seconds);
+            EXPECT_FALSE(canonical->temporal_rows);
+            EXPECT_TRUE(display.hasVisibleTemporalSplats());
+            const auto output = temp_dir / "display.ply";
+            EXPECT_FALSE(lfs::io::save_ply(*canonical, {.output_path = output}));
+            EXPECT_FALSE(std::filesystem::exists(output));
+        }
+        const auto offset = indexed_wire.find("\"motion_offset\":", written->header.params_json_offset);
+        ASSERT_NE(offset, std::string::npos);
+        auto& digit = indexed_wire[offset + std::string_view("\"motion_offset\":").size()];
+        digit = digit == '1' ? '2' : '1';
+        EXPECT_FALSE(extract(indexed_wire));
+        const auto checkpoint = lfs::test::checkpoint_fixture_path(temp_dir);
+        const auto saved_params = lfs::core::load_checkpoint_params(checkpoint);
+        ASSERT_TRUE(saved_params.has_value());
+        EXPECT_TRUE(saved_params->temporal_training);
+        const auto static_model = lfs::core::load_checkpoint_splat_data(checkpoint);
+        ASSERT_FALSE(static_model.has_value());
+        EXPECT_NE(static_model.error().find("motion"), std::string::npos);
+        EXPECT_TRUE(lfs::core::load_checkpoint_splat_data(
+            checkpoint, {}, lfs::core::CheckpointModelUse::RestoreTraining));
+
+        auto target_model = make_checkpoint_test_splat(1, lfs::core::Device::CUDA);
+        auto target = lfs::training::StrategyFactory::instance().create(GetParam(), *target_model);
+        ASSERT_TRUE(target) << target.error();
+        if (GetParam() != "mrnf") // Keep coverage of the cold MRNF checkpoint.
+            (*target)->initialize(params.optimization);
+        auto& target_motion = dynamic_cast<lfs::training::ITemporalTrainingStrategy&>(**target);
+        const auto loaded = lfs::training::load_checkpoint(
+            checkpoint, **target, params, nullptr, nullptr, nullptr);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error();
+        EXPECT_EQ(*loaded, 4);
+        if (GetParam() == "igs+")
+            EXPECT_EQ(dynamic_cast<lfs::training::ImprovedGSPlus&>(**target).free_count(), 1u);
+        ASSERT_NE(target_motion.temporal_motion(), nullptr);
+        EXPECT_EQ(values_of(*target_motion.temporal_motion()), expected);
+        std::ostringstream stream(std::ios::binary);
+        source_motion.temporal_motion()->serialize(stream);
+        const auto wire = stream.str();
+        ASSERT_EQ(wire.size(), 3 * rows.size() * sizeof(lfs::core::TemporalSplatRow));
+        for (const auto invalid : {2.0, std::numeric_limits<double>::quiet_NaN()}) {
+            auto corrupted = wire;
+            std::memcpy(corrupted.data() + (invalid == 2.0 ? 2 : 0) * sizeof(double), &invalid, sizeof(double));
+            std::istringstream input(corrupted, std::ios::binary);
+            EXPECT_THROW((void)lfs::training::TemporalMotionState::deserialize(
+                             input, rows.size(), lfs::core::CHECKPOINT_VERSION_PORTABLE_TEMPORAL_ROWS),
+                         std::runtime_error);
+        }
+        std::istringstream truncated(wire.substr(0, wire.size() - 1), std::ios::binary);
+        EXPECT_THROW((void)lfs::training::TemporalMotionState::deserialize(
+                         truncated, rows.size(), lfs::core::CHECKPOINT_VERSION_PORTABLE_TEMPORAL_ROWS),
+                     std::runtime_error);
+        std::ostringstream legacy(std::ios::binary);
+        size_t tensor_index = 0;
+        source_motion.temporal_motion()->for_each_row_tensor([&](lfs::core::Tensor& tensor) {
+            if (tensor_index++ != 1) // v5 wrote the three native tensors, excluding the gradient.
+                legacy << tensor;
+        });
+        std::ostringstream wrong_envelope(std::ios::binary);
+        wrong_envelope << lfs::core::Tensor::zeros({rows.size(), 59}, lfs::core::Device::CPU, lfs::core::DataType::Int32);
+        std::istringstream invalid_legacy(wrong_envelope.str(), std::ios::binary);
+        EXPECT_THROW((void)lfs::training::TemporalMotionState::deserialize(invalid_legacy, rows.size(),
+                                                                           lfs::core::CHECKPOINT_VERSION_HAS_TEMPORAL_MOTION),
+                     std::runtime_error);
+        std::istringstream old_checkpoint(legacy.str(), std::ios::binary);
+        const auto restored = lfs::training::TemporalMotionState::deserialize(
+            old_checkpoint, rows.size(), lfs::core::CHECKPOINT_VERSION_HAS_TEMPORAL_MOTION);
+        EXPECT_EQ(values_of(*restored), expected);
+        rows[0].base.angular.x = std::numeric_limits<double>::quiet_NaN();
+        source_motion.initialize_temporal_motion(rows);
+        const auto invalid_write = lfs::test::write_checkpoint_fixture(
+            temp_dir / "invalid", 5, **source, params, nullptr, nullptr, nullptr);
+        ASSERT_FALSE(invalid_write);
+        EXPECT_NE(invalid_write.error().find("Invalid temporal checkpoint row"), std::string::npos);
+        std::filesystem::remove_all(temp_dir, ec);
+    }
+
+    TEST(TrainerRetrySemantics, TemporalGroupKeepsFirstViewThroughSecondViewForwardOom) {
+        using namespace lfs;
+        const test::licht::TemporaryDirectory directory("lfs-temporal-forward-retry");
+        const auto path = directory.path / "camera.png";
+        test::licht::write_file_bytes(path, test::licht::one_pixel_png());
+        std::vector<double> reference;
+        for (const bool inject : {false, true}) {
+            core::Scene scene;
+            const auto group = scene.addGroup("Cameras");
+            std::vector<std::shared_ptr<core::Camera>> cameras;
+            for (int i = 0; i < 3; ++i) {
+                auto camera = std::make_shared<core::Camera>(
+                    core::Tensor::eye(3, core::Device::CPU),
+                    core::Tensor::from_vector(std::vector<float>{0.07f, 0.11f, 3}, {3}, core::Device::CPU),
+                    16.f, 16.f, 16.f, 16.f, core::Tensor{}, core::Tensor{}, core::CameraModelType::PINHOLE,
+                    std::to_string(i), path, std::filesystem::path{}, 32, 32, i);
+                camera->set_capture_seconds(i / 2);
+                scene.addCamera(std::to_string(i), group, camera);
+                cameras.push_back(std::move(camera));
+            }
+            scene.setTrainingModelNode(scene.addSplat("Model", make_checkpoint_test_splat(3, core::Device::CUDA)));
+            core::param::TrainingParameters params;
+            params.temporal_training = true;
+            params.apply_temporal_defaults();
+            params.optimization.strategy = "mrnf";
+            params.optimization.iterations = 2;
+            params.optimization.sh_degree = 0;
+            params.optimization.max_cap = 3;
+            params.dataset.output_path = directory.path;
+            training::Trainer trainer(scene);
+            auto initialized = trainer.initialize(params, cameras, training::Trainer::TemporalInitialization{std::vector<training::TemporalMotion>(3)});
+            ASSERT_TRUE(initialized) << initialized.error();
+            training::TrainerRetryTestAccess::check_temporal_view_retry(trainer, cameras[0].get(), cameras[1].get(), inject);
+            auto& strategy = dynamic_cast<training::MRNF&>(trainer.get_strategy_mutable());
+            auto& model = strategy.get_model();
+            std::vector<double> values;
+            const auto append_floats = [&](const core::Tensor& tensor) {
+                if (tensor.is_valid() && tensor.numel() && tensor.dtype() == core::DataType::Float32) {
+                    const auto host = tensor.cpu().contiguous();
+                    const auto* f = host.ptr<float>();
+                    values.insert(values.end(), f, f + host.numel());
+                }
+            };
+            for (const auto* t : {&model.means_raw(), &model.sh0(), &model.rotation_raw(), &model.scaling_raw(),
+                                  &model.opacity_raw(), &model._densification_info})
+                append_floats(*t);
+            strategy.for_each_gaussian_row(append_floats);
+            strategy.temporal_motion()->for_each_row_tensor([&](core::Tensor& tensor) {
+                const auto host = tensor.cpu();
+                for (size_t i = 0; i < host.size(0); ++i) {
+                    const auto row = training::encode_temporal_motion_row(host.ptr<int32_t>(), i);
+                    values.insert(values.end(), row.begin(), row.end());
+                }
+            });
+            if (!inject) {
+                reference = std::move(values);
+            } else {
+                ASSERT_EQ(values.size(), reference.size());
+                for (size_t i = 0; i < values.size(); ++i)
+                    EXPECT_NEAR(values[i], reference[i],
+                                std::max(1.e-8, 8. * std::numeric_limits<float>::epsilon() * std::abs(reference[i])))
+                        << "state entry " << i;
+            }
+        }
+    }
+
+    TEST(CheckpointVersionTest, StaticCheckpointCannotReplaceTemporalTrainerState) {
+        using namespace lfs;
+        const test::licht::TemporaryDirectory directory("lfs-static-to-temporal-checkpoint");
+        std::filesystem::create_directories(directory.path / "checkpoints");
+        core::param::TrainingParameters params;
+        params.dataset.output_path = directory.path;
+        params.optimization.strategy = "mrnf";
+        params.optimization.iterations = 20;
+        params.optimization.sh_degree = 0;
+        params.optimization.max_cap = 16;
+        auto model = make_checkpoint_test_splat(3);
+        training::MRNF source(*model);
+        ASSERT_TRUE(test::write_checkpoint_fixture(directory.path, 4, source, params, nullptr, nullptr, nullptr));
+        const auto checkpoint = test::checkpoint_fixture_path(directory.path);
+        std::array<training::TemporalMotion, 3> motion{};
+        source.initialize_temporal_motion(motion);
+        const auto direct_load = training::load_checkpoint(checkpoint, source, params, nullptr, nullptr, nullptr);
+        ASSERT_FALSE(direct_load);
+        EXPECT_NE(direct_load.error().find("A static checkpoint cannot resume temporal training"), std::string::npos);
+        ASSERT_NE(source.temporal_motion(), nullptr);
+
+        const auto image = directory.path / "camera.png";
+        test::licht::write_file_bytes(image, test::licht::one_pixel_png());
+        core::Scene scene;
+        const auto group = scene.addGroup("Cameras");
+        std::vector<std::shared_ptr<core::Camera>> cameras;
+        for (int frame = 0; frame < 2; ++frame) {
+            auto camera = std::make_shared<core::Camera>(
+                core::Tensor::eye(3, core::Device::CPU), core::Tensor::zeros({3}, core::Device::CPU),
+                1.f, 1.f, 0.5f, 0.5f, core::Tensor{}, core::Tensor{}, core::CameraModelType::PINHOLE,
+                "camera.png", image, std::filesystem::path{}, 1, 1, frame);
+            camera->set_capture_seconds(frame);
+            scene.addCamera("camera.png", group, camera);
+            cameras.push_back(std::move(camera));
+        }
+        scene.setTrainingModelNode(scene.addSplat("Model", make_checkpoint_test_splat(3)));
+        params.temporal_training = true;
+        params.apply_temporal_defaults();
+        training::Trainer trainer(scene);
+        const auto initialized = trainer.initialize(params, std::move(cameras),
+                                                    training::Trainer::TemporalInitialization{motion});
+        ASSERT_TRUE(initialized) << initialized.error();
+
+        const auto rejected = trainer.load_checkpoint(checkpoint);
+        ASSERT_FALSE(rejected);
+        EXPECT_NE(rejected.error().find("A static checkpoint cannot resume temporal training"), std::string::npos);
+        EXPECT_EQ(trainer.get_current_iteration(), 0);
+        const auto& temporal = dynamic_cast<const training::ITemporalTrainingStrategy&>(trainer.get_strategy_mutable());
+        EXPECT_NE(temporal.temporal_motion(), nullptr);
     }
 
     TEST(CheckpointVersionTest, VersionOneRejectsSparsityFlag) {
@@ -2679,7 +3018,7 @@ namespace {
             params.dataset.max_width = 64;
             params.dataset.output_path = output;
             params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
-            params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
+            params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skysphere;
             params.optimization.iterations = 2;
             params.optimization.sh_degree = 0;
             params.optimization.headless = true;
@@ -2704,7 +3043,7 @@ namespace {
             int count = 0;
             if (nodes) {
                 for (const auto& rec : *nodes) {
-                    if (rec.type == "splat" && rec.name == "Background") {
+                    if (rec.type == "splat" && rec.name == lfs::core::kSkysphereNodeName) {
                         ++count;
                         EXPECT_TRUE(rec.payload.has_value() && rec.payload->fourcc == "SPLT");
                         EXPECT_NE(doc.find_splat(rec.uuid), nullptr);
@@ -2714,7 +3053,8 @@ namespace {
             return count;
         };
 
-        // 1. Fresh headless skybox run embeds a separate Background SPLT node and leaves VIEW at SolidColor (0).
+        // 1. Fresh headless skysphere run embeds a separate Skysphere SPLT node and marks VIEW
+        //    explicit SolidColor (0) so older builds open it without duplicating a Background node.
         ASSERT_NO_FATAL_FAILURE(run_headless_skybox());
         ASSERT_TRUE(std::filesystem::is_regular_file(project_path));
         {
@@ -2722,6 +3062,7 @@ namespace {
             ASSERT_TRUE(doc) << lfs::format_for_developer(doc.error());
             const auto env_mode = doc->view().dom().get<int>("render_settings.environment_mode");
             EXPECT_TRUE(!env_mode || *env_mode == 0);
+            EXPECT_EQ(doc->view().dom().get<bool>("render_settings.environment_mode_explicit"), true);
             EXPECT_EQ(count_background_nodes(*doc), 1);
 
             const auto ids = doc->checkpoint_uuids();
@@ -2769,7 +3110,7 @@ namespace {
         params.dataset.max_width = 64;
         params.dataset.output_path = output;
         params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
-        params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
+        params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skysphere;
         params.optimization.iterations = 2;
         params.optimization.sh_degree = 0;
         params.optimization.headless = true;
@@ -2800,7 +3141,9 @@ namespace {
         ASSERT_NE(transient_shell, nullptr);
         const auto transient_id = scene.addSplat("TransientPreview", std::move(transient_shell));
         ASSERT_NE(transient_id, lfs::core::NULL_NODE);
-        scene.getMutableNode("TransientPreview")->transient = true;
+        auto* transient_node = scene.getNodeById(transient_id);
+        ASSERT_NE(transient_node, nullptr);
+        transient_node->transient = true;
 
         auto make_gui_context = [&](const std::optional<std::filesystem::path>& source_path,
                                     const lfs::io::project::ProjectChapter& proj_chapter) {
@@ -2876,6 +3219,194 @@ namespace {
             }
             EXPECT_EQ(bg_count, 1);
             EXPECT_EQ(opened->find_splat(bg1_uuid), nullptr);
+        }
+
+        trainer.shutdown();
+        std::error_code ignored;
+        std::filesystem::remove_all(output, ignored);
+    }
+
+    TEST_F(ProjectCheckpointTrainerInstall,
+           SnapshotOmitsSelectedTransientSubtreeAndCapturesMissingInheritedBindings) {
+        const auto dataset = std::filesystem::path(TEST_DATA_DIR) / "bicycle";
+        if (!std::filesystem::is_directory(dataset / TEST_IMAGES))
+            GTEST_SKIP() << "bicycle dataset is required for the real Trainer snapshot contract";
+        const auto output = std::filesystem::temp_directory_path() /
+                            std::format("lfs_snapshot_edge_cases_{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        std::filesystem::create_directories(output);
+        const auto project_path = output / "project.licht";
+        const auto fresh_headless_path = output / "fresh_headless.licht";
+
+        lfs::core::param::TrainingParameters params;
+        params.dataset.data_path = dataset;
+        params.dataset.images = TEST_IMAGES;
+        params.dataset.max_width = 64;
+        params.dataset.output_path = output;
+        params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+        params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skysphere;
+        params.optimization.iterations = 2;
+        params.optimization.sh_degree = 0;
+        params.optimization.headless = true;
+        params.optimization.max_cap = 1000;
+        params.optimization.start_refine = 0;
+        params.optimization.stop_refine = 0;
+
+        lfs::core::Scene scene;
+        ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+        ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+        lfs::training::Trainer trainer(scene);
+        ASSERT_TRUE(trainer.initialize(params));
+        ASSERT_TRUE(trainer.train());
+
+        const auto snap = trainer.skybox_snapshot();
+        ASSERT_NE(snap, nullptr);
+        ASSERT_TRUE(lfs::core::skybox_snapshot_is_non_black(*snap));
+
+        // Transient group owning a non-transient child splat, with both selected.
+        const auto transient_group_id = scene.addGroup("TransientGroup");
+        ASSERT_NE(transient_group_id, lfs::core::NULL_NODE);
+        auto* transient_group = scene.getNodeById(transient_group_id);
+        ASSERT_NE(transient_group, nullptr);
+        transient_group->transient = true;
+        const auto transient_group_uuid = transient_group->uuid;
+
+        auto child_shell = lfs::core::build_skybox_shell_splat_data(*snap, &trainer.get_strategy().get_model());
+        ASSERT_NE(child_shell, nullptr);
+        const auto transient_child_id = scene.addSplat("TransientChild", std::move(child_shell), transient_group_id);
+        ASSERT_NE(transient_child_id, lfs::core::NULL_NODE);
+        const auto* transient_child = scene.getNodeById(transient_child_id);
+        ASSERT_NE(transient_child, nullptr);
+        ASSERT_FALSE(transient_child->transient);
+        const auto transient_child_uuid = transient_child->uuid;
+
+        auto fresh_doc = lfs::io::project::ProjectDocument::create(lfs::core::generate_uuid_v4(), 1);
+        ASSERT_TRUE(fresh_doc) << lfs::format_for_developer(fresh_doc.error());
+
+        lfs::training::ProjectSnapshotDocumentContext ctx;
+        ctx.project_uuid = fresh_doc->project_uuid();
+        ctx.project = fresh_doc->project();
+        ctx.selected_node_uuids = {transient_group_uuid, transient_child_uuid};
+        ctx.parameters.dataset = params.dataset;
+        ctx.parameters.active_strategy = std::string(lfs::core::param::kStrategyMCMC);
+        ctx.parameters.mcmc_session = params.optimization;
+        ctx.parameters.mcmc_current = params.optimization;
+        ctx.parameters.mrnf_session = lfs::core::param::OptimizationParameters::mrnf_defaults();
+        ctx.parameters.mrnf_current = ctx.parameters.mrnf_session;
+        ctx.parameters.igs_session = lfs::core::param::OptimizationParameters::igs_plus_defaults();
+        ctx.parameters.igs_current = ctx.parameters.igs_session;
+
+        auto saved_gui = trainer.save_project_to(project_path, 2, ctx);
+        ASSERT_TRUE(saved_gui) << saved_gui.error();
+
+        {
+            auto opened = lfs::io::project::ProjectDocument::open(project_path);
+            ASSERT_TRUE(opened) << lfs::format_for_developer(opened.error());
+            const auto nodes = opened->scene_graph().nodes();
+            ASSERT_TRUE(nodes);
+            for (const auto& rec : *nodes) {
+                EXPECT_NE(rec.uuid, transient_group_uuid);
+                EXPECT_NE(rec.uuid, transient_child_uuid);
+            }
+            EXPECT_TRUE(opened->selection().selected_node_uuids().empty());
+            EXPECT_EQ(opened->find_splat(transient_child_uuid), nullptr);
+            const auto decisions = opened->project().embed_decisions();
+            ASSERT_TRUE(decisions);
+            EXPECT_FALSE(std::ranges::any_of(*decisions, [&](const auto& d) {
+                return d.node_uuid == transient_child_uuid;
+            }));
+            const auto provenance = opened->project().embedded_payload_provenance();
+            ASSERT_TRUE(provenance);
+            EXPECT_FALSE(std::ranges::any_of(*provenance, [&](const auto& p) {
+                return p.node_uuid == transient_child_uuid;
+            }));
+        }
+
+        // An inherited SPLT binding targeting a fresh file with no source reader
+        // must still capture the resident payload instead of failing validation.
+        auto extra_shell = lfs::core::build_skybox_shell_splat_data(*snap, &trainer.get_strategy().get_model());
+        ASSERT_NE(extra_shell, nullptr);
+        const auto extra_id = scene.addSplat("InheritedExtra", std::move(extra_shell));
+        ASSERT_NE(extra_id, lfs::core::NULL_NODE);
+        const auto extra_uuid = scene.getNodeById(extra_id)->uuid;
+        const auto bg_id = lfs::core::upsert_skybox_background_node(scene, *snap);
+        ASSERT_NE(bg_id, lfs::core::NULL_NODE);
+        const auto bg_uuid = scene.getNodeById(bg_id)->uuid;
+        trainer.set_project_snapshot_payload_bindings({
+            {extra_uuid, lfs::io::project::PayloadBinding{
+                             .fourcc = "SPLT",
+                             .instance_uuid = extra_uuid,
+                             .reference_uuid = std::nullopt,
+                             .source_kind = "generated",
+                         }},
+        });
+
+        auto saved_fresh = trainer.save_project_to(fresh_headless_path, 2);
+        ASSERT_TRUE(saved_fresh) << saved_fresh.error();
+        {
+            auto opened = lfs::io::project::ProjectDocument::open(fresh_headless_path);
+            ASSERT_TRUE(opened) << lfs::format_for_developer(opened.error());
+            EXPECT_NE(opened->find_splat(extra_uuid), nullptr);
+            EXPECT_NE(opened->find_splat(bg_uuid), nullptr);
+
+            // Rewrite Background's embed decision and provenance with fresh record UUIDs
+            // (matching project_operations.cpp) and verify headless re-save does not duplicate them.
+            const auto rewritten_path = output / "rewritten_bg_meta.licht";
+            auto rebuilt = lfs::io::project::ProjectDocument::open(fresh_headless_path);
+            ASSERT_TRUE(rebuilt);
+            auto& edit_proj = rebuilt->edit_project();
+            ASSERT_TRUE(edit_proj.dom().remove("embed_decisions"));
+            ASSERT_TRUE(edit_proj.dom().remove("embedded_payloads"));
+            ASSERT_TRUE(edit_proj.upsert_embed_decision({
+                .uuid = lfs::core::generate_uuid_v4(),
+                .node_uuid = extra_uuid,
+                .payload_fourcc = "SPLT",
+                .decision = "embedded",
+                .reference_uuid = std::nullopt,
+                .reason = "imported splat",
+            }));
+            ASSERT_TRUE(edit_proj.upsert_embedded_payload_provenance({
+                .uuid = lfs::core::generate_uuid_v4(),
+                .node_uuid = extra_uuid,
+                .fourcc = "SPLT",
+                .import_locator = {.preferred = std::format("generated:{}", extra_uuid.to_string()),
+                                   .base = lfs::io::project::LocatorBase::Absolute,
+                                   .absolute_fallback = std::nullopt},
+                .import_fingerprint = {.kind = lfs::io::project::FingerprintKind::File},
+                .content_xxh3_128 = {},
+            }));
+            ASSERT_TRUE(edit_proj.upsert_embed_decision({
+                .uuid = lfs::core::generate_uuid_v4(),
+                .node_uuid = bg_uuid,
+                .payload_fourcc = "SPLT",
+                .decision = "embedded",
+                .reference_uuid = std::nullopt,
+                .reason = "generated skybox background shell",
+            }));
+            ASSERT_TRUE(edit_proj.upsert_embedded_payload_provenance({
+                .uuid = lfs::core::generate_uuid_v4(),
+                .node_uuid = bg_uuid,
+                .fourcc = "SPLT",
+                .import_locator = {.preferred = std::format("generated:{}", bg_uuid.to_string()),
+                                   .base = lfs::io::project::LocatorBase::Absolute,
+                                   .absolute_fallback = std::nullopt},
+                .import_fingerprint = {.kind = lfs::io::project::FingerprintKind::File},
+                .content_xxh3_128 = {},
+            }));
+            ASSERT_TRUE(rebuilt->set_splat(extra_uuid, *opened->find_splat(extra_uuid)));
+            ASSERT_TRUE(rebuilt->set_splat(bg_uuid, *opened->find_splat(bg_uuid)));
+            auto save_opts = lfs::io::project::ProjectDocumentSaveOptions{};
+            save_opts.commit.kind = lfs::io::project::CommitKind::Explicit;
+            save_opts.commit.commit_uuid = lfs::core::generate_uuid_v4();
+            save_opts.commit.wallclock_unix_ns = 1000;
+            save_opts.file_uuid = lfs::core::generate_uuid_v4();
+            ASSERT_TRUE(rebuilt->save_as(rewritten_path, save_opts));
+
+            auto resaved = trainer.save_project_to(rewritten_path, 2);
+            ASSERT_TRUE(resaved) << resaved.error();
+            auto reopened = lfs::io::project::ProjectDocument::open(rewritten_path);
+            ASSERT_TRUE(reopened) << lfs::format_for_developer(reopened.error());
+            EXPECT_NE(reopened->find_splat(bg_uuid), nullptr);
+            EXPECT_NE(reopened->find_splat(extra_uuid), nullptr);
         }
 
         trainer.shutdown();
@@ -5424,7 +5955,7 @@ namespace {
         std::vector<float> sky_values;
 
         SkyboxCheckpoints() {
-            params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
+            params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skysphere;
             sky_values.resize(3 * 16 * 3);
             for (size_t i = 0; i < sky_values.size(); ++i)
                 sky_values[i] = 0.003f * static_cast<float>(static_cast<int>(i % 41) - 20) + (i >= 96 ? 0.5f : 0.0f);
@@ -5467,14 +5998,14 @@ namespace {
         using lfs::core::param::BackgroundMode;
         SkyboxCheckpoints fixture;
         for (const bool correction : {false, true}) {
-            const auto bytes = fixture.write_with(correction, BackgroundMode::Skybox);
+            const auto bytes = fixture.write_with(correction, BackgroundMode::Skysphere);
             const auto header = checkpoint_header_of(bytes);
             lfs::training::BackgroundSH restored(0);
             lfs::training::CalibrationCorrection warp(5);
             const auto loaded = fixture.load_with(bytes, &warp, &restored);
             ASSERT_TRUE(loaded.iteration.has_value()) << loaded.iteration.error();
             EXPECT_EQ(*loaded.iteration, 1500);
-            EXPECT_EQ(loaded.params.optimization.bg_mode, BackgroundMode::Skybox);
+            EXPECT_EQ(loaded.params.optimization.bg_mode, BackgroundMode::Skysphere);
             EXPECT_EQ(restored.degree(), 3);
             EXPECT_EQ(restored.step_count(), 7);
             EXPECT_EQ(restored.values().to_vector(), fixture.sky_values);
@@ -5507,7 +6038,7 @@ namespace {
     TEST(CheckpointSkyboxTest, DamagedSkyBlockFallsBackToNeutralGrey) {
         using lfs::core::param::BackgroundMode;
         SkyboxCheckpoints fixture;
-        const auto bytes = fixture.write_with(true, BackgroundMode::Skybox);
+        const auto bytes = fixture.write_with(true, BackgroundMode::Skysphere);
         const auto sky_tag_at = bytes.rfind(std::string("BSFL", 4));
         ASSERT_NE(sky_tag_at, std::string::npos);
         auto bad_degree = bytes;
@@ -5525,6 +6056,118 @@ namespace {
             const auto hdr = checkpoint_header_of(damaged);
             std::istringstream snap_in(damaged, std::ios::binary);
             EXPECT_FALSE(lfs::training::load_checkpoint_skybox(snap_in, damaged.size(), hdr).has_value());
+        }
+    }
+
+    TEST(CheckpointSkyboxTest, RoundTripsFullResolutionResidualMapAndSkyPriorMidAndPreWarmup) {
+        using lfs::core::param::BackgroundMode;
+        SkyboxCheckpoints fixture;
+
+        // Build a synthetic outdoor parallax prior so has_sky_prior() is true.
+        std::vector<lfs::training::ParallaxViewInput> views;
+        constexpr int kW = 48, kH = 36, kViews = 16;
+        const double fx = 0.75 * kW, fy = 0.75 * kW, cx = 0.5 * kW, cy = 0.5 * kH;
+        for (int i = 0; i < kViews; ++i) {
+            const double ang = 2.0 * 3.14159265358979323846 * i / kViews;
+            const glm::dvec3 eye(10.0 * std::cos(ang), -1.0, 10.0 * std::sin(ang));
+            const glm::dvec3 target(eye.x - std::cos(ang + 0.35), eye.y + 0.05, eye.z - std::sin(ang + 0.35));
+            const glm::dvec3 fwd = glm::normalize(target - eye);
+            const glm::dvec3 right = glm::normalize(glm::cross(fwd, glm::dvec3(0.0, -1.0, 0.0)));
+            const glm::dvec3 down = glm::cross(fwd, right);
+            lfs::training::ParallaxViewInput v;
+            v.width = kW;
+            v.height = kH;
+            v.fx = fx;
+            v.fy = fy;
+            v.cx = cx;
+            v.cy = cy;
+            v.rotation_w2c = {
+                right.x, right.y, right.z,
+                down.x, down.y, down.z,
+                fwd.x, fwd.y, fwd.z};
+            v.cam_center = {eye.x, eye.y, eye.z};
+            v.rgb_hwc.resize(static_cast<size_t>(kW * kH * 3));
+            for (int y = 0; y < kH; ++y) {
+                for (int x = 0; x < kW; ++x) {
+                    const double cdx = (x + 0.5 - cx) / fx;
+                    const double cdy = (y + 0.5 - cy) / fy;
+                    const glm::dvec3 d = glm::normalize(glm::dvec3(
+                        v.rotation_w2c[0] * cdx + v.rotation_w2c[3] * cdy + v.rotation_w2c[6],
+                        v.rotation_w2c[1] * cdx + v.rotation_w2c[4] * cdy + v.rotation_w2c[7],
+                        v.rotation_w2c[2] * cdx + v.rotation_w2c[5] * cdy + v.rotation_w2c[8]));
+                    const double el = std::clamp(-d.y, 0.0, 1.0);
+                    const double tex = 0.07 * (((x ^ y) & 1) ? 1.0 : -1.0);
+                    const glm::dvec3 rgb =
+                        (-d.y > 0.08) ? glm::dvec3(0.84 - 0.22 * el + 0.04 * d.x, 0.86 - 0.08 * el, 0.90 + 0.06 * el)
+                                      : glm::dvec3(0.20 + tex, 0.24 + tex, 0.18 + tex);
+                    const size_t idx = (static_cast<size_t>(y) * kW + x) * 3u;
+                    v.rgb_hwc[idx + 0] = static_cast<float>(std::clamp(rgb.r, 0.0, 1.0));
+                    v.rgb_hwc[idx + 1] = static_cast<float>(std::clamp(rgb.g, 0.0, 1.0));
+                    v.rgb_hwc[idx + 2] = static_cast<float>(std::clamp(rgb.b, 0.0, 1.0));
+                }
+            }
+            views.push_back(std::move(v));
+        }
+
+        // 1) Pre-warmup checkpoint: step=1 < warmup_start=400 -> residual_strength()==0,
+        //    yet full 1024x256 residual config (~9 MB) + sky prior MUST survive checkpoint round-trip.
+        lfs::training::BackgroundSH pre_sky(3);
+        ASSERT_FALSE(pre_sky.fit_parallax_prior_from_views(views).closed_scene);
+        ASSERT_TRUE(pre_sky.has_sky_prior());
+        pre_sky.enable_residual_map(/*use_prior_gate=*/true, /*width=*/1024, /*height=*/256,
+                                    /*warmup_start_step=*/400, /*warmup_ramp_steps=*/600);
+        pre_sky.zero_grad();
+        pre_sky.step(); // step_=1
+        ASSERT_FLOAT_EQ(pre_sky.residual_strength(), 0.0f);
+
+        const auto pre_bytes = fixture.write_with(false, BackgroundMode::Skysphere, &pre_sky);
+        ASSERT_GT(pre_bytes.size(), 9u * 1024u * 1024u); // Regression guard: exceeds legacy 4096-byte cap!
+        lfs::training::BackgroundSH pre_restored(0);
+        ASSERT_TRUE(fixture.load_with(pre_bytes, nullptr, &pre_restored).iteration.has_value());
+        EXPECT_EQ(pre_restored.step_count(), 1);
+        EXPECT_TRUE(pre_restored.has_residual_map());
+        EXPECT_TRUE(pre_restored.has_sky_prior());
+        EXPECT_FLOAT_EQ(pre_restored.residual_strength(), 0.0f);
+
+        // Fast snapshot before warmup has no active baked residual yet, and still loads cleanly.
+        {
+            const auto hdr = checkpoint_header_of(pre_bytes);
+            std::istringstream snap_in(pre_bytes, std::ios::binary);
+            const auto snap = lfs::training::load_checkpoint_skybox(snap_in, pre_bytes.size(), hdr);
+            ASSERT_TRUE(snap.has_value());
+            EXPECT_FALSE(snap->has_residual());
+        }
+
+        // 2) Mid-ramp checkpoint: warmup_start=2, warmup_ramp=6, step=5 -> strength == 0.5 exactly.
+        //    Must preserve exact 1024x256 residual (~12.6 MB block), mid-ramp strength (no jump to 1.0),
+        //    sky prior, AND fast snapshot with has_residual()==true.
+        lfs::training::BackgroundSH mid_sky(3);
+        ASSERT_FALSE(mid_sky.fit_parallax_prior_from_views(views).closed_scene);
+        mid_sky.enable_residual_map(/*use_prior_gate=*/true, /*width=*/1024, /*height=*/256,
+                                    /*warmup_start_step=*/2, /*warmup_ramp_steps=*/6);
+        for (int s = 0; s < 5; ++s) {
+            mid_sky.zero_grad();
+            mid_sky.step();
+        }
+        ASSERT_NEAR(mid_sky.residual_strength(), 0.5f, 1e-6f);
+
+        const auto mid_bytes = fixture.write_with(false, BackgroundMode::Skysphere, &mid_sky);
+        ASSERT_GT(mid_bytes.size(), 12u * 1024u * 1024u);
+        lfs::training::BackgroundSH mid_restored(0);
+        ASSERT_TRUE(fixture.load_with(mid_bytes, nullptr, &mid_restored).iteration.has_value());
+        EXPECT_EQ(mid_restored.step_count(), 5);
+        EXPECT_TRUE(mid_restored.has_residual_map());
+        EXPECT_TRUE(mid_restored.has_sky_prior());
+        EXPECT_NEAR(mid_restored.residual_strength(), 0.5f, 1e-6f);
+
+        {
+            const auto hdr = checkpoint_header_of(mid_bytes);
+            std::istringstream snap_in(mid_bytes, std::ios::binary);
+            const auto snap = lfs::training::load_checkpoint_skybox(snap_in, mid_bytes.size(), hdr);
+            ASSERT_TRUE(snap.has_value());
+            EXPECT_TRUE(snap->has_residual());
+            EXPECT_EQ(snap->res_width, 1024);
+            EXPECT_EQ(snap->res_height, 256);
         }
     }
 

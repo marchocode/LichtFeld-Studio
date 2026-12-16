@@ -1,0 +1,2686 @@
+# SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Capture controller: unified Source -> Range -> Mask -> SLAM -> Train workflow."""
+
+from __future__ import annotations
+
+from bisect import bisect_left, bisect_right
+from collections.abc import Sequence
+import math
+import os
+import re
+import threading
+import time
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from _lfs_path_io import Path, logical_path
+from typing import Any
+
+import lichtfeld as lf
+
+from ..rml_keys import native_key
+from ..training_confirm import slam_project_blocked
+from . import masks as mk
+from . import preferences as prefs
+from .people import PeopleMaskingMixin
+from .camera_director import (
+    CameraDirector,
+    _rgb255,
+    _smooth,
+    _work_root,
+    dataset_to_view,
+    fmt_bytes,
+    fmt_capture_date,
+    fmt_clock,
+)
+from .handoff import (
+    PATH_NODE,
+    PREVIEW_NODE,
+    SCENE_PUBLISH_INTERVAL_S,
+    SLAM_STEPS,
+    TRAIN_ITERATIONS,
+    SlamHandoffMixin,
+)
+
+STAGES = ("capture.stage_source", "capture.stage_range", "capture.stage_mask", "capture.stage_slam", "capture.stage_dataset_export")
+MONO_FRAME_PREVIEW_MAX_DIM = 640
+_NATURAL_TOKEN_RE = re.compile(r"(\d+)")
+
+
+def _natural_sort_key(path: str) -> list[tuple[int, Any]]:
+    parts: list[tuple[int, Any]] = []
+    for tok in _NATURAL_TOKEN_RE.split(path.lower()):
+        if not tok:
+            continue
+        if tok.isdigit():
+            parts.append((0, int(tok)))
+        else:
+            parts.append((1, tok))
+    return parts
+
+
+class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
+    """Unified Capture state machine driving rail, timeline dock, and HUD."""
+
+    review_preview_dim = 0
+
+    def __init__(self):
+        self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="capture")
+        self._scrub_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capture-scrub")
+        self._posted: list[Any] = []
+        self._preview_analysis = None
+        self._frame_lock = threading.Lock()
+        self._pending_frame: tuple[lf.capture.CaptureSource, int, int] | None = None
+        self._ready_frame: tuple[lf.capture.CaptureSource, int, int, lf.Tensor | None, lf.Tensor | None] | None = None
+        self._frame_worker_busy = False
+        self.camera = CameraDirector()
+        self.rail_handle = None
+        self.timeline_handle = None
+        self.timeline_doc = None
+        self.rail_doc = None
+        self._registered_hooks = False
+        self._last_tick = 0.0
+        self._last_toggle = 0.0
+        self._last_mask_key = 0.0
+        self._pointer_in_timeline = False
+        self._cli_output_path = ""
+        self.reset()
+
+    def ensure_hooks(self) -> None:
+        if self._registered_hooks:
+            return
+        self._registered_hooks = True
+        try:
+            lf.ui.add_tick_callback(self.tick)
+        except Exception:
+            pass
+        try:
+            lf.ui.add_key_handler(self.on_global_key)
+        except Exception:
+            pass
+
+    def shutdown_hooks(self) -> None:
+        if not self._registered_hooks:
+            return
+        self._registered_hooks = False
+        try:
+            lf.ui.remove_tick_callback(self.tick)
+        except Exception:
+            pass
+        try:
+            lf.ui.remove_key_handler(self.on_global_key)
+        except Exception:
+            pass
+
+    def reset(self) -> None:
+        pending_handoff = getattr(self, "handoff_future", None)
+        if pending_handoff is not None:
+            pending_handoff.cancel()
+        export_cancel = getattr(self, "dataset_export_cancel", None)
+        if export_cancel is not None:
+            export_cancel.set()
+        cloud = getattr(self, "_jobs", {}).get("cloud")
+        if cloud is not None:
+            cloud.cancel()
+        analysis, self._preview_analysis = self._preview_analysis, None
+        if analysis is not None:
+            analysis[1].cancel()
+        with self._frame_lock:
+            self._pending_frame = None
+            self._ready_frame = None
+        self.capture_path = ""
+        self.resolved_slam_path = ""
+        self.calibration_path = ""
+        self._pending_calibration_path: str | None = None
+        self.calibration_info: dict = {}
+        self.calibration_error = ""
+        self.dropped_mask_paths: list[str] = []
+        self.video_paths: list[str] = []
+        self.clips: list[dict[str, Any]] = []
+        self._clip_trims: dict[int, tuple[int, int]] = {}
+        self._excluded_clips: set[int] = set()
+        self._manual_exclusions: list[lf.capture.CaptureSpan] | None = None
+        self.stage = 1
+        self.status = {1: "empty", 2: "locked", 3: "locked", 4: "locked", 5: "locked"}
+        self.source = None
+        self.source_kind = ""
+        self.metadata: dict[str, Any] = {}
+        self.lenses: list[dict[str, Any]] = []
+        self.lens_count = 1
+        self.is_fisheye = False
+        self.frame_count = 0
+        self.duration = 0.0
+        self.frame_times: list[float] = []
+        self.odometry: dict[str, Any] | None = None
+        self.sharpness: list[float] = []
+        self.sharpness_progress = (0, 0)
+        self.report: dict[str, Any] = {}
+        self.error = ""
+        self.loading = False
+        self._jobs: dict[str, Any] = {}
+        self.preview_cloud = False
+        self.preview_bounds = None
+        self.preview_point_count = 0
+        self.playhead = 0.0
+        self.frame = 0
+        self.frame_preview_failed = False
+        self._frame_preview_error_dismissed = False
+        self.displayed: tuple[int, lf.Tensor | None, lf.Tensor | None] = (-1, None, None)
+
+        # Canonical CaptureRange
+        self.capture_range = lf.capture.CaptureRange()
+        self.range_in = 0.0
+        self.range_out = 0.0
+        self.excluded: list[tuple[float, float]] = []
+        self.suggestion: tuple[float, float] | None = None
+        self.suggestion_accepted = False
+        self.density = "all"
+
+        # Timeline dock state
+        self.timeline_mode = "range"
+        self.timeline_visible = True
+        self._applied_timeline: bool | None = None
+        self.lanes_rev = 0
+        self.range_rev = 0
+        self._mask_review_frames: list[int] = []
+        self._mask_review_revision = -1
+        self.wells_rev = 0
+        self.paint_rev = [0, 0]
+        self.frame_preview_revision = 0
+
+        # Unified Mask state (Stage 3) — all masks are CPU uint8 lf.Tensors
+        self.mask_show = True
+        self.mask_alpha = 0.55
+        self.mask_presets = self._default_mask_presets(True)
+        self.circles: list[lf.Tensor | None] = [None, None]
+        self.occluders: list[lf.Tensor | None] = [None, None]
+        self.sam_single: dict[tuple[int, int], lf.Tensor] = {}
+        self._reset_people_masking()
+        self.sam = mk.SamBridge(os.path.join(_work_root(), "sam_frames"))
+        self.sam_points: dict[tuple[int, int], list[tuple[float, float, bool]]] = {}
+        self.sam_boxes: dict[tuple[int, int], tuple[float, float, float, float]] = {}
+        self.sam_seeds: dict[int, tuple[int, int]] = {}
+        self.sam_clip_enabled: dict[int, bool] = {}
+        self.mask_range_jobs: dict[tuple[int, int], Any] = {}
+        self.mask_range_status: dict[str, Any] = {}
+        self._active_range_job: tuple[int, int] | None = None
+        self.coverage = [
+            {"rim": 0.0, "paint": 0.0, "sam": 0.0, "masked": 0.0},
+            {"rim": 0.0, "paint": 0.0, "sam": 0.0, "masked": 0.0},
+        ]
+        self.mask_tool = "sam"
+        self.brush_px = 16.0
+        self.paint_scope = "static"
+        self.static_paint: list[lf.Tensor | None] = [None, None]
+        self.clip_paint: dict[int, list[lf.Tensor | None]] = {}
+        self.frame_add: dict[tuple[int, int], lf.Tensor] = {}
+        self.frame_erase: dict[tuple[int, int], lf.Tensor] = {}
+        self.brush_cursor: tuple[int, float, float] | None = None
+        self._stroke = None
+        self._stroke_history = None
+        self._mask_edit_identity = object()
+
+        # SLAM state (Stage 4)
+        self.session = None
+        self.publisher = None
+        self.snap: dict[str, Any] = {}
+        self.slam_fps: float = 30.0
+        self.slam_phase = "ready"
+        self.slam_stop_future = None
+        self.slam_work_directory_override = ""
+        self.slam_revision = -1
+        self.next_publish = 0.0
+        self.match_images: list[Any] = [None, None]
+        self.match_ref_images: list[Any] = [None, None]
+        self.match_lens_rev: list[int] = [0, 0]
+        self.match_ref_rev: list[int] = [0, 0]
+        self._last_preview_rev: list[int] = [0, 0]
+        self._last_ref_rev: list[int] = [0, 0]
+        self._step5_frustums_applied = False
+        self.match_counts: list[tuple[int, int]] = [(0, 0), (0, 0)]
+        self.hold_ref = False
+        self.match_rev = 0
+        self.kf_marks: list[tuple[float, int]] = []
+        self.loop_marks: list[float] = []
+        self.loop_arcs: list[tuple[float, float]] = []
+        self.fit_trace: list[tuple[float, float, float]] = []
+        self.fit_unit = "cm"
+        self.last_loops = 0
+        self.slam_t0 = 0.0
+        self.finished_at = 0.0
+        self.track_done_at = 0.0
+        self.collapse_state = "none"
+        self._advanced = False
+        self.chase = None
+        self.render_mode_set = False
+        self.voxel_unit = None
+        self._last_auto_voxel_size: float | None = None
+        self.peak: dict[str, int] = {}
+        self.show_visuals = False
+        self.color_mode = "live_rgb"
+        self.visual_opts = {
+            "scan_wavefront": True,
+            "show_overlays": True,
+            "show_trajectory_ribbon": True,
+            "show_camera_frustum": True,
+            "show_scan_beam": True,
+            "show_active_landmarks": True,
+            "show_sighting_rays": True,
+            "show_loop_rings": True,
+            "sparse_gap_fill": True,
+        }
+        self.cutaway_mode = "auto"
+
+        # Stage 5 Handoff (switches straight into regular Training tab)
+        self.handoff_phase = "locked"
+        self.dataset_dir = ""
+        self.export_future = None
+        self.handoff_future = None
+        self._handoff_frame_selection = None
+        self._handoff_scene_generation = None
+        self.dataset_export_cancel = None
+        self.dataset_export_progress = None
+        self._shown_export_progress = None
+        self.dataset_export_only = False
+        self.dataset_export_format = "bin"
+        self.dataset_export_undistort = False
+        self.exported_dataset_dir = ""
+        self.samples: list[dict[str, Any]] = []
+        self.disabled_cameras: list[str] = []
+        self.handoff_counts: dict[str, Any] = {}
+        self.handoff_t = 0.0
+        self.settle: dict[str, Any] | None = None
+        self.final_bounds = None
+
+        # Pre-dataset sharp & spatially clever frame selection (user-adjustable before Train 3DGS)
+        self.frame_sel_sharp_only: bool = True
+        self.frame_sel_min_sharpness_pct: float = 80.0
+        self.frame_sel_spatial: bool = True
+        self.frame_sel_max_overlap_pct: float = 70.0
+        self.frame_sel_max_frames: int = 0
+        self.frame_proposal: dict[str, Any] | None = None
+        self._proposal_future = None
+        self._proposal_seq: int = 0
+        self._proposal_inflight_seq: int = 0
+
+    def touch(self, rail: bool = True, timeline: bool = True) -> None:
+        if rail and self.rail_handle is not None:
+            self.rail_handle.dirty_all()
+        if timeline and self.timeline_handle is not None:
+            self.timeline_handle.dirty_all()
+        lf.ui.request_redraw()
+
+    @staticmethod
+    def palette() -> dict[str, Any]:
+        p = lf.ui.theme().palette
+        return {
+            k: getattr(p, k)
+            for k in (
+                "primary", "primary_dim", "success", "warning", "error", "info",
+                "text", "text_dim", "border", "surface", "surface_bright", "background",
+            )
+        }
+
+    # ------------------------------------------------------------------ Stage 1: Source
+    def recent_shelf(self) -> list[dict[str, str]]:
+        rows = []
+        for path in prefs.recent_captures():
+            p = Path(path)
+            thumb = ""
+            is_folder = p.is_dir()
+            if is_folder:
+                cand = p / "Preview.jpg"
+                if cand.is_file():
+                    thumb = str(cand)
+            rows.append({
+                "path": path,
+                "name": p.name or path,
+                "meta": lf.ui.tr("projects.gallery.info.folder") if is_folder else (p.suffix.lstrip(".").upper() or lf.ui.tr("capture.tab_label")),
+                "thumb": thumb,
+            })
+        return rows
+
+    def _confirm_capture_project(self) -> bool:
+        if not self._project_blocks_capture():
+            return False
+        if self.source is not None:
+            self.error = lf.ui.tr("capture.err_slam_prepared_project_open")
+            self.touch()
+        else:
+            tr = lf.ui.tr
+            new_project = tr("menu.file.new_project")
+
+            def confirm(button):
+                if button == new_project and self._project_blocks_capture():
+                    from ..file_menu import new_project_with_confirmation
+
+                    new_project_with_confirmation()
+
+            lf.ui.confirm_dialog(
+                tr("capture.stage_source"), tr("capture.capture_requires_new_project"),
+                [new_project, tr("common.cancel")], confirm,
+            )
+        return True
+
+    def pick_folder(self) -> None:
+        if self.source_change_blocked() or self._confirm_capture_project():
+            return
+        path = lf.ui.open_folder_dialog()
+        if path:
+            self.open(path)
+
+    def pick_file(self) -> None:
+        if self.source_change_blocked() or self._confirm_capture_project():
+            return
+        from . import pick_capture_paths
+
+        picked = pick_capture_paths()
+        if not picked:
+            return
+        self.open(picked if len(picked) > 1 else picked[0])
+
+    def can_edit_videos(self) -> bool:
+        return (self.source_kind == "video" and self.slam_phase in ("ready", "stopped", "error")
+                and not self.source_change_blocked())
+
+    def add_videos(self) -> None:
+        if self.can_edit_videos():
+            from . import pick_capture_paths
+
+            self.append_videos(pick_capture_paths())
+
+    def add_video_folder(self) -> None:
+        if not self.can_edit_videos():
+            return
+        path = lf.ui.open_folder_dialog()
+        if path and self.can_edit_videos():
+            self._probe_source_folder(lf.slam.discover_video_files, path, self._append_discovered_videos)
+
+    def _append_discovered_videos(self, videos) -> None:
+        if videos:
+            self.append_videos(videos)
+        else:
+            self.error = lf.ui.tr("capture.folder_no_videos")
+
+    def _probe_source_folder(self, probe, argument, accept) -> None:
+        self.ensure_hooks()
+        future = self.pool.submit(probe, argument)
+        self._jobs["source_folder"] = (future, accept)
+        self.loading = True
+        self.error = ""
+        future.add_done_callback(lambda _f: lf.ui.request_redraw())
+        self.touch()
+
+    def append_videos(self, picked: Sequence[str]) -> None:
+        if not self.can_edit_videos():
+            self.error = lf.ui.tr("capture.err_source_busy")
+            self.touch()
+            return
+        existing = self._ordered_clip_paths()
+        merged = list(existing)
+        seen = {os.path.normcase(os.path.abspath(logical_path(path))) for path in existing}
+        for path in picked:
+            normalized = os.path.abspath(logical_path(path))
+            key = os.path.normcase(normalized)
+            if Path(normalized).suffix.lower() != ".mcap" and key not in seen:
+                seen.add(key)
+                merged.append(normalized)
+        if merged != existing:
+            self.open(merged if len(merged) > 1 else merged[0],
+                      calibration_path=self.calibration_path, mask_paths=self.dropped_mask_paths,
+                      video_paths_only=True)
+
+    def _has_frame_mask_directory(self) -> bool:
+        # External mask directories use global frame indices.
+        return any(Path(path).is_dir() for path in self.dropped_mask_paths)
+
+    def can_reorder_videos(self) -> bool:
+        return (self.stage == 1 and len(self.clips) > 1 and self.can_edit_videos()
+                and not self._has_frame_mask_directory())
+
+    def _ordered_clip_paths(self) -> list[str]:
+        if self.clips:
+            return [clip["path"] for clip in self.clips]
+        return list(self.video_paths)
+
+    def can_remove_video(self, index: int) -> bool:
+        count = len(self.clips or self.video_paths)
+        return (self.can_edit_videos() and 0 <= index < count
+                and (index == count - 1 or not self._has_frame_mask_directory()))
+
+    def move_video(self, source_index: int, target_index: int, *, on_commit=None) -> None:
+        if not self.can_reorder_videos() or source_index == target_index:
+            return
+        paths = self._ordered_clip_paths()
+        if not (0 <= source_index < len(paths) and 0 <= target_index < len(paths)):
+            return
+        paths.insert(target_index, paths.pop(source_index))
+        kwargs = dict(calibration_path=self.calibration_path,
+                      mask_paths=self.dropped_mask_paths, video_paths_only=True)
+        if on_commit is not None:
+            kwargs["on_commit"] = on_commit
+        self.open(paths, **kwargs)
+
+    def remove_video(self, index: int) -> None:
+        if not self.can_remove_video(index):
+            return
+        paths = self._ordered_clip_paths()
+        del paths[index]
+        if paths:
+            self.open(paths if len(paths) > 1 else paths[0],
+                      calibration_path=self.calibration_path, mask_paths=self.dropped_mask_paths,
+                      video_paths_only=True)
+        else:
+            self.clear_source()
+
+    def clear_source(self) -> None:
+        if self.source is not None:
+            self._confirm_source_change(self.close_capture)
+
+    @staticmethod
+    def _default_mask_presets(is_fisheye: bool) -> dict[str, bool]:
+        return {"circle": is_fisheye, "rim": is_fisheye, "operator": False}
+
+    def source_change_blocked(self) -> bool:
+        return (self.loading or self._people_range is not None or self.slam_in_progress()
+                or self.handoff_phase in ("exporting", "loading", "settling"))
+
+    def _confirm_source_change(self, action) -> None:
+        source = self.source
+        if self.source_change_blocked():
+            self.error = lf.ui.tr("capture.err_source_busy")
+            self.touch()
+            return
+        has_edits = source is not None and (
+            (self.slam_phase == "done" and self.handoff_phase != "handed_off")
+            or self.range_in != 0.0 or self.range_out != self.duration or self.excluded or self.density != "all" or self.capture_range.clip_density
+            or self.mask_presets != self._default_mask_presets(self.is_fisheye)
+            or self.sam_clip_enabled or self.sam_single or self.sam_points or self.sam_boxes or self.mask_range_jobs
+            or self._active_range_job is not None or self.clip_paint or any(x is not None for x in self.static_paint)
+            or self.frame_add or self.frame_erase
+        )
+        if not has_edits:
+            action()
+            return
+
+        tr = lf.ui.tr
+        discard = tr("exit_popup.discard")
+
+        def confirm(button):
+            if button == discard and self.source is source and not self.source_change_blocked():
+                action()
+
+        lf.ui.confirm_dialog(tr("capture.stage_source"), tr("exit_popup.unsaved_warning"),
+                             [discard, tr("common.cancel")], confirm)
+
+    def active_clip_index(self) -> int:
+        if len(self.clips) <= 1:
+            return 0
+        if self.source is not None and hasattr(self.source, "clip_index_for_frame"):
+            try:
+                ci = int(self.source.clip_index_for_frame(int(self.frame)))
+                return max(0, min(ci, len(self.clips) - 1))
+            except Exception:
+                pass
+        for i, clip in enumerate(self.clips):
+            start = int(clip.get("start_frame", 0))
+            count = int(clip.get("frame_count", 0))
+            if self.frame < start + count:
+                return i
+        return len(self.clips) - 1
+
+    def review_clip_span(self, index=None):
+        if self.timeline_mode not in ("range", "mask") or len(self.clips) <= 1:
+            return None
+        return self._clip_span(self.active_clip_index() if index is None else index)
+
+    def _clip_span(self, index):
+        if not 0 <= index < len(self.clips):
+            return None
+        clip = self.clips[index]
+        first = int(clip["start_frame"])
+        stop = min(len(self.frame_times), first + int(clip["frame_count"]))
+        return (first, stop) if 0 <= first < stop else None
+
+    def clip_is_excluded(self, index):
+        return index in self._excluded_clips
+
+    def clip_trim_frames(self, span):
+        index = self.active_clip_index()
+        if self.clip_is_excluded(index):
+            return None
+        return self._clip_trims.get(index, span)
+
+    def clip_kept_frames(self, span):
+        first, stop = span
+        while first < stop and not self.capture_range.is_time_kept(self.frame_times[first]):
+            first += 1
+        while first < stop and not self.capture_range.is_time_kept(self.frame_times[stop - 1]):
+            stop -= 1
+        return (first, stop) if first < stop else None
+
+    def _mask_review_positions(self, index):
+        if self._mask_review_revision != self.range_rev:
+            time_range = lf.capture.CaptureRange()
+            time_range.in_time = self.capture_range.in_time
+            time_range.out_time = self.capture_range.out_time
+            time_range.excluded_spans = self.capture_range.excluded_spans
+            self._mask_review_frames = self.source.select_frames(time_range) if self.source is not None else []
+            self._mask_review_revision = self.range_rev
+        span = self._clip_span(index) if self.clips else (0, len(self.frame_times))
+        if span is None:
+            return 0, 0
+        first = bisect_left(self._mask_review_frames, span[0])
+        return first, bisect_left(self._mask_review_frames, span[1], lo=first)
+
+    def mask_review_span(self, index=None):
+        first, stop = self._mask_review_positions(self.active_clip_index() if index is None else index)
+        if first < stop:
+            return self._mask_review_frames[first], self._mask_review_frames[stop - 1] + 1
+        return None
+
+    def mask_frame_is_kept(self, frame: int) -> bool:
+        return (0 <= frame < len(self.frame_times)
+                and self.capture_range.is_time_kept(self.frame_times[frame]))
+
+    def mask_review_frame(self, frame: int, index: int, direction: int = 0) -> int | None:
+        first, stop = self._mask_review_positions(index)
+        if first == stop:
+            return None
+        frames = self._mask_review_frames
+        pos = bisect_left(frames, frame, lo=first, hi=stop)
+        if pos == first:
+            return frames[first]
+        if pos == stop:
+            return frames[stop - 1]
+        left, right = frames[pos - 1], frames[pos]
+        if frame == right or direction > 0:
+            return right
+        if direction < 0:
+            return left
+        t = self.frame_times[frame]
+        return left if t - self.frame_times[left] <= self.frame_times[right] - t else right
+
+    def _frame_boundary(self, index):
+        if index <= 0:
+            return 0.0
+        if index >= len(self.frame_times):
+            return self.duration
+        return (self.frame_times[index - 1] + self.frame_times[index]) / 2.0
+
+    def _use_clip_exclusions(self):
+        # Keep the canonical range shared by masks, SLAM and export. Convert
+        # any older global trim to frame-safe exclusions before editing a clip.
+        if self.range_in == 0.0 and self.range_out == self.duration:
+            return
+        first = bisect_left(self.frame_times, self.range_in - 1e-6)
+        stop = bisect_right(self.frame_times, self.range_out + 1e-6)
+        rng = self.capture_range
+        rng.in_time, rng.out_time = 0.0, self.duration
+        if first > 0:
+            rng.exclude_span(0.0, self._frame_boundary(first), self.duration)
+        if stop < len(self.frame_times):
+            rng.exclude_span(self._frame_boundary(stop), self.duration, self.duration)
+
+    def _copy_excluded_spans(self):
+        # The binding exposes span elements by reference to the native vector.
+        return [lf.capture.CaptureSpan(span.start, span.end)
+                for span in self.capture_range.excluded_spans]
+
+    def _begin_clip_edits(self):
+        if self._manual_exclusions is None:
+            self._use_clip_exclusions()
+            self._manual_exclusions = self._copy_excluded_spans()
+
+    def _apply_clip_edits(self):
+        if self._manual_exclusions is None:
+            return
+        spans = list(self._manual_exclusions)
+        for index in tuple(self._clip_trims.keys() | self._excluded_clips):
+            span = self._clip_span(index)
+            if span is None:
+                self._clip_trims.pop(index, None)
+                self._excluded_clips.discard(index)
+                continue
+            first, stop = span
+            if index in self._excluded_clips:
+                spans.append(lf.capture.CaptureSpan(self._frame_boundary(first), self._frame_boundary(stop)))
+                continue
+            begin, end = self._clip_trims[index]
+            for a, b in ((first, begin), (end, stop)):
+                if a < b:
+                    spans.append(lf.capture.CaptureSpan(self._frame_boundary(a), self._frame_boundary(b)))
+        self.capture_range.excluded_spans = spans
+        self.capture_range.normalize(self.duration)
+
+    def _edit_manual_range(self, operation, *args):
+        if self._manual_exclusions is None:
+            operation(*args)
+            return
+        self.capture_range.excluded_spans = self._manual_exclusions
+        try:
+            operation(*args)
+            self._manual_exclusions = self._copy_excluded_spans()
+        finally:
+            self._apply_clip_edits()
+            self.capture_range.normalize(self.duration)
+
+    def toggle_clip_exclusion(self, index):
+        if self.loading or self.stage != 2 or not 0 <= index < len(self.clips):
+            return
+        if self.review_clip_span(index) is None:
+            return
+        self._begin_clip_edits()
+        if index in self._excluded_clips:
+            self._excluded_clips.remove(index)
+        else:
+            self._excluded_clips.add(index)
+        self._apply_clip_edits()
+        self._sync_range_fields()
+        self.touch()
+
+    def set_clip_edge(self, edge, seconds, clip_index=None):
+        if self.loading or self.stage != 2:
+            return
+        index = self.active_clip_index() if clip_index is None else int(clip_index)
+        span = self.review_clip_span(index)
+        if span is None:
+            (self.set_in if edge == "in" else self.set_out)(seconds)
+            return
+        if index in self._excluded_clips:
+            return
+        self._begin_clip_edits()
+        first, stop = span
+        begin, end = self._clip_trims.get(index, span)
+        frame = min(stop - 1, max(first, int(self.source.nearest_frame(0, seconds))))
+        if edge == "in":
+            begin = min(frame, end - 1)
+        else:
+            end = max(frame + 1, begin + 1)
+        self._clip_trims[index] = (begin, end)
+        self._apply_clip_edits()
+        self._sync_range_fields()
+        self.touch()
+
+    def review_frame_counts(self) -> tuple[int, int]:
+        span = self.review_clip_span()
+        if span is None:
+            return self.kept_count() if self.frame_count else 0, self.frame_count
+        first, stop = span
+        return sum(first <= frame < stop for frame in self.kept_indices()), stop - first
+
+    def _refresh_calibration(self) -> None:
+        self.calibration_info = {}
+        self.calibration_error = ""
+        if self.calibration_path and self.source is not None and not self.loading:
+            paths = self.video_paths or [self.resolved_slam_path or self.capture_path]
+            try:
+                info = lf.slam._resolve_rig_calibration(self.calibration_path, paths)
+                if info and self.lens_count != 1:
+                    self.calibration_error = lf.ui.tr("capture.err_rig_source")
+                else:
+                    self.calibration_info = info
+            except Exception as error:
+                self.calibration_error = str(error)
+
+    def set_calibration(self, path: str) -> None:
+        if (self._people_range is not None or self.slam_in_progress()
+                or self.handoff_phase in ("exporting", "loading", "settling")):
+            self.error = lf.ui.tr("capture.err_source_busy")
+            self.touch()
+            return
+        path = os.path.abspath(logical_path(str(path))) if str(path).strip() else ""
+        if self.loading:
+            self._pending_calibration_path = path
+        else:
+            self.calibration_path = path
+            self._refresh_calibration()
+        self.touch()
+
+    def display_calibration_path(self) -> str:
+        return self.calibration_path if self._pending_calibration_path is None else self._pending_calibration_path
+
+    def calibration_mapping(self) -> str:
+        paths = self.video_paths or [self.resolved_slam_path or self.capture_path]
+        names = [os.path.basename(path) for path in paths]
+        folded_names = [name.casefold() for name in names]
+        labels = [path if folded_names.count(name.casefold()) > 1 else name
+                  for path, name in zip(paths, names)]
+        return "\n".join(f"{camera} -> {label}"
+                         for camera, label in zip(self.calibration_info.get("cameras", ()), labels))
+
+    def open(self, path: str | Sequence[str], *, initial_stage: int = 1, auto_start: bool = False,
+             output_path: str = "", calibration_path: str = "",
+             mask_paths: Sequence[str] = (), video_paths_only: bool = False,
+             append_videos: bool = False, on_commit=None) -> None:
+        # Allow dropping calibration JSON and/or mask files onto an already-loaded Capture session
+        # without resetting the active video list.
+        has_primary = bool(path) if not isinstance(path, (list, tuple)) else any(str(p).strip() for p in path)
+        if not has_primary and (self.capture_path or calibration_path):
+            if mask_paths and self.source_change_blocked():
+                self.error = lf.ui.tr("capture.err_source_busy")
+                self.touch()
+                return
+            if calibration_path:
+                self.set_calibration(calibration_path)
+            if mask_paths and self.capture_path:
+                for mp in mask_paths:
+                    if str(mp).strip():
+                        nmp = os.path.abspath(logical_path(str(mp)))
+                        if nmp not in self.dropped_mask_paths:
+                            self.dropped_mask_paths.append(nmp)
+                self.touch()
+            return
+
+        paths = tuple(path) if isinstance(path, (list, tuple)) else path
+        masks = tuple(mask_paths or ())
+
+        def accept(bundle=None):
+            if (bundle and bundle["videos"] and bundle["is_clean_slam_drop"] and
+                    not (bundle["mcap"] or bundle["image_sequences"] or bundle["calibration"] or bundle["masks"])):
+                self.append_videos(bundle["videos"])
+                return
+            # Video list edits reopen the composite source. Extract Video Frames
+            # enters at Range. Neither operation requires starting SLAM.
+            requires_project = auto_start or (initial_stage == 1 and not video_paths_only)
+            if has_primary and requires_project and self._confirm_capture_project():
+                return
+            if on_commit is not None:
+                self._confirm_source_change(
+                    lambda: self._open_source(paths, initial_stage, auto_start, output_path, calibration_path, masks,
+                                              video_paths_only, bundle, on_commit=on_commit)
+                )
+            else:
+                self._confirm_source_change(
+                    lambda: self._open_source(paths, initial_stage, auto_start, output_path, calibration_path, masks,
+                                              video_paths_only, bundle)
+                )
+
+        if append_videos and has_primary and not (auto_start or calibration_path or mask_paths) and self.can_edit_videos():
+            candidates = [paths] if isinstance(paths, str) else list(paths)
+            self._probe_source_folder(lf.slam.classify_capture_drop, candidates, accept)
+            return
+        accept()
+
+    def _open_source(self, path, initial_stage, auto_start, output_path, calibration_path, mask_paths,
+                     video_paths_only, bundle=None, *, on_commit=None) -> None:
+        self.ensure_hooks()
+
+        resolved_calib = os.path.abspath(logical_path(str(calibration_path))) if str(calibration_path or "").strip() else ""
+        resolved_masks: list[str] = [
+            os.path.abspath(logical_path(str(mp)))
+            for mp in (mask_paths or ())
+            if str(mp).strip()
+        ]
+
+        multi_paths: list[str] = []
+        classify_fn = getattr(getattr(lf, "slam", None), "classify_capture_drop", None)
+        if not isinstance(path, (list, tuple)):
+            single_norm = os.path.abspath(logical_path(str(path)))
+            if not video_paths_only and callable(classify_fn) and Path(single_norm).is_dir():
+                try:
+                    if bundle is None:
+                        bundle = classify_fn([single_norm]) or {}
+                    b_videos = list(bundle.get("videos", []) or [])
+                    if b_videos:
+                        path = [single_norm]
+                except Exception:
+                    pass
+        if isinstance(path, (list, tuple)):
+            raw_list = [str(p) for p in path if str(p).strip()]
+            if not raw_list:
+                return
+            # Automatically classify mixed multi-camera drops and single capture directories
+            # (videos + calibration JSON + masks + folders).
+            single_dir_drop = len(raw_list) == 1 and Path(os.path.abspath(logical_path(raw_list[0]))).is_dir()
+            if not video_paths_only and callable(classify_fn) and (len(raw_list) > 1 or single_dir_drop):
+                try:
+                    if bundle is None:
+                        bundle = classify_fn(raw_list) or {}
+                    if not resolved_calib and bundle.get("calibration"):
+                        resolved_calib = os.path.abspath(logical_path(str(bundle["calibration"])))
+                    for mp in bundle.get("masks", []) or []:
+                        nmp = os.path.abspath(logical_path(str(mp)))
+                        if nmp not in resolved_masks:
+                            resolved_masks.append(nmp)
+                    b_videos = list(bundle.get("videos", []) or [])
+                    b_mcap = list(bundle.get("mcap", []) or [])
+                    b_seq = list(bundle.get("image_sequences", []) or [])
+                    if b_videos:
+                        # Keep explicit selections in timeline order. The classifier
+                        # naturally sorts expanded folder contents.
+                        order = {
+                            os.path.normcase(os.path.abspath(logical_path(p))): i
+                            for i, p in enumerate(raw_list)
+                        }
+                        raw_list = sorted(
+                            b_videos,
+                            key=lambda p: order.get(os.path.normcase(os.path.abspath(logical_path(p))), len(order)),
+                        )
+                    elif b_mcap:
+                        raw_list = b_mcap
+                    elif b_seq:
+                        raw_list = b_seq
+                except Exception:
+                    pass
+            if len(raw_list) == 1:
+                norm = os.path.abspath(logical_path(raw_list[0]))
+            else:
+                seen_multi: set[str] = set()
+                for item in raw_list:
+                    n = os.path.abspath(logical_path(item))
+                    if not Path(n).exists():
+                        self.error = lf.ui.tr("capture.err_not_found").format(path=n)
+                        if self.source is None:
+                            self.status[1] = "error"
+                        self.touch()
+                        return
+                    if Path(n).suffix.lower() == ".mcap":
+                        continue
+                    if n not in seen_multi:
+                        seen_multi.add(n)
+                        multi_paths.append(n)
+                if not multi_paths:
+                    norm = os.path.abspath(logical_path(raw_list[0]))
+                elif len(multi_paths) == 1:
+                    norm = multi_paths[0]
+                    multi_paths = []
+                else:
+                    norm = multi_paths[0]
+        else:
+            norm = os.path.abspath(logical_path(str(path)))
+
+        if not multi_paths and not Path(norm).exists():
+            self.error = lf.ui.tr("capture.err_not_found").format(path=norm)
+            if self.source is None:
+                self.status[1] = "error"
+            self.touch()
+            return
+
+        if self.source is None:
+            resolved_calib = resolved_calib or self.calibration_path
+            if self._pending_calibration_path is not None:
+                # A standalone choice during discovery is newer than the opening request.
+                resolved_calib = self._pending_calibration_path
+            self.close_capture()
+            self.calibration_path = resolved_calib
+            self.capture_path = norm
+            self.status[1] = "busy"
+        self.loading = True
+        self.error = ""
+
+        try:
+            lf.ui.set_main_panel_active_tab("lfs.capture_rail")
+            lf.ui.set_panel_enabled("lfs.capture_timeline", True)
+            lf.ui.set_bottom_dock_collapsed(False)
+            lf.ui.activate_bottom_dock_tab("lfs.capture_timeline")
+            self._applied_timeline = True
+        except Exception:
+            pass
+
+        previous = self.source if video_paths_only and self.source_kind == "video" else None
+        removed_index = None
+        if previous is not None:
+            current_paths = self._ordered_clip_paths()
+            next_paths = multi_paths or [norm]
+            if len(current_paths) == len(next_paths) + 1:
+                index = next((i for i, (old, new) in enumerate(zip(current_paths, next_paths))
+                              if old != new), len(next_paths))
+                if current_paths[index + 1:] == next_paths[index:]:
+                    removed_index = index
+
+        def _open_job():
+            if removed_index is not None:
+                src = previous.without_video(removed_index)
+            elif previous is not None and multi_paths and callable(getattr(previous, "with_videos", None)):
+                src = previous.with_videos(multi_paths)
+            else:
+                src = lf.capture.open(multi_paths) if multi_paths else lf.capture.open(norm)
+            meta = src.metadata() or {}
+            lenses = src.lenses() or []
+            times = [float(t) for t in src.frame_times(0)]
+            vpaths = list(getattr(src, "video_paths", []) or multi_paths)
+            clips = list(src.clips()) if hasattr(src, "clips") else []
+            odo = src.odometry()
+            if odo is not None:
+                odo["times_s"] = [float(t) for t in odo.get("times_s", [])]
+                odo["speeds_mps"] = [float(v) for v in odo.get("speeds_mps", [])]
+                odo["positions_dataset"] = [tuple(map(float, p)) for p in odo.get("positions_dataset", [])]
+            first = self._decode_frame_preview(src, 0)
+            resolved = norm
+            if not multi_paths:
+                try:
+                    resolved = lf.slam.resolve_capture_path(norm) or norm
+                except Exception:
+                    pass
+            rep = meta if src.kind == "video" else {}
+            if not rep:
+                try:
+                    rep = lf.slam.inspect_recording(vpaths if len(vpaths) > 1 else resolved) or {}
+                except Exception:
+                    pass
+            return src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips
+
+        fut = self.pool.submit(_open_job)
+        fut.add_done_callback(lambda _f: lf.ui.request_redraw())
+        self._jobs["open"] = (fut, norm, not multi_paths, initial_stage, auto_start, output_path, resolved_calib, resolved_masks)
+        if on_commit is not None:
+            on_commit()
+        self.touch()
+
+    def _start_background_analysis(self) -> None:
+        src = self.source
+        if src is None:
+            return
+        if src.has_preview_point_cloud and not self._project_blocks_capture():
+            def _cloud_job():
+                res = src.load_preview_point_cloud(1)
+                if res is None:
+                    return None
+                pos_t, col_t = res
+                desat = lf.capture.desaturate_rgb_u8(col_t, 0.78)
+                bounds = lf.capture.point_cloud_bounds(pos_t, 2.0, 98.0)
+                return pos_t, desat, bounds
+
+            fut = self.pool.submit(_cloud_job)
+            fut.add_done_callback(lambda _f: lf.ui.request_redraw())
+            self._jobs["cloud"] = fut
+
+        self._start_preview_analysis()
+
+    @property
+    def sharpness_pending(self) -> bool:
+        return self._preview_analysis is not None and self._preview_analysis[0] is self.source
+
+    def _start_preview_analysis(self) -> None:
+        src = self.source
+        if src is None or self._preview_analysis is not None:
+            return
+
+        estimate_occluders = self.is_fisheye and self.frame_count >= 16
+        is_video = self.source_kind == "video"
+
+        frame_count = src.frame_count(0)
+        stride = max(1, frame_count // 48)
+        self.sharpness = [math.nan] * frame_count
+        self.sharpness_progress = (0, 0)
+        spans = tuple(
+            (int(clip["start_frame"]), min(frame_count, int(clip["start_frame"]) + int(clip["frame_count"])))
+            for clip in self.clips
+        ) or ((0, frame_count),)
+
+        indices = []
+        if is_video:
+            for start, stop in spans:
+                if start < stop:
+                    indices.extend(range(start, stop, stride))
+                    if indices[-1] != stop - 1:
+                        indices.append(stop - 1)
+
+        def _publish_sharpness(first, scores, completed=0):
+            if self.source is src:
+                self.sharpness[first:first + len(scores)] = scores
+                self.sharpness_progress = (completed, len(indices))
+                self.lanes_rev += 1
+                self.touch(rail=False)
+
+        def _analysis_job():
+            if self.source is not src:
+                return
+            if estimate_occluders:
+                occ = list(lf.capture.estimate_rim_occluders(src, mk.PREVIEW_PX, 20))
+                def _apply_occ(occ_val=occ):
+                    if self.source is not src:
+                        return
+                    self.occluders = occ_val
+                    self._update_coverage()
+                    self.wells_rev += 1
+                    self.touch()
+                self.post(_apply_occ)
+            if not is_video:
+                if self.source is src:
+                    scores = src.compute_sharpness(0, 160, stride)
+                    self.post(lambda: _publish_sharpness(0, scores))
+                return
+            for completed, index in enumerate(indices, 1):
+                if self.source is not src:
+                    return
+                score = src.compute_sharpness(0, 160, 1, index, index + 1)
+                self.post(lambda index=index, score=score, completed=completed:
+                          _publish_sharpness(index, score, completed))
+
+        afut = self.pool.submit(_analysis_job)
+        afut.add_done_callback(lambda _f: lf.ui.request_redraw())
+        self._preview_analysis = (src, afut)
+
+    def _poll_jobs(self) -> bool:
+        changed = False
+        folder_probe = self._jobs.get("source_folder")
+        if folder_probe is not None and folder_probe[0].done():
+            future, accept = self._jobs.pop("source_folder")
+            self.loading = False
+            try:
+                discovered = future.result()
+            except Exception as error:
+                self.error = lf.ui.tr("capture.err_open_failed").format(error=error)
+            else:
+                accept(discovered)
+            if not self.loading and self._pending_calibration_path is not None:
+                self.calibration_path = self._pending_calibration_path
+                self._pending_calibration_path = None
+                self._refresh_calibration()
+            changed = True
+        pending_open = self._jobs.get("open")
+        if pending_open is not None and pending_open[0].done():
+            self._jobs.pop("open")
+            job, path, remember, initial_stage, auto_start, output_path, calibration_path, mask_paths = pending_open
+            previous_source = self.source
+            pending_calibration = self._pending_calibration_path
+            self._pending_calibration_path = None
+            try:
+                src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips = job.result()
+                duration = float(src.duration)
+                source_kind = str(src.kind).split(".")[-1].lower()
+                frame_count = int(src.frame_count(0))
+                capture_range = lf.capture.CaptureRange()
+                capture_range.reset(duration)
+                circles = [None, None]
+                lens_count = max(1, int(src.lens_count))
+                for lens in range(min(2, lens_count)):
+                    spec = lenses[lens] if lens < len(lenses) else None
+                    frame = first[lens]
+                    h, w = (int(frame.shape[0]), int(frame.shape[1])) if frame is not None else (mk.PREVIEW_PX, mk.PREVIEW_PX)
+                    if spec is not None and spec.get("is_fisheye", False):
+                        circles[lens] = mk.lens_circle(
+                            float(spec["cx"]), float(spec["cy"]), int(spec["width"]), int(spec["height"]), w, h
+                        )
+                    else:
+                        circles[lens] = lf.Tensor.full([h, w], 255.0, dtype="uint8", device="cpu")
+                is_fisheye = any(bool(lens.get("is_fisheye", False)) for lens in lenses)
+                suggestion = None
+                if odo is not None and odo.get("at_rest_spans"):
+                    a, b = odo["at_rest_spans"][0]
+                    suggestion = (float(a), float(b))
+                if previous_source is not None:
+                    self.close_capture()
+            except Exception as error:
+                self.loading = False
+                self.error = lf.ui.tr("capture.err_open_failed").format(error=error)
+                if previous_source is None:
+                    self.capture_path = ""
+                    self.status[1] = "error"
+                if pending_calibration is not None:
+                    self.calibration_path = pending_calibration
+                    self._refresh_calibration()
+            else:
+                self.capture_path = path
+                self.calibration_path = calibration_path if pending_calibration is None else pending_calibration
+                self.dropped_mask_paths = mask_paths
+                self._cli_output_path = str(output_path or "")
+                self.source = src
+                self.source_kind = source_kind
+                self.metadata = meta
+                self.lenses = lenses
+                self.video_paths = vpaths
+                self.clips = clips
+                self.lens_count = lens_count
+                self.is_fisheye = is_fisheye
+                self.frame_count = frame_count
+                self.duration = duration
+                self.frame_times = times
+                self.odometry = odo
+                self.resolved_slam_path = resolved
+                self.report = rep
+                self.capture_range = capture_range
+                self.suggestion = suggestion
+                self.mask_presets = self._default_mask_presets(self.is_fisheye)
+                self.circles = circles
+                self.loading = False
+                self.status[1] = "done"
+                self._refresh_calibration()
+                for stage in (2, 3, 4):
+                    self.status[stage] = "ready"
+                try:
+                    self._sync_range_fields()
+                    self._accept_frame_preview(src, 0, *first)
+                    if source_kind == "video" and self.frame_preview_failed:
+                        self.request_frame_decode(0)
+                    self._update_coverage()
+                    self.lanes_rev += 1
+                    self.range_rev += 1
+                    self._start_background_analysis()
+                    if initial_stage > 1:
+                        self.open_stage(min(4, int(initial_stage)))
+                    if auto_start:
+                        self.start_slam()
+                except Exception as error:
+                    self.error = lf.ui.tr("capture.err_activate_failed").format(error=error)
+                if remember:
+                    try:
+                        prefs.record_recent_capture(path)
+                    except OSError as error:
+                        lf.log.warn(f"Capture: could not save recent source ({error})")
+            changed = True
+
+        job = self._jobs.get("cloud")
+        if job is not None and job.done():
+            self._jobs.pop("cloud")
+            if self.session is None:
+                try:
+                    res = job.result()
+                    if res is not None:
+                        pos_t, col_t, bounds = res
+                        self._show_device_preview(pos_t, col_t, bounds)
+                except Exception as error:
+                    self.error = lf.ui.tr("capture.err_preview_unavailable").format(error=error)
+                changed = True
+
+        if self._preview_analysis is not None:
+            analyzed_source, job = self._preview_analysis
+            # The worker posts its last samples before marking the future done.
+            if job.done() and not self._posted:
+                self._preview_analysis = None
+                if analyzed_source is self.source:
+                    try:
+                        job.result()
+                    except Exception:
+                        self.sharpness = []
+                        self.lanes_rev += 1
+                    self.touch(rail=False)
+                    changed = True
+                elif not self.loading:
+                    self._start_preview_analysis()
+
+        return changed
+
+    def _project_blocks_capture(self, *, publisher_root=None) -> bool:
+        preview_nodes = (PREVIEW_NODE, PATH_NODE) if self.preview_cloud else ()
+        return slam_project_blocked(capture_preview_nodes=preview_nodes, publisher_root=publisher_root)
+
+    def _show_device_preview(self, pos_t: lf.Tensor, col_t: lf.Tensor, bounds) -> None:
+        if self._project_blocks_capture():
+            return
+        scene = lf.get_scene()
+        if scene is None:
+            return
+        for name in (PREVIEW_NODE, PATH_NODE):
+            if scene.get_node(name) is not None:
+                scene.remove_node(name)
+        scene.add_point_cloud(PREVIEW_NODE, pos_t, col_t)
+        self.preview_point_count = int(pos_t.shape[0])
+        if self.odometry is not None and len(self.odometry["positions_dataset"]) >= 2:
+            pts = self.odometry["positions_dataset"]
+            rgb = list(_rgb255(self.palette()["primary"]))
+            ribbon = lf.capture.build_path_ribbon(pts, rgb, 40000)
+            if ribbon is not None:
+                p_t, c_t = ribbon
+                scene.add_point_cloud(PATH_NODE, p_t, c_t)
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            zs = [p[2] for p in pts]
+            bounds = (
+                (min(xs) - 4.0, min(ys) - 4.0, min(zs) - 4.0),
+                (max(xs) + 4.0, max(ys) + 4.0, max(zs) + 4.0),
+            )
+        self.preview_cloud = True
+        self.preview_bounds = bounds
+        settings = lf.get_render_settings()
+        if settings is not None:
+            settings.point_cloud_mode = True
+            settings.show_grid = True
+            settings.grid_opacity = 0.20
+            settings.background_color = (0.038, 0.056, 0.088)
+            settings.voxel_size = 0.0020
+            settings.focal_length_mm = 35.0
+        if bounds is not None:
+            self.frame_bounds(bounds, azimuth=215.0, elevation=46.0, fill=0.95, duration=2.0, orbit=True)
+
+    def frame_bounds(self, bounds, azimuth: float = 215.0, elevation: float = 35.0,
+                     fill: float = 0.9, duration: float = 1.8,
+                     orbit: bool = False, deg_per_s: float = 2.2) -> None:
+        lo, hi = bounds
+        corners = [
+            dataset_to_view((x, y, z))
+            for x in (lo[0], hi[0])
+            for y in (lo[1], hi[1])
+            for z in (lo[2], hi[2])
+        ]
+        vmin = [min(c[i] for c in corners) for i in range(3)]
+        vmax = [max(c[i] for c in corners) for i in range(3)]
+        center = (
+            0.5 * (vmin[0] + vmax[0]),
+            vmin[1] + 0.35 * (vmax[1] - vmin[1]),
+            0.5 * (vmin[2] + vmax[2]),
+        )
+        horiz = math.hypot(vmax[0] - vmin[0], vmax[2] - vmin[2]) * 0.5
+        cam = lf.get_camera()
+        fov = math.radians(float(cam.fov) if cam is not None else 50.0)
+        radius = max(3.0, horiz / max(0.2, math.tan(fov * 0.5)) / fill)
+        elev = math.radians(elevation)
+        az = math.radians(azimuth)
+        eye, tgt = CameraDirector.orbit_pose(center, radius, elev, az)
+        then = (
+            dict(center=center, radius=radius, elevation_deg=elevation, azimuth_deg=azimuth, deg_per_s=deg_per_s)
+            if orbit
+            else None
+        )
+        self.camera.tween_to(eye, tgt, duration, then)
+
+    def _stop_timeline_transport(self) -> None:
+        try:
+            panel = lf.ui.get_panel_object("lfs.capture_timeline")
+        except Exception:
+            panel = None
+        if panel is not None and hasattr(panel, "stop_transport"):
+            panel.stop_transport()
+
+    def close_capture(self) -> None:
+        self._stop_timeline_transport()
+        self.cancel_mask_range()
+        sam = self.sam
+        sam.close()
+        scene = lf.get_scene()
+        if scene is not None:
+            names = [PREVIEW_NODE, PATH_NODE]
+            if self.publisher is not None and self.publisher.name:
+                names.append(self.publisher.name)
+            for name in names:
+                if name and scene.get_node(name) is not None:
+                    scene.remove_node(name)
+        handles = (self.rail_handle, self.timeline_handle, self.timeline_doc, self.rail_doc)
+        self.reset()
+        if sam.busy:
+            self.sam = sam
+        self.rail_handle, self.timeline_handle, self.timeline_doc, self.rail_doc = handles
+        self.touch()
+
+    # ------------------------------------------------------------------ Stage Navigation
+    def stage_title(self) -> str:
+        return lf.ui.tr(STAGES[self.stage - 1])
+
+    def flow_text(self) -> str:
+        if not self.capture_path:
+            return lf.ui.tr("capture.no_source")
+        return f"{self.stage}/5 · {self.stage_title()}"
+
+    def capture_stage_locked(self, stage: int) -> bool:
+        return self.status.get(stage) == "locked" or (stage in (1, 2, 3) and self.slam_in_progress())
+
+    def open_stage(self, n: int) -> None:
+        if self.loading:
+            return
+        n = int(n)
+        if n != 3 and self._people_range is not None:
+            return
+        if self.capture_stage_locked(n):
+            return
+        prev = self.stage
+        if n != prev:
+            self.cancel_people()
+        self.stage = n
+        if n == 3:
+            if prev != n:
+                self._stop_timeline_transport()
+            self.set_timeline_mode("mask")
+            target = self.mask_review_frame(self.frame, self.active_clip_index())
+            if target is None:
+                for index in range(len(self.clips)):
+                    span = self.mask_review_span(index)
+                    if span is not None:
+                        target = span[0]
+                        break
+            if target is not None and target != self.frame:
+                self.seek(self.frame_times[target])
+        elif n in (1, 2):
+            self.set_timeline_mode("range")
+        elif n == 4 and self.slam_phase in ("starting", "running"):
+            self.set_timeline_mode("match")
+        if prev == 3 and n != 3:
+            self.sam.close()
+        self.touch()
+
+    def set_timeline_mode(self, mode: str) -> None:
+        if mode != self.timeline_mode:
+            self.timeline_mode = mode
+            self.wells_rev += 1
+            self.touch()
+
+    # ------------------------------------------------------------------ Stage 2: Range & Frame Seek
+    def _sync_range_fields(self) -> None:
+        self.capture_range.normalize(self.duration)
+        self.range_in = float(self.capture_range.in_time)
+        self.range_out = float(self.capture_range.out_time if self.capture_range.out_time >= 0.0 else self.duration)
+        self.excluded = [(float(sp.start), float(sp.end)) for sp in self.capture_range.excluded_spans]
+        self.range_rev += 1
+        self.lanes_rev += 1
+
+    @property
+    def has_frame_preview_error(self) -> bool:
+        return self.frame_preview_failed and not self._frame_preview_error_dismissed
+
+    def dismiss_error(self) -> None:
+        self.error = ""
+        self._frame_preview_error_dismissed = self.frame_preview_failed
+        self.touch(timeline=False)
+
+    def request_frame_decode(self, idx: int) -> None:
+        source = self.source
+        if source is None or self.frame_count <= 0:
+            return
+        idx = max(0, min(self.frame_count - 1, int(idx)))
+        if self.frame_preview_failed:
+            self.frame_preview_failed = False
+            self.touch()
+        with self._frame_lock:
+            self._pending_frame = (source, idx, self.review_preview_dim)
+            if self._frame_worker_busy:
+                return
+            self._frame_worker_busy = True
+        fut = self._scrub_pool.submit(self._drain_frame_decode)
+        fut.add_done_callback(lambda _f: lf.ui.request_redraw())
+
+    @staticmethod
+    def _decode_frame_preview(source, index, max_dim=0):
+        try:
+            dual_lens = source.lens_count > 1
+            max_dim = max_dim or (mk.PREVIEW_PX if dual_lens else MONO_FRAME_PREVIEW_MAX_DIM)
+            left = source.read_preview(0, index, max_dim)
+            right = source.read_preview(1, index, max_dim) if dual_lens else None
+            return left, right
+        except Exception:
+            return None, None
+
+    def _drain_frame_decode(self) -> None:
+        while True:
+            with self._frame_lock:
+                request = self._pending_frame
+                self._pending_frame = None
+                if request is None:
+                    self._frame_worker_busy = False
+                    return
+            src, idx, max_dim = request
+            img0, img1 = self._decode_frame_preview(src, idx, max_dim)
+            with self._frame_lock:
+                self._ready_frame = (src, idx, max_dim, img0, img1)
+
+    def _poll_frame_decode(self) -> bool:
+        with self._frame_lock:
+            ready, self._ready_frame = self._ready_frame, None
+        if ready is None:
+            return False
+        source, index, width, left, right = ready
+        if width < self.review_preview_dim:
+            return False
+        return self._accept_frame_preview(source, index, left, right)
+
+    def _accept_frame_preview(self, source, index, left, right) -> bool:
+        if source is not self.source or index != self.frame:
+            return False
+        if left is None or (source.lens_count > 1 and right is None):
+            if self.frame_preview_failed:
+                return False
+            self.frame_preview_failed = True
+            self._frame_preview_error_dismissed = False
+            return True
+        self.displayed = (index, left, right)
+        self.frame_preview_failed = False
+        self.frame_preview_revision += 1
+        self.wells_rev += 1
+        if self.stage == 3:
+            self._update_coverage()
+        return True
+
+    def seek(self, seconds: float, *, decode_preview: bool = True) -> None:
+        if self.loading or self.source is None or self.frame_count <= 0:
+            return
+        playhead = float(max(0.0, min(self.duration, seconds)))
+        idx = int(self.source.nearest_frame(0, playhead))
+        if self.timeline_mode == "mask" and not self.mask_frame_is_kept(idx):
+            target = self.mask_review_frame(idx, self._mask_clip(idx))
+            if target is None:
+                return
+            idx, playhead = target, self.frame_times[target]
+        self.playhead = playhead
+        if idx != self.frame:
+            self.cancel_people()
+            self.frame = idx
+            if decode_preview:
+                self.request_frame_decode(idx)
+            if self.stage == 3 and decode_preview:
+                self._update_coverage()
+                self.wells_rev += 1
+        elif self.frame_preview_failed and decode_preview:
+            self.request_frame_decode(idx)
+        self.touch(rail=False)
+
+    def step(self, delta: int) -> None:
+        if self.source is None or self.frame_count <= 0:
+            return
+        idx = max(0, min(self.frame_count - 1, self.frame + int(delta)))
+        if idx != self.frame:
+            self.cancel_people()
+        self.frame = idx
+        self.playhead = float(self.frame_times[idx]) if idx < len(self.frame_times) else 0.0
+        self.request_frame_decode(idx)
+        if self.stage == 3:
+            self._update_coverage()
+            self.wells_rev += 1
+        self.touch()
+
+    def set_in(self, seconds: float) -> None:
+        if self.loading:
+            return
+        self._edit_manual_range(self.capture_range.set_in, float(seconds), self.duration)
+        self._sync_range_fields()
+        self.touch()
+
+    def set_out(self, seconds: float) -> None:
+        if self.loading:
+            return
+        self._edit_manual_range(self.capture_range.set_out, float(seconds), self.duration)
+        self._sync_range_fields()
+        self.touch()
+
+    def exclude_span(self, start_s: float, end_s: float) -> None:
+        if self.loading:
+            return
+        self._edit_manual_range(self.capture_range.exclude_span, float(start_s), float(end_s), self.duration)
+        self._sync_range_fields()
+        self.touch()
+
+    def exclude_around_playhead(self, half_width_s: float = 2.0) -> None:
+        if self.duration <= 0.0:
+            return
+        lo, hi = self.range_in, self.range_out
+        span = self.review_clip_span()
+        if span is not None and self.frame_times:
+            lo = max(lo, float(self.frame_times[span[0]]))
+            hi = min(hi, float(self.frame_times[span[1] - 1]))
+        a = max(lo, self.playhead - half_width_s)
+        b = min(hi, self.playhead + half_width_s)
+        if b > a:
+            self.exclude_span(a, b)
+
+    def reset_range(self) -> None:
+        if self.loading:
+            return
+        self.capture_range.reset(self.duration)
+        self._clip_trims.clear()
+        self._excluded_clips.clear()
+        self._manual_exclusions = None
+        self.suggestion_accepted = False
+        self.density = "all"
+        self.capture_range.density = lf.capture.CaptureDensityMode.ALL
+        self._sync_range_fields()
+        self.touch()
+
+    def accept_suggestion(self) -> None:
+        if self.loading:
+            return
+        if self.suggestion is None or self.suggestion_accepted:
+            return
+        a, b = self.suggestion
+        self._edit_manual_range(self.capture_range.exclude_span, a, b, self.duration)
+        self.suggestion_accepted = True
+        self._sync_range_fields()
+        self.touch()
+
+    def restore_excluded(self) -> None:
+        if self.loading:
+            return
+        if self.suggestion is not None:
+            a, b = self.suggestion
+            self._edit_manual_range(self.capture_range.restore_span, a, b)
+        self.suggestion_accepted = False
+        self._sync_range_fields()
+        self.touch()
+
+    @property
+    def active_density(self) -> str:
+        if not self.clips:
+            return self.density
+        first = int(self.clips[self.active_clip_index()]["start_frame"])
+        return "every2" if any(start == first for start, _ in self.capture_range.clip_density) else "all"
+
+    def set_density(self, mode: str) -> None:
+        if self.loading or self.source is None:
+            return
+        modes = lf.capture.CaptureDensityMode
+        if mode not in ("all", "every2") and not (
+            mode == "distance" and self.odometry and self.odometry.get("times_s")
+        ):
+            return
+        if self.clips:
+            if mode == "distance":
+                return
+            first = int(self.clips[self.active_clip_index()]["start_frame"])
+            overrides = {start: density for start, density in self.capture_range.clip_density if start != first}
+            if mode == "every2":
+                overrides[first] = modes.EVERY_NTH
+            self.density = "all"
+            self.capture_range.density = modes.ALL
+            self.capture_range.every_n = 2
+            self.capture_range.clip_density = sorted(overrides.items())
+        else:
+            self.density = mode
+            self.capture_range.density = {
+                "all": modes.ALL, "every2": modes.EVERY_NTH, "distance": modes.BY_DISTANCE,
+            }[mode]
+            self.capture_range.every_n = 2
+            self.capture_range.min_distance_m = 0.5
+        self._sync_range_fields()
+        self.touch()
+
+    def set_slam_fps(self, fps: float) -> None:
+        clamped = float(max(1.0, min(60.0, round(float(fps)))))
+        if abs(clamped - self.slam_fps) < 1e-6:
+            return
+        self.slam_fps = clamped
+        self.touch(timeline=False)
+
+    def frame_selection_dict(self) -> dict[str, Any]:
+        enabled = bool(
+            self.frame_sel_sharp_only
+            or self.frame_sel_spatial
+            or self.frame_sel_max_frames > 0
+        )
+        return {
+            "enabled": enabled,
+            "sharp_only": bool(self.frame_sel_sharp_only),
+            "min_sharpness_ratio": float(self.frame_sel_min_sharpness_pct) / 100.0,
+            "spatial_select": bool(self.frame_sel_spatial),
+            "max_overlap_pct": float(self.frame_sel_max_overlap_pct),
+            "target_max_frames": int(max(0, self.frame_sel_max_frames)),
+        }
+
+    def toggle_frame_sel_sharp_only(self) -> None:
+        self.frame_sel_sharp_only = not self.frame_sel_sharp_only
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def toggle_frame_sel_spatial(self) -> None:
+        self.frame_sel_spatial = not self.frame_sel_spatial
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def set_frame_sel_min_sharpness_pct(self, pct: float) -> None:
+        clamped = float(max(0.0, min(100.0, round(float(pct)))))
+        if abs(clamped - self.frame_sel_min_sharpness_pct) < 1e-6:
+            return
+        self.frame_sel_min_sharpness_pct = clamped
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def set_frame_sel_max_overlap_pct(self, pct: float) -> None:
+        clamped = float(max(20.0, min(100.0, round(float(pct)))))
+        if abs(clamped - self.frame_sel_max_overlap_pct) < 1e-6:
+            return
+        self.frame_sel_max_overlap_pct = clamped
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def set_frame_sel_max_frames(self, count: float) -> None:
+        clamped = int(max(0, min(2000, round(float(count)))))
+        if clamped == self.frame_sel_max_frames:
+            return
+        self.frame_sel_max_frames = clamped
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def refresh_frame_proposal(self) -> None:
+        if self.session is None or self.slam_phase != "done":
+            return
+        propose_fn = getattr(self.session, "propose_keyframes", None)
+        if not callable(propose_fn):
+            return
+        self._proposal_seq += 1
+        if self._proposal_future is not None and not self._proposal_future.done():
+            return
+        self._submit_frame_proposal()
+
+    def _submit_frame_proposal(self) -> None:
+        if self.session is None or self.slam_phase != "done":
+            return
+        propose_fn = getattr(self.session, "propose_keyframes", None)
+        if not callable(propose_fn):
+            return
+        seq = self._proposal_seq
+        sel = self.frame_selection_dict()
+        self._proposal_inflight_seq = seq
+        if not sel["enabled"]:
+            total = int((self.snap or {}).get("keyframes", 0) or 0)
+            self.frame_proposal = {
+                "total_keyframes": total,
+                "proposed_keyframes": total,
+                "blurry_rejected": 0,
+                "spatial_rejected": 0,
+                "median_sharpness": 0.0,
+            }
+            self._proposal_future = None
+            self._apply_proposed_cameras_to_viewport(None)
+            return
+        # Once sharpness scores are already cached/precomputed, proposal selection is pure in-memory
+        # O(N) C++ (< 1 ms): run inline for zero-frame-latency live frustum scrubbing while dragging.
+        cache_warm = (
+            self._proposal_future is None
+            and isinstance(self.frame_proposal, dict)
+            and float(self.frame_proposal.get("median_sharpness", 0.0) or 0.0) > 0.0
+        )
+        if cache_warm:
+            try:
+                res = propose_fn(
+                    sharp_only=sel["sharp_only"],
+                    min_sharpness_ratio=sel["min_sharpness_ratio"],
+                    spatial_select=sel["spatial_select"],
+                    max_overlap_pct=sel["max_overlap_pct"],
+                    target_max_frames=sel["target_max_frames"],
+                )
+                if isinstance(res, dict):
+                    self.frame_proposal = res
+                    self._apply_proposed_cameras_to_viewport(res.get("selected_camera_ids"))
+                    return
+            except Exception:
+                pass
+        fut = self.pool.submit(
+            propose_fn,
+            sharp_only=sel["sharp_only"],
+            min_sharpness_ratio=sel["min_sharpness_ratio"],
+            spatial_select=sel["spatial_select"],
+            max_overlap_pct=sel["max_overlap_pct"],
+            target_max_frames=sel["target_max_frames"],
+        )
+        fut.add_done_callback(lambda _f: lf.ui.request_redraw())
+        self._proposal_future = fut
+
+    def _poll_frame_proposal(self) -> bool:
+        if self._proposal_future is None or not self._proposal_future.done():
+            return False
+        fut, self._proposal_future = self._proposal_future, None
+        try:
+            res = fut.result()
+            if isinstance(res, dict):
+                self.frame_proposal = res
+                self._apply_proposed_cameras_to_viewport(res.get("selected_camera_ids"))
+        except Exception:
+            pass
+        if self._proposal_seq > self._proposal_inflight_seq:
+            self._submit_frame_proposal()
+        return True
+
+    def kept_indices(self) -> list[int]:
+        if self.frame_count <= 0 or not self.frame_times:
+            return []
+        return list(self.source.select_frames(self.capture_range)) if self.source is not None else []
+
+    def kept_count(self) -> int:
+        return len(self.kept_indices())
+
+    def kept_set(self) -> set[int]:
+        return set(self.kept_indices())
+
+    def _copy_capture_range(self):
+        rng = lf.capture.CaptureRange()
+        rng.in_time = self.capture_range.in_time
+        rng.out_time = self.capture_range.out_time
+        rng.excluded_spans = list(self.capture_range.excluded_spans)
+        rng.density = self.capture_range.density
+        rng.clip_density = list(self.capture_range.clip_density)
+        rng.every_n = self.capture_range.every_n
+        rng.min_distance_m = self.capture_range.min_distance_m
+        rng.min_angle_deg = self.capture_range.min_angle_deg
+        rng.target_fps = self.capture_range.target_fps
+        return rng
+
+    # ------------------------------------------------------------------ Stage 3: Unified Masking
+    def _lens_shape(self, lens: int) -> tuple[int, int]:
+        frame = self.displayed[1] if lens == 0 else self.displayed[2]
+        if frame is not None:
+            h, w = int(frame.shape[0]), int(frame.shape[1])
+            limit = mk.PREVIEW_PX if self.lens_count > 1 else MONO_FRAME_PREVIEW_MAX_DIM
+            scale = min(1.0, limit / max(h, w))
+            return max(1, round(h * scale)), max(1, round(w * scale))
+        c = self.circles[lens] if lens < len(self.circles) else None
+        if c is not None:
+            return int(c.shape[0]), int(c.shape[1])
+        return (mk.PREVIEW_PX, mk.PREVIEW_PX)
+
+    def _brush_radius_fraction(self, extent: int) -> float:
+        return self.brush_px / max(1, min(extent, mk.PREVIEW_PX))
+
+    def _mask_clip(self, frame: int) -> int:
+        return int(self.source.clip_index_for_frame(frame)) if len(self.clips) > 1 else 0
+
+    def _sam_enabled_in_clip(self, clip: int) -> bool:
+        if len(self.clips) > 1:
+            return self.sam_clip_enabled.get(clip, False)
+        return bool(self.mask_presets.get("operator"))
+
+    def sam_enabled_for(self, frame: int) -> bool:
+        return self._sam_enabled_in_clip(self._mask_clip(frame))
+
+    def has_sam_edit(self) -> bool:
+        clip = self._mask_clip(self.frame)
+        return clip in self.sam_seeds or any(index == clip for index, _ in self.mask_range_jobs)
+
+    def sam_mask_for(self, lens: int, frame_idx: int) -> lf.Tensor | None:
+        if not self.sam_enabled_for(frame_idx):
+            return None
+        h, w = self._lens_shape(lens)
+        key = (lens, frame_idx)
+        single = self.sam_single.get(key)
+        job = self.mask_range_jobs.get((self._mask_clip(frame_idx), lens))
+        tracked = mk.valid_to_masked(job.preview_mask(int(frame_idx)), h, w) if job is not None else None
+        erase = self.frame_erase.get(key)
+        if tracked is None and erase is None:
+            return single
+        if single is None and erase is None:
+            return tracked
+        return lf.capture.combine_paint_masked_u8(h, w, tracked, single, erase)
+
+    def _static_paint_for(self, frame: int, *, create=False):
+        if len(self.clips) <= 1:
+            return self.static_paint
+        index = self._mask_clip(frame)
+        if create:
+            return self.clip_paint.setdefault(index, [None, None])
+        return self.clip_paint.get(index, (None, None))
+
+    def user_paint(self, lens: int, frame_idx: int, *, include_people: bool = False) -> lf.Tensor | None:
+        st = self._static_paint_for(frame_idx)[lens]
+        add = self.frame_add.get((lens, frame_idx))
+        erase = self.frame_erase.get((lens, frame_idx))
+        people = self.people_preview_for(lens, frame_idx) if include_people else None
+        if people is not None:
+            add = self._merge_people_paint(lens, add, people)
+        if add is None and erase is None:
+            return st
+        if st is None and erase is None:
+            return add
+        if st is None and add is None:
+            return None
+        h, w = self._lens_shape(lens)
+        return lf.capture.combine_paint_masked_u8(h, w, st, add, erase)
+
+    def has_static_paint(self) -> bool:
+        return any(mk.any_nonzero(p) for p in self._static_paint_for(self.frame))
+
+    def has_frame_paint(self) -> bool:
+        return any(mk.any_nonzero(m) for m in self.frame_add.values()) or any(
+            mk.any_nonzero(m) for m in self.frame_erase.values()
+        )
+
+    def tracked_mask_count(self) -> int:
+        total = 0
+        clip = self._mask_clip(self.frame)
+        for (index, _), job in self.mask_range_jobs.items():
+            if index != clip:
+                continue
+            try:
+                total += int(job.mask_count()) if hasattr(job, "mask_count") else len(job.mask_paths())
+            except Exception:
+                pass
+        return total
+
+    def per_frame_mask_keys(self) -> set[tuple[int, int]]:
+        keys = {k for k, v in self.frame_add.items() if mk.any_nonzero(v)}
+        keys |= {k for k, v in self.sam_single.items() if self.sam_enabled_for(k[1]) and mk.any_nonzero(v)}
+        return keys
+
+    def mask_range_coverage_entries(self) -> list[dict[str, Any]]:
+        clip = self._mask_clip(self.frame)
+        if not self.sam_enabled_for(self.frame):
+            return []
+        key = self._active_range_job
+        if key is None or key[0] != clip:
+            key = next((key for key in self.mask_range_jobs if key[0] == clip), None)
+        job = self.mask_range_jobs.get(key)
+        if job is None:
+            return []
+        try:
+            return list(job.coverage())
+        except Exception:
+            return []
+
+    def _update_coverage(self) -> None:
+        for lens in range(min(2, self.lens_count)):
+            h, w = self._lens_shape(lens)
+            circ = self.circles[lens] if self.mask_presets.get("circle", True) else None
+            occ = self.occluders[lens] if self.mask_presets.get("rim", False) else None
+            op = self.sam_mask_for(lens, self.frame)
+            pnt = self.user_paint(lens, self.frame)
+            self.coverage[lens] = mk.coverage(h, w, circ, occ, op, pnt)
+
+    def mask_edit_locked(self) -> bool:
+        return self.people_proposal is not None or self._people_range is not None
+
+    def set_mask_tool(self, tool: str) -> None:
+        if self.mask_edit_locked() or tool not in ("sam", "box", "paint", "erase"):
+            return
+        self.brush_end()
+        self.mask_tool = tool
+        if tool not in ("paint", "erase"):
+            self.brush_cursor = None
+        self.wells_rev += 1
+        self.touch()
+
+    def set_paint_scope(self, scope: str) -> None:
+        if not self.mask_edit_locked() and scope in ("static", "frame"):
+            self.brush_end()
+            self.paint_scope = scope
+            self.touch()
+
+    def set_brush_px(self, px: float) -> None:
+        self.brush_px = float(max(4.0, min(48.0, px)))
+        self.wells_rev += 1
+        self.touch()
+
+    def clear_paint(self) -> None:
+        if self.mask_edit_locked() or self.loading or self.source is None or self.slam_phase != "ready":
+            return
+        self.brush_end()
+        scope, frame = self.paint_scope, self.frame
+        before = tuple(self._brush_buffers(scope, lens, frame) for lens in range(min(2, self.lens_count)))
+        if not any(buffer is not None for buffers in before for buffer in buffers):
+            return
+        after = tuple((None,) * len(buffers) for buffers in before)
+
+        def restore(owner, values):
+            for lens, buffers in enumerate(values):
+                owner._restore_brush_stroke(scope, lens, frame, buffers)
+
+        restore(self, after)
+        self._record_mask_edit(
+            "capture.btn_clear", restore, before, after,
+            sum(buffer.numel for buffers in before for buffer in buffers if buffer is not None),
+        )
+        self._update_coverage()
+        self.wells_rev += 1
+        self.lanes_rev += 1
+        self.touch()
+
+    def clear_sam(self) -> None:
+        if self.mask_edit_locked() or self.loading:
+            return
+        clip = self._mask_clip(self.frame)
+        points = {key: list(val) for key, val in self.sam_points.items() if self._mask_clip(key[1]) == clip}
+        boxes = {key: val for key, val in self.sam_boxes.items() if self._mask_clip(key[1]) == clip}
+        singles = {key: val for key, val in self.sam_single.items() if self._mask_clip(key[1]) == clip}
+        seed = self.sam_seeds.get(clip)
+        enabled = self.sam_clip_enabled.get(clip) if len(self.clips) > 1 else bool(self.mask_presets.get("operator"))
+        had_prompt_state = bool(points or boxes or singles or seed is not None)
+        if self._active_range_job is not None and self._active_range_job[0] == clip:
+            self.cancel_mask_range()
+            self.mask_range_status = {}
+        if self.sam.key is not None and self._mask_clip(self.sam.key[1]) == clip:
+            self.sam.close()
+        for key in [key for key in self.mask_range_jobs if key[0] == clip]:
+            self.mask_range_jobs.pop(key)
+
+        def apply_sam_state(owner, state):
+            st_points, st_boxes, st_singles, st_seed, st_enabled = state
+            if owner.sam.key is not None and owner._mask_clip(owner.sam.key[1]) == clip:
+                owner.sam.close()
+            for edits in (owner.sam_points, owner.sam_boxes, owner.sam_single):
+                for key in [key for key in edits if owner._mask_clip(key[1]) == clip]:
+                    edits.pop(key)
+            for key, val in st_points.items():
+                owner.sam_points[key] = list(val)
+            owner.sam_boxes.update(st_boxes)
+            owner.sam_single.update(st_singles)
+            if st_seed is None:
+                owner.sam_seeds.pop(clip, None)
+            else:
+                owner.sam_seeds[clip] = st_seed
+            if len(owner.clips) > 1:
+                if st_enabled is None:
+                    owner.sam_clip_enabled.pop(clip, None)
+                else:
+                    owner.sam_clip_enabled[clip] = st_enabled
+            else:
+                owner.mask_presets["operator"] = bool(st_enabled)
+
+        before = (points, boxes, singles, seed, enabled)
+        after = ({}, {}, {}, None, None if len(self.clips) > 1 else False)
+        apply_sam_state(self, after)
+        if had_prompt_state and self.source is not None and self.slam_phase == "ready":
+            self._record_mask_edit(
+                "capture.btn_clear", apply_sam_state, before, after,
+                sum(mask.numel for mask in singles.values() if mask is not None),
+            )
+        self._update_coverage()
+        self.wells_rev += 1
+        self.lanes_rev += 1
+        self.touch()
+
+    def _stamp(self, lens: int, p0: tuple[float, float], p1: tuple[float, float]) -> None:
+        h, w = self._lens_shape(lens)
+        clip = self.circles[lens] if self.mask_presets.get("circle", True) else None
+        radius = self._brush_radius_fraction(max(h, w))
+        erase = self.mask_tool == "erase"
+        if self.paint_scope == "static":
+            paint = self._static_paint_for(self.frame, create=True)
+            buf = mk.paint_buffer_for_frame(paint[lens], h, w)
+            paint[lens] = buf
+            mk.stamp_segment(buf, p0, p1, radius, not erase, clip)
+        else:
+            key = (lens, self.frame)
+            if erase:
+                if key in self.frame_add:
+                    self.frame_add[key] = mk.paint_buffer_for_frame(self.frame_add[key], h, w)
+                    mk.stamp_segment(self.frame_add[key], p0, p1, radius, False, clip)
+                ebuf = mk.paint_buffer_for_frame(self.frame_erase.get(key), h, w)
+                self.frame_erase[key] = ebuf
+                mk.stamp_segment(ebuf, p0, p1, radius, True, clip)
+            else:
+                abuf = mk.paint_buffer_for_frame(self.frame_add.get(key), h, w)
+                self.frame_add[key] = abuf
+                mk.stamp_segment(abuf, p0, p1, radius, True, clip)
+                if key in self.frame_erase:
+                    self.frame_erase[key] = mk.paint_buffer_for_frame(self.frame_erase[key], h, w)
+                    mk.stamp_segment(self.frame_erase[key], p0, p1, radius, False, clip)
+
+    def _record_mask_edit(self, label, apply, before, after, estimated_bytes=0) -> None:
+        owner = weakref.ref(self)
+        identity = self._mask_edit_identity
+
+        def restore(value):
+            controller = owner()
+            if controller is None or controller._mask_edit_identity is not identity:
+                return
+            if controller.loading or controller.mask_edit_locked() or controller.slam_phase in ("starting", "running", "finishing"):
+                raise RuntimeError(lf.ui.tr("projects.gallery.error.busy"))
+            if controller.slam_phase != "ready":
+                return
+            apply(controller, value)
+            controller._update_coverage()
+            controller.wells_rev += 1
+            controller.lanes_rev += 1
+            controller.touch()
+
+        lf.undo.push(lf.ui.tr(label), lambda: restore(before), lambda: restore(after),
+                     scope="capture_mask", estimated_bytes=estimated_bytes)
+
+    def _brush_buffers(self, scope, lens, frame):
+        if scope == "static":
+            return (self._static_paint_for(frame)[lens],)
+        key = (lens, frame)
+        return self.frame_add.get(key), self.frame_erase.get(key)
+
+    def _set_brush_buffers(self, scope, lens, frame, buffers):
+        if scope == "static":
+            paint = self._static_paint_for(frame, create=True)
+            paint[lens] = buffers[0]
+            if len(self.clips) > 1 and not any(mask is not None for mask in paint):
+                self.clip_paint.pop(self._mask_clip(frame), None)
+            return
+        key = (lens, frame)
+        for masks, buffer in zip((self.frame_add, self.frame_erase), buffers):
+            if buffer is None:
+                masks.pop(key, None)
+            else:
+                masks[key] = buffer
+
+    def brush_start(self, lens: int, u: float, v: float) -> None:
+        if self.loading or self.mask_edit_locked() or not self.mask_frame_is_kept(self.frame):
+            return
+        self.cancel_people()
+        self.brush_end()
+        p = (u, v)
+        scope, frame = self.paint_scope, self.frame
+        label = "capture.mask_erase" if self.mask_tool == "erase" else "capture.mask_brush"
+        before = self._brush_buffers(scope, lens, frame)
+        if scope == "static" and self.mask_tool == "erase" and before[0] is None:
+            return
+        # Later strokes edit private copies so the shared undo entries stay immutable.
+        self._set_brush_buffers(scope, lens, frame, tuple(t.clone() if t is not None else None for t in before))
+        self._stroke_history = (scope, lens, frame, label, before)
+        self._stroke = (lens, p)
+        self._stamp(lens, p, p)
+        self.brush_cursor = (lens, u, v)
+        self._after_stamp(lens)
+
+    def brush_to(self, lens: int, u: float, v: float) -> None:
+        if self.loading:
+            return
+        if self._stroke is None:
+            return
+        scope, _, frame, label, _ = self._stroke_history
+        tool_label = "capture.mask_erase" if self.mask_tool == "erase" else "capture.mask_brush"
+        if frame != self.frame or scope != self.paint_scope or label != tool_label:
+            self.brush_end()
+            return
+        slens, last = self._stroke
+        p = (u, v)
+        self._stamp(slens, last, p)
+        self._stroke = (slens, p)
+        self.brush_cursor = (slens, u, v)
+        self._after_stamp(slens)
+
+    def brush_end(self) -> None:
+        if self._stroke is None:
+            return
+        self._stroke = None
+        history, self._stroke_history = self._stroke_history, None
+        if history is not None:
+            scope, lens, frame, label, before = history
+            after = self._brush_buffers(scope, lens, frame)
+            self._record_mask_edit(
+                label, lambda owner, value: owner._restore_brush_stroke(scope, lens, frame, value),
+                before, after, sum(t.numel for t in (*before, *after) if t is not None),
+            )
+        self.lanes_rev += 1
+        self._update_coverage()
+        self.touch()
+
+    def _restore_brush_stroke(self, scope, lens, frame, buffers) -> None:
+        self._set_brush_buffers(scope, lens, frame, buffers)
+        self.paint_rev[lens] += 1
+
+    def _after_stamp(self, lens: int) -> None:
+        self.paint_rev[lens] += 1
+        if self.timeline_handle is not None:
+            self.timeline_handle.request_update()
+
+    def set_brush_cursor(self, lens: int | None, u: float, v: float) -> None:
+        if self.mask_edit_locked() or self.mask_tool not in ("paint", "erase"):
+            return
+        cursor = None if lens is None else (lens, u, v)
+        if cursor == self.brush_cursor:
+            return
+        self.brush_cursor = cursor
+        if self.timeline_handle is not None:
+            self.timeline_handle.request_update()
+
+    def set_mask_preset(self, name: str, enabled: bool) -> None:
+        if self.loading:
+            return
+        if name not in self.mask_presets:
+            return
+        if name == "operator" and len(self.clips) > 1:
+            clip = self._mask_clip(self.frame)
+            if self.sam_clip_enabled.get(clip, False) == enabled:
+                return
+            if enabled:
+                self.sam_clip_enabled[clip] = True
+            else:
+                self.sam_clip_enabled.pop(clip, None)
+        elif self.mask_presets[name] == enabled:
+            return
+        else:
+            self.mask_presets[name] = enabled
+        self._update_coverage()
+        self.wells_rev += 1
+        self.lanes_rev += 1
+        self.touch()
+
+    def toggle_mask_overlay(self) -> None:
+        self.mask_show = not self.mask_show
+        self.wells_rev += 1
+        self.touch()
+
+    def set_mask_alpha(self, value: float) -> None:
+        self.mask_alpha = float(max(0.0, min(1.0, value)))
+        self.wells_rev += 1
+        self.touch()
+
+    def mask_click(self, lens: int, x: float, y: float, positive: bool = True) -> None:
+        if self.loading or self.mask_edit_locked() or not self.mask_frame_is_kept(self.frame):
+            return
+        if self.source is None or self.slam_phase != "ready":
+            return
+        key = (lens, self.frame)
+        pts = self.sam_points.setdefault(key, [])
+        pts.append((float(x), float(y), bool(positive)))
+        self.sam_seeds[self._mask_clip(self.frame)] = (lens, self.frame)
+        self.set_mask_preset("operator", True)
+        self._submit_sam_preview(lens, self.frame)
+
+    def mask_box(self, lens: int, x0: float, y0: float, x1: float, y1: float) -> None:
+        if self.loading or self.mask_edit_locked() or not self.mask_frame_is_kept(self.frame):
+            return
+        if self.source is None or self.slam_phase != "ready":
+            return
+        bx0, bx1 = sorted((max(0.0, min(1.0, float(x0))), max(0.0, min(1.0, float(x1)))))
+        by0, by1 = sorted((max(0.0, min(1.0, float(y0))), max(0.0, min(1.0, float(y1)))))
+        if (bx1 - bx0) < 0.01 or (by1 - by0) < 0.01:
+            return
+        key = (lens, self.frame)
+        self._edit_mask_box(key, (bx0, by0, bx1, by1))
+
+    def _current_mask_box_key(self):
+        seed = self.sam_seeds.get(self._mask_clip(self.frame))
+        if seed is not None and seed[1] == self.frame and seed in self.sam_boxes:
+            return seed
+        return next(((lens, self.frame) for lens in range(self.lens_count)
+                     if (lens, self.frame) in self.sam_boxes), None)
+
+    def has_mask_box(self) -> bool:
+        return self._current_mask_box_key() is not None
+
+    def remove_mask_box(self) -> None:
+        if self.mask_edit_locked() or self.loading or self.source is None or self.slam_phase != "ready":
+            return
+        key = self._current_mask_box_key()
+        if key is not None:
+            self._edit_mask_box(key, None)
+
+    def _edit_mask_box(self, key, box) -> None:
+        clip = self._mask_clip(key[1])
+        seed = self.sam_seeds.get(clip)
+        points = tuple(self.sam_points.get(key, ()))
+        before = (self.sam_boxes.get(key), self.sam_single.get(key), seed, points)
+        if before[0] == box:
+            return
+        if box is not None or self.sam_points.get(key):
+            seed = key
+        elif seed == key:
+            seed = None
+        after = (box, None, seed, points)
+        self._restore_mask_box(key, after)
+        mask = before[1]
+        self._record_mask_edit(
+            "capture.remove_box" if box is None else "capture.tool_box",
+            lambda owner, value: owner._restore_mask_box(key, value),
+            before, after, mask.numel if mask is not None else 0,
+        )
+        self._update_coverage()
+        self.wells_rev += 1
+        self.lanes_rev += 1
+        self.touch()
+
+    def _restore_mask_box(self, key, state) -> None:
+        lens, frame = key
+        box, mask, seed, points = state
+        clip = self._mask_clip(frame)
+        if tuple(self.sam_points.get(key, ())) != points:
+            mask = None
+            seed = self.sam_seeds.get(clip)
+        if self.sam.key == key or (frame == self.frame and self.sam.phase == "queued"):
+            self.sam.close()
+        if box is None:
+            self.sam_boxes.pop(key, None)
+        else:
+            self.sam_boxes[key] = box
+        if mask is None:
+            self.sam_single.pop(key, None)
+        else:
+            self.sam_single[key] = mask
+        if seed is None:
+            self.sam_seeds.pop(clip, None)
+        else:
+            self.sam_seeds[clip] = seed
+        if frame == self.frame and (box is not None or self.sam_points.get(key)):
+            if box is not None:
+                self.set_mask_preset("operator", True)
+            if mask is None:
+                self._submit_sam_preview(lens, frame)
+
+    def _sam_preview_input(self, lens: int, frame_idx: int):
+        source = self.source
+        if source.kind == "video":
+            displayed_idx, *frames = self.displayed
+            return frames[lens] if displayed_idx == frame_idx and lens < len(frames) else None
+        if source.kind == "image_folder":
+            return source.image_frame_path(lens, frame_idx)
+        return bytes(source.read_encoded(lens, frame_idx))
+
+    def _submit_sam_preview(self, lens: int, frame_idx: int) -> None:
+        if self.mask_edit_locked():
+            return
+        self.cancel_people()
+        key = (lens, frame_idx)
+        pts = list(self.sam_points.get(key, []))
+        box = self.sam_boxes.get(key)
+        source = self.source
+        image = self._sam_preview_input(lens, frame_idx)
+        if image is None:
+            return
+        out_shape = self._lens_shape(lens)
+        self.sam.phase = "queued"
+        self.sam.error = ""
+
+        def _submit():
+            if (self.source is not source or self.mask_edit_locked()
+                    or self.sam_boxes.get(key) != box or self.sam_points.get(key, []) != pts):
+                return
+            try:
+                self.sam.submit(lens, frame_idx, image, pts, box, out_shape)
+            except Exception as error:
+                self.sam.phase = "error"
+                self.sam.error = str(error)
+            self.wells_rev += 1
+            self.touch()
+
+        self.post(_submit)
+        self.wells_rev += 1
+        self.touch()
+
+    def _poll_sam(self) -> bool:
+        worker_was_busy = self.sam.busy
+        people_was_active = self.people_proposal is not None
+        updated = (self.sam.request or self.sam.busy) and self.sam.poll()
+        changed = self._poll_people_proposal(updated)
+        if updated and not people_was_active:
+            if self.sam.mask is not None and self.sam.key is not None:
+                self.sam_single[self.sam.key] = self.sam.mask
+                self._update_coverage()
+                self.wells_rev += 1
+                self.lanes_rev += 1
+            changed = True
+        changed |= worker_was_busy != self.sam.busy
+        if self._people_range is not None:
+            changed |= self._poll_people_range()
+        elif self._active_range_job is not None:
+            job = self.mask_range_jobs.get(self._active_range_job)
+            if job is not None:
+                st = job.status()
+                prev_completed = self.mask_range_status.get("completed", -1)
+                prev_done = self.mask_range_status.get("done", False)
+                changed |= st != self.mask_range_status
+                self.mask_range_status = st
+                if st.get("completed", 0) != prev_completed or st.get("done", False) != prev_done:
+                    self._update_coverage()
+                    self.wells_rev += 1
+                    self.lanes_rev += 1
+                if st.get("done", False):
+                    self._active_range_job = None
+                    if st.get("error"):
+                        self.error = lf.ui.tr("capture.err_mask_tracking").format(error=st["error"])
+        if changed:
+            self.touch()
+        return changed
+
+    def can_track_mask_range(self) -> bool:
+        key = self.sam_seeds.get(self._mask_clip(self.frame))
+        return bool(not self.loading and self.slam_phase == "ready" and self.source is not None
+                    and self.people_proposal is None and self._active_range_job is None and not self.sam.busy
+                    and key is not None and self.mask_frame_is_kept(key[1])
+                    and (self.sam_points.get(key) or self.sam_boxes.get(key)))
+
+    def apply_mask_range(
+        self,
+        lens: int | None = None,
+        seed_frame: int | None = None,
+        frame_window: tuple[int, int] | None = None,
+        direction: str = "both",
+    ) -> bool:
+        if self.loading or self.source is None or self.slam_phase != "ready":
+            return False
+        if self.people_proposal is not None or self._active_range_job is not None:
+            return False
+        current_clip = self._mask_clip(self.frame)
+        default_lens, default_frame = self.sam_seeds.get(current_clip, (0, self.frame))
+        key = (int(default_lens if lens is None else lens), int(default_frame if seed_frame is None else seed_frame))
+        lens, seed_frame = key
+        if not self.mask_frame_is_kept(seed_frame):
+            return False
+        clip = self._mask_clip(seed_frame)
+        if len(self.clips) > 1:
+            first, stop = self._clip_span(clip)
+            low, high = frame_window if frame_window is not None else (first, stop - 1)
+            frame_window = (max(first, low), min(stop - 1, high))
+            if not frame_window[0] <= seed_frame <= frame_window[1]:
+                return False
+        pts = self.sam_points.get(key, [])
+        box = self.sam_boxes.get(key)
+        if not pts and box is None:
+            self.error = lf.ui.tr("capture.err_need_sam_seed")
+            self.touch()
+            return False
+
+        self.sam.close()
+        self.error = ""
+        pts_arg = [[float(x), float(y), 1.0 if pos else 0.0] for (x, y, pos) in pts]
+        box_arg = [float(box[0]), float(box[1]), float(box[2]), float(box[3])] if box is not None else None
+        try:
+            job = self._launch_mask_range(lens, seed_frame, frame_window, selection=self.capture_range,
+                                          points=pts_arg, box=box_arg, direction=direction)
+            self.mask_range_jobs[(clip, lens)] = job
+            self._active_range_job = (clip, lens)
+            self.mask_range_status = job.status()
+            self._enable_tracked_clip(clip)
+            self.lanes_rev += 1
+            self.touch()
+            return True
+        except Exception as error:
+            self.error = lf.ui.tr("capture.err_mask_tracking_failed").format(error=error)
+            self.touch()
+            return False
+
+    def _launch_mask_range(self, lens, seed_frame, frame_window, *, selection, **prompt):
+        reviewed = prompt.get("reviewed_border_offset") is not None
+        return lf.capture.mask_range(
+            source=self.source, range=selection, lens=lens, seed_frame=seed_frame,
+            frame_window=frame_window, dilation=8,
+            apply_lens_circle=not reviewed and self.mask_presets.get("circle", True) and self.is_fisheye,
+            circle_radius_fraction=mk.ENGINE_CIRCLE_FRAC, preview_mask_size=mk.PREVIEW_PX,
+            cache_dir=_work_root(), **prompt,
+        )
+
+    def _enable_tracked_clip(self, clip: int) -> None:
+        if len(self.clips) > 1:
+            self.sam_clip_enabled[clip] = True
+        else:
+            self.mask_presets["operator"] = True
+
+    def cancel_mask_range(self) -> None:
+        if self._people_range is not None:
+            self._people_range.cancel()
+            self.touch()
+            return
+        if self._active_range_job is not None:
+            job = self.mask_range_jobs.get(self._active_range_job)
+            if job is not None:
+                try:
+                    job.cancel()
+                except Exception:
+                    pass
+            self._active_range_job = None
+            self.touch()
+
+    def build_mask_spec(self):
+        spec = mk.build_capture_mask_spec(
+            enable_lens_circle=bool(self.mask_presets.get("circle", True) and self.is_fisheye),
+            enable_rim_occluder=bool(self.mask_presets.get("rim", False) and self.is_fisheye),
+            lens_count=self.lens_count,
+            lens_shapes=[self._lens_shape(l) for l in range(min(2, self.lens_count))],
+            static_paint=self.static_paint,
+            clip_paint=[(self._clip_span(i), paint) for i, paint in self.clip_paint.items()],
+            frame_add=self.frame_add,
+            frame_erase=self.frame_erase,
+            sam_single_masks={key: mask for key, mask in self.sam_single.items() if self.sam_enabled_for(key[1])},
+            range_jobs={key: job for key, job in self.mask_range_jobs.items() if self._sam_enabled_in_clip(key[0])},
+            rim_occluders=self.occluders,
+        )
+        dropped = list(getattr(self, "dropped_mask_paths", []) or [])
+        if dropped and spec is not None:
+            for idx, mpath in enumerate(dropped):
+                p = Path(mpath)
+                if p.is_dir() and hasattr(spec, "load_mask_directory"):
+                    lens = idx if len(dropped) > 1 else 0
+                    spec.load_mask_directory(lens, str(p))
+                elif p.is_file() and hasattr(spec, "set_static_lens_mask_file"):
+                    lens = idx if len(dropped) > 1 else 0
+                    spec.set_static_lens_mask_file(lens, str(p))
+        return spec
+
+    def mask_summary(self, *, all_clips: bool = False) -> str:
+        parts = []
+        if self.mask_presets.get("circle") and self.is_fisheye:
+            parts.append("Lens circle")
+        if self.mask_presets.get("rim") and self.is_fisheye:
+            parts.append("rim")
+        static_paint = (self.static_paint, *self.clip_paint.values()) if all_clips else (
+            self._static_paint_for(self.frame),)
+        if any(mk.any_nonzero(mask) for paint in static_paint for mask in paint):
+            parts.append("static paint")
+        if self.has_frame_paint():
+            parts.append("frame paint")
+        if all_clips:
+            has_tracked = any(self._sam_enabled_in_clip(clip) for clip, _ in self.mask_range_jobs)
+            has_preview = any(self.sam_enabled_for(frame) for _, frame in self.sam_single)
+            if has_tracked or has_preview:
+                parts.append("SAM 2")
+        elif self.sam_enabled_for(self.frame):
+            tracked = self.tracked_mask_count()
+            if tracked > 0:
+                parts.append(f"SAM 2 ({tracked} frames)")
+            elif any((lens, self.frame) in self.sam_single for lens in range(self.lens_count)):
+                parts.append("SAM 2")
+        return " · ".join(parts) if parts else "None"
+
+    # ------------------------------------------------------------------ Keymap & Tick
+    def _dispatch_capture_action(self, action) -> bool:
+        A = lf.keymap.Action
+        if action == A.CAPTURE_TOGGLE_TIMELINE and self.capture_path:
+            self.toggle_timeline()
+            return True
+        if self.slam_phase != "ready" or self.source is None:
+            return False
+        if self.stage == 3 and action in (A.UNDO, A.REDO):
+            if self.mask_edit_locked():
+                return True
+            self.brush_end()
+            if action == A.UNDO:
+                if not lf.undo.can_undo():
+                    return False
+                lf.undo.undo()
+                return True
+            if not lf.undo.can_redo():
+                return False
+            lf.undo.redo()
+            return True
+        if action == A.CAPTURE_TOGGLE_MASK_OVERLAY and self.stage == 3:
+            self.toggle_mask_overlay()
+            return True
+        if action == A.CAPTURE_MASK_BRUSH and self.stage == 3:
+            self._mask_key("paint")
+            return True
+        if action == A.CAPTURE_MASK_ERASE and self.stage == 3:
+            self._mask_key("erase")
+            return True
+        if action == A.CAPTURE_EXCLUDE_SPAN and self.stage == 2:
+            self.exclude_around_playhead()
+            return True
+        return False
+
+    def _mask_key(self, tool: str) -> None:
+        now = time.monotonic()
+        if now - self._last_mask_key < 0.2:
+            return
+        self._last_mask_key = now
+        self.set_mask_tool(tool)
+
+    def on_global_key(self, logical_key: int, physical_key: int, mods: int, repeat: bool) -> bool:
+        if not self.capture_path or repeat:
+            return False
+        if self.handoff_phase == "handed_off":
+            return False
+        try:
+            keymap = lf.keymap
+            if keymap.is_capturing():
+                return False
+            action = keymap.get_action_for_key(keymap.ToolMode.CAPTURE, int(logical_key), int(mods))
+            if action != keymap.Action.NONE and self._dispatch_capture_action(action):
+                return True
+            if self.slam_phase == "ready" and self.source is not None and mods == 0:
+                if logical_key == int(lf.ui.Key.I) and self.stage == 2:
+                    self.set_clip_edge("in", self.playhead)
+                    return True
+                if logical_key == int(lf.ui.Key.O) and self.stage == 2:
+                    self.set_clip_edge("out", self.playhead)
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def on_rml_key(self, event) -> None:
+        if not self.capture_path:
+            return
+        target = event.target()
+        while target is not None:
+            if target.tag_name.lower() in ("input", "textarea", "select"):
+                return
+            if target.has_attribute("contenteditable"):
+                return
+            target = target.parent()
+        try:
+            ki = int(event.get_parameter("key_identifier", "0"))
+            code = native_key(ki)
+            if code is None:
+                return
+            mods = 0
+            if event.get_bool_parameter("shift_key", False):
+                mods |= int(lf.keymap.Modifier.SHIFT)
+            if event.get_bool_parameter("ctrl_key", False):
+                mods |= int(lf.keymap.Modifier.CTRL)
+            if event.get_bool_parameter("alt_key", False):
+                mods |= int(lf.keymap.Modifier.ALT)
+            if event.get_bool_parameter("meta_key", False):
+                mods |= int(lf.keymap.Modifier.SUPER)
+            action = lf.keymap.get_action_for_key(lf.keymap.ToolMode.CAPTURE, code, mods)
+            if action != lf.keymap.Action.NONE and self._dispatch_capture_action(action):
+                event.stop_propagation()
+                return
+            if self.timeline_mode == "match" and mods == 0 and code == ord("R"):
+                if not self.hold_ref:
+                    self.hold_ref = True
+                    self.match_rev += 1
+                    self.touch(rail=False)
+                event.stop_propagation()
+                return
+            if self.slam_phase == "ready" and mods == 0 and self.stage == 2:
+                if code == ord("I"):
+                    self.set_clip_edge("in", self.playhead)
+                    event.stop_propagation()
+                elif code == ord("O"):
+                    self.set_clip_edge("out", self.playhead)
+                    event.stop_propagation()
+        except Exception:
+            pass
+
+    def on_rml_keyup(self, event) -> None:
+        if not self.hold_ref:
+            return
+        try:
+            ki = int(event.get_parameter("key_identifier", "0"))
+            code = native_key(ki)
+            if code == ord("R"):
+                self.hold_ref = False
+                self.match_rev += 1
+                self.touch(rail=False)
+                event.stop_propagation()
+        except Exception:
+            pass
+
+    def set_hold_ref(self, active: bool) -> None:
+        active = bool(active)
+        if active != self.hold_ref:
+            self.hold_ref = active
+            self.match_rev += 1
+            self.touch(rail=False)
+
+    def post(self, fn) -> None:
+        self._posted.append(fn)
+        lf.ui.request_redraw()
+
+    def tick(self) -> None:
+        while self._posted:
+            fn = self._posted.pop(0)
+            try:
+                fn()
+            except Exception as error:
+                self.error = str(error)
+
+        now = time.monotonic()
+        if now - self._last_tick < 0.004:
+            # A settled frame may be the only update that wakes an idle viewport.
+            if self._poll_frame_decode():
+                self.touch()
+            return
+        self._last_tick = now
+
+        if self._handoff_scene_stale():
+            self._discard_stale_handoff()
+            return
+
+        changed = self._poll_jobs()
+        changed |= self._poll_frame_decode()
+
+        changed |= self._poll_sam()
+        changed |= self._poll_slam_stop()
+        if self.session is not None and self.slam_phase in ("starting", "running", "finishing", "done"):
+            if self.slam_phase != "done" or now - self.finished_at < 6.0:
+                if self._poll_slam():
+                    changed = True
+            elif self.publisher is not None and self.publisher.name:
+                self.publisher.tick_visuals()
+
+        self._update_collapse()
+        changed |= self._poll_frame_proposal()
+        self._poll_handoff()
+        if self.camera.update():
+            changed = True
+        if changed:
+            self.touch()
+
+        busy = (
+            self.loading
+            or self.camera.mode in ("tween", "orbit", "chase")
+            or self.sam.busy
+            or self._active_range_job is not None
+            or self.slam_phase in ("starting", "running", "finishing")
+            or self.handoff_phase in ("exporting", "loading", "settling")
+            or self._proposal_future is not None
+        )
+        if busy:
+            lf.ui.request_redraw()
+
+    def state(self) -> dict[str, Any]:
+        s = self.snap
+        return {
+            "capture": self.capture_path,
+            "video_paths": list(self.video_paths),
+            "clip_count": len(self.clips),
+            "source_kind": self.source_kind,
+            "stage": self.stage,
+            "status": dict(self.status),
+            "loading": self.loading,
+            "error": self.error,
+            "duration": self.duration,
+            "frame_count": self.frame_count,
+            "lens_count": self.lens_count,
+            "playhead": self.playhead,
+            "frame": self.frame,
+            "range": [self.range_in, self.range_out],
+            "excluded": list(self.excluded),
+            "kept_count": self.kept_count() if self.frame_count > 0 else 0,
+            "suggestion": list(self.suggestion) if self.suggestion else None,
+            "suggestion_accepted": self.suggestion_accepted,
+            "density": self.density,
+            "preview_cloud": self.preview_cloud,
+            "preview_point_count": self.preview_point_count,
+            "odometry_path_m": float(self.odometry["path_length_m"]) if self.odometry else None,
+            "capture_time": str(self.metadata.get("capture_time", "")),
+            "timeline_mode": self.timeline_mode,
+            "timeline_visible": self.timeline_visible,
+            "bottom_dock_collapsed": bool(lf.ui.is_bottom_dock_collapsed()),
+            "mask_tool": self.mask_tool,
+            "paint_scope": self.paint_scope,
+            "mask_presets": dict(self.mask_presets),
+            "mask_coverage": list(self.coverage),
+            "sam_phase": self.sam.phase,
+            "sam_error": self.sam.error,
+            "sam_scores": list(self.sam.scores),
+            "mask_range_status": dict(self.mask_range_status),
+            "tracked_mask_count": self.tracked_mask_count(),
+            "slam_phase": self.slam_phase,
+            "slam_fps": self.slam_fps,
+            "slam_snapshot_phase": s.get("phase"),
+            "frame_selection": self.frame_selection_dict(),
+            "frame_proposal": dict(self.frame_proposal) if self.frame_proposal else None,
+            "slam_state": s.get("state"),
+            "slam_color_mode": self.color_mode,
+            "slam_cutaway_mode": self.cutaway_mode,
+            "slam_visual_opts": dict(self.visual_opts),
+            "slam_keyframes": s.get("keyframes"),
+            "slam_loops": s.get("loop_closures"),
+            "slam_map_points": s.get("map_points"),
+            "lidar_rmse_m": s.get("lidar_rmse_m"),
+            "reprojection_median_px": s.get("reprojection_median_px"),
+            "masked_keypoints_rejected": s.get("masked_keypoints_rejected"),
+            "masked_keypoints_in_mask": s.get("masked_keypoints_in_mask"),
+            "handoff_phase": self.handoff_phase,
+            "dataset_dir": self.dataset_dir,
+            "handoff_counts": dict(self.handoff_counts),
+        }
+
+
+_CONTROLLER: CaptureController | None = None
+
+
+def get() -> CaptureController:
+    global _CONTROLLER
+    if _CONTROLLER is None:
+        _CONTROLLER = CaptureController()
+    return _CONTROLLER

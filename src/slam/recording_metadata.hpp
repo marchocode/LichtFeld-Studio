@@ -3,22 +3,61 @@
 #pragma once
 
 #include "calibration.hpp"
+#include "gpmf_metadata.hpp"
 #include "insv_metadata.hpp"
 #include "osmo_metadata.hpp"
+#include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <slam/recording.hpp>
+#include <vector>
 
 namespace lfs::slam {
+    struct ViMcapMetadata;
+
+    struct DjiRecordingIdentity {
+        std::string serial;
+        uint64_t clip_timestamp_us;
+    };
+
     struct RecordingMetadata {
         std::filesystem::path source;
         CameraVendor detected_vendor = CameraVendor::Auto;
         std::optional<Calibration> tracking_calibration;
         std::shared_ptr<const InsvMetadata> insta360;
+        std::shared_ptr<const GpmfMetadata> gpmf;
+        std::shared_ptr<const ViMcapMetadata> vi_mcap;
         std::vector<osmo::OsmoMetadata> dji_osmo;
+        std::optional<DjiRecordingIdentity> dji_identity;
         nlohmann::json report;
+        std::vector<RecordingPreviewInfo> clip_previews;
     };
+
+    struct ClipTimelineEntry {
+        std::filesystem::path path;
+        double start_time = 0.0;
+        double duration = 0.0;
+        size_t start_frame = 0;
+        size_t frame_count = 1;
+        int width = 0;
+        int height = 0;
+        double fps = 30.0;
+        std::vector<int> stream_indices;
+    };
+
+    // Single authoritative clip timeline & frame-index layout shared by CaptureSource,
+    // monocular Session, and dual-fisheye RigSession so external masks stay frame-accurate
+    // across clip boundaries.
+    [[nodiscard]] std::vector<ClipTimelineEntry> resolveClipTimeline(
+        const nlohmann::json& report,
+        const std::vector<std::filesystem::path>& clip_paths,
+        double fallback_fps = 30.0);
+
+    [[nodiscard]] RecordingPreviewInfo recordingPreviewInfo(const RecordingMetadata& metadata);
 
     RecordingMetadata readRecordingMetadata(const std::filesystem::path& video,
                                             CameraVendor vendor, std::stop_token stop = {});
+    RecordingMetadata readMultiVideoMetadata(
+        const std::vector<std::filesystem::path>& videos, CameraVendor vendor, std::stop_token stop = {},
+        const std::function<RecordingMetadata(const std::filesystem::path&)>& read_clip = {});
 } // namespace lfs::slam

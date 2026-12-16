@@ -196,7 +196,7 @@ namespace lfs::core {
             Modulation, // Sinusoidal background modulation
             Image,      // Use custom background image
             Random,     // Random per-pixel colors each iteration
-            Skybox      // Learned spherical-harmonics sky of the ray direction
+            Skysphere   // Learned spherical-harmonics skysphere of the ray direction
         };
 
         inline constexpr std::string_view kStrategyMCMC = "mcmc";
@@ -204,6 +204,25 @@ namespace lfs::core {
         inline constexpr std::string_view kStrategyMNRFLegacy = "mnrf";
         inline constexpr std::string_view kStrategyLFSLegacy = "lfs";
         inline constexpr std::string_view kStrategyIGSPlus = "igs+";
+
+        inline constexpr std::string_view kTrainingProfileSfm = "sfm";
+        inline constexpr std::string_view kTrainingProfileDefault = kTrainingProfileSfm;
+        inline constexpr std::string_view kTrainingProfileLidar = "lidar";
+
+        [[nodiscard]] inline constexpr std::string_view canonical_training_profile_name(
+            const std::string_view profile) noexcept {
+            if (profile.empty() || profile == kTrainingProfileSfm || profile == "default" || profile == "standard")
+                return kTrainingProfileSfm;
+            if (profile == kTrainingProfileLidar || profile == "lidar-flat" || profile == "lidar_flat" ||
+                profile == "tersus")
+                return kTrainingProfileLidar;
+            return {};
+        }
+
+        [[nodiscard]] inline constexpr bool is_valid_training_profile_name(
+            const std::string_view profile) noexcept {
+            return !canonical_training_profile_name(profile).empty();
+        }
 
         [[nodiscard]] inline std::filesystem::path default_dataset_output_path(
             const std::filesystem::path& dataset_path) {
@@ -290,6 +309,8 @@ namespace lfs::core {
             float vis_opacity_entropy_reg = 0.0f;
             float sky_nullspace_reg = 0.0f;
             float depth_coherence_reg = 0.0f;
+            bool lidar_solid_field = false;
+            float lidar_solid_opacity = 0.0f;
             float thin_structure_weight = 0.0f;
             float gradient_loss_weight = 0.0f;
             bool opacity_decay_rendered_only = false;
@@ -330,12 +351,12 @@ namespace lfs::core {
             // Depth supervision
             bool use_depth_loss = false;         // Use dataset depth maps when available
             float depth_loss_weight = 2.0f;      // Depth supervision weight (decays over training)
-            std::string depth_loss_mode = "ssi"; // ssi (auto prior), ssi-disparity, or ssi-depth
-            bool depth_auto_generate = true;     // Generate missing/mismatched maps from images/ with MoGe-3
+            std::string depth_loss_mode = "ssi"; // ssi (auto prior), ssi-disparity, ssi-depth, or metric
+            bool depth_auto_generate = true;     // Generate missing/mismatched maps from images/ with DA3
 
             // Normal supervision
             bool use_normal_loss = false;             // Use dataset normal maps when available
-            bool normal_auto_generate = true;         // Generate missing/mismatched maps from images/ with MoGe-3
+            bool normal_auto_generate = true;         // Generate missing/mismatched maps from images/ with DA3
             float normal_loss_weight = 0.005f;        // Prior normal supervision weight (sweep: free geometry; raise to ~0.1 when geometry is the product)
             float normal_consistency_weight = 0.001f; // Depth-normal consistency weight
             float normal_flatten_weight = 0.0f;       // L1 on the smallest scale axis; off by default - it suppresses densification under the benchmark refine regime
@@ -343,10 +364,20 @@ namespace lfs::core {
             float normal_end_fraction = 1.0f;         // Active while iter < end_fraction * total; 1.0 means until the end
             NormalLossSpace normal_loss_space = NormalLossSpace::Auto;
 
+            // Training profile & LiDAR flat-Gaussian geometry guidance
+            std::string training_profile = std::string(kTrainingProfileSfm); // sfm or lidar
+            bool flat_init = false;                                          // Initialize Gaussians flat & aligned to point-cloud normals
+            float flat_init_ratio = 0.05f;                                   // Initial normal-to-tangent scale ratio (s_min / s_tan)
+            float flat_init_tangent_scale = 1.0f;                            // Multiplier on kNN tangent scale during flat init
+            float max_flatness_ratio = 0.0f;                                 // Upper cap on s_min / s_mid enforced during training (0 disables)
+            float max_elongation_ratio = 0.0f;                               // Upper cap on s_max / s_mid enforced during training (<= 1 disables, > 1 active; derives non-planar s_min / s_mid wafer floor: clamp(max_flatness_ratio, 0, 0.5) when planarity-gated, else 1 / (2.5 * max_elongation_ratio))
+            bool use_lidar_priors = false;                                   // Project seed LiDAR surfel cloud on GPU for metric depth & normal supervision
+
             // Mip filter (anti-aliasing)
             bool mip_filter = false;
 
             // Background settings for training
+            bool export_sky_shell = true;
             BackgroundMode bg_mode = BackgroundMode::SolidColor; // Which background mode to use
             std::array<float, 3> bg_color = {0.0f, 0.0f, 0.0f};  // RGB background color [0-1]
             std::filesystem::path bg_image_path = {};            // Custom background image path
@@ -489,6 +520,8 @@ namespace lfs::core {
             static OptimizationParameters mrnf_defaults();
             static OptimizationParameters igs_plus_defaults();
             static OptimizationParameters defaults_for_strategy(std::string_view strategy);
+            static OptimizationParameters lidar_defaults(std::string_view strategy = kStrategyMRNF);
+            void apply_training_profile(std::string_view profile);
         };
 
         // eval_mask is a mesh path, "bbox:x0,y0,z0,x1,y1,z1" (a world-space box), "cropbox"
@@ -551,6 +584,9 @@ namespace lfs::core {
             int timelapse_every = 50;
             int max_width = 3840;
             int min_track_length = 0;
+            int dataloader_seed = 42;
+            // SLAM handoff cameras have no disk COLMAP model to write back.
+            bool colmap_from_scene = false;
             LoadingParams loading_params;
 
             // Mask loading parameters (copied from optimization params)
@@ -623,6 +659,7 @@ namespace lfs::core {
             // must not make a later normal launch enter safe mode.
             bool safe_mode = false;
             bool no_download = false;
+            bool temporal_training = false;
             bool reset_preferences = false;
             bool reset_layout = false;
             bool reset_all_settings = false;
@@ -674,6 +711,21 @@ namespace lfs::core {
             // Tersus capture directory, or mono/dual image-sequence directory).
             std::optional<std::filesystem::path> slam_capture_path = std::nullopt;
 
+            // --slam mode: run headless SLAM pose estimation and export COLMAP to
+            // dataset.output_path without launching the GUI or starting 3DGS training.
+            bool slam_only = false;
+            double slam_fps = 30.0;
+            bool slam_no_dense = false;
+            std::filesystem::path slam_calibration;
+            std::filesystem::path slam_floorplan;
+            double slam_floorplan_resolution = 0.01;
+            bool slam_frame_select = false;
+            bool slam_sharp_only = true;
+            float slam_min_sharpness_ratio = 0.80f;
+            bool slam_spatial_select = true;
+            float slam_max_overlap_pct = 70.0f;
+            size_t slam_max_frames = 0;
+
             // Headless/integration-test trigger for the production training
             // snapshot path, at each of these sorted iterations. Empty
             // save_project_path saves into the bound project destination.
@@ -716,6 +768,8 @@ namespace lfs::core {
             std::vector<int> disabled_camera_uids;
 
             [[nodiscard]] std::optional<std::string> mrnf_iteration_warning() const;
+            void apply_temporal_defaults();
+            [[nodiscard]] std::string validate_temporal_options() const;
             [[nodiscard]] std::string validate() const;
         };
 
@@ -729,7 +783,10 @@ namespace lfs::core {
                                   USDC,
                                   RAD,
                                   SSOG,
-                                  GLB };
+                                  GLB,
+                                  LICHT,
+                                  TRIGSBIN,
+                                  ASOG };
 
         // Inline so that tools compiled without lfs_core, such as the standalone path tests, can use it.
         [[nodiscard]] constexpr std::string_view output_format_extension(
@@ -740,6 +797,9 @@ namespace lfs::core {
             case OutputFormat::SSOG: return ".ssog";
             case OutputFormat::SPZ: return ".spz";
             case OutputFormat::GLB: return ".glb";
+            case OutputFormat::LICHT: return ".licht";
+            case OutputFormat::TRIGSBIN: return ".trigsbin";
+            case OutputFormat::ASOG: return ".asog";
             case OutputFormat::HTML: return ".html";
             case OutputFormat::USD: return ".usd";
             case OutputFormat::USDA: return ".usda";
@@ -760,9 +820,17 @@ namespace lfs::core {
 
         // Parameters for the convert command
         struct LFS_CORE_API ConvertParameters {
+            std::optional<double> sequence_fps;
+            [[nodiscard]] bool valid_sequence_output() const {
+                return sequence_fps && *sequence_fps >= 1.0 && *sequence_fps <= 240.0 &&
+                       format == OutputFormat::PLY && !output_path.empty();
+            }
             std::filesystem::path input_path;
             std::filesystem::path output_path; // Empty = derive from input
             OutputFormat format = OutputFormat::PLY;
+            std::optional<double> output_fps;
+            std::optional<double> motion_tolerance;
+            std::optional<double> opacity_tolerance;
             int sh_degree = 3; // 0-3, -1 = keep original
             int sog_iterations = 10;
             int lod_levels = 4;
@@ -816,7 +884,7 @@ namespace lfs::core {
                                           Normals,
                                           Both };
 
-        // Native in-tree MoGe-3 is the only runtime. The CLI still accepts
+        // Native in-tree DA3METRIC-LARGE is the only runtime. The CLI still accepts
         // --inference-backend native (and auto as an alias).
         enum class InferenceBackend { Native };
 
@@ -827,7 +895,7 @@ namespace lfs::core {
             PreprocessOutputMode mode = PreprocessOutputMode::Both;
             InferenceBackend inference_backend = InferenceBackend::Native;
             int max_side = 518;
-            std::int64_t num_tokens = 1800;
+            std::int64_t num_tokens = 972;
             int threads = 0;
             int png_compression = 6;
             int bit_depth = 16;
@@ -876,6 +944,8 @@ namespace lfs::core {
             bool recenter = false, require_operator = false;
             bool overwrite = false, no_download = false, download_only = false;
         };
+
+        [[nodiscard]] LFS_CORE_API lfs::Result<nlohmann::json> read_config_json(const std::filesystem::path& path);
 
         // Modern C++23 functions returning expected values
         LFS_CORE_API std::expected<OptimizationParameters, std::string> read_optim_params_from_json(const std::filesystem::path& path);

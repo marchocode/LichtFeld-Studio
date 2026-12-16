@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <glm/glm.hpp>
 #include <limits>
 #include <map>
 #include <set>
@@ -108,6 +109,8 @@ namespace lfs::slam {
         bool periodic_depth_sample = true;
         bool gate_supply = true;
         bool sibling_calibrated = false;
+        glm::dvec3 center{};
+        glm::dvec3 forward{0, 0, 1};
     };
 
     struct RigDepthAdmissionLink {
@@ -130,6 +133,81 @@ namespace lfs::slam {
         return camera.id != UINT32_MAX && std::isfinite(camera.timestamp) &&
                !admitted.contains(camera.id) && camera.has_anchors && camera.has_image &&
                (camera.gate_supply || camera.sibling_calibrated);
+    }
+
+    struct MonoCoveragePick {
+        uint32_t add = UINT32_MAX;
+        uint32_t retire = UINT32_MAX;
+    };
+
+    // Choose the largest uncovered displacement in position and viewing
+    // direction. Use median consecutive translation to remove the map gauge.
+    inline MonoCoveragePick monoCoveragePick(const std::vector<RigDepthAdmissionCamera>& cameras,
+                                             const std::set<uint32_t>& admitted,
+                                             size_t capacity, double gap) {
+        std::vector<const RigDepthAdmissionCamera*> selected;
+        std::vector<double> steps;
+        const RigDepthAdmissionCamera* previous = nullptr;
+        for (const auto& c : cameras) {
+            if (admitted.contains(c.id))
+                selected.push_back(&c);
+            if (previous) {
+                const double step = glm::length(c.center - previous->center);
+                if (std::isfinite(step) && step > 0)
+                    steps.push_back(step);
+            }
+            previous = &c;
+        }
+        if (selected.empty() || capacity == 0)
+            return {};
+        double spacing = 1;
+        if (!steps.empty()) {
+            auto mid = steps.begin() + steps.size() / 2;
+            std::nth_element(steps.begin(), mid, steps.end());
+            spacing = *mid;
+        }
+        auto distance = [spacing](const auto& a, const auto& b) {
+            // A change of viewing direction by one radian covers roughly
+            // a working neighborhood even when rotating in place.
+            return glm::length(a.center - b.center) / spacing +
+                   8 * glm::length(a.forward - b.forward);
+        };
+        MonoCoveragePick pick;
+        double best = 0;
+        for (const auto& c : cameras) {
+            if (!rigDepthAdmissionEligible(c, admitted))
+                continue;
+            double closest = std::numeric_limits<double>::infinity();
+            double time_gap = closest;
+            for (const auto* a : selected) {
+                closest = std::min(closest, distance(c, *a));
+                time_gap = std::min(time_gap, std::abs(a->timestamp - c.timestamp));
+            }
+            if (closest < 1 && time_gap < gap)
+                continue;
+            if (closest > best) {
+                pick.add = c.id;
+                best = closest;
+            }
+        }
+        if (selected.size() >= capacity) {
+            // Replacement must at least double the minimum spacing of
+            // the replaced pair. This prevents repeated eviction/reload.
+            double redundant = best / 2;
+            for (size_t i = 1; i + 1 < selected.size(); ++i)
+                for (const auto* a : selected) {
+                    if (a == selected[i])
+                        continue;
+                    const double d = distance(*a, *selected[i]);
+                    if (d < redundant) {
+                        pick.retire = selected[i]->id;
+                        redundant = d;
+                    }
+                }
+            if (pick.retire == UINT32_MAX)
+                return {};
+        }
+        return pick;
     }
 
     inline double rigDepthAdmissionHole(const std::vector<double>& sorted_face_times, double timestamp) {
@@ -166,16 +244,22 @@ namespace lfs::slam {
         };
         std::map<unsigned, size_t> admitted_by_lens;
         std::unordered_map<unsigned, std::vector<double>> face_times;
+        std::vector<double> mono_times;
         for (const auto id : admitted) {
             const auto found = by_id.find(id);
             if (found != by_id.end()) {
                 ++admitted_by_lens[lens(*found->second)];
                 if (found->second->depth_rectified)
                     face_times[found->second->depth_view_index].push_back(found->second->timestamp);
+                else
+                    mono_times.push_back(found->second->timestamp);
             }
         }
         for (auto& [face, times] : face_times)
             std::sort(times.begin(), times.end());
+        if (mono_times.empty() && last_admitted_time >= 0)
+            mono_times.push_back(last_admitted_time);
+        std::sort(mono_times.begin(), mono_times.end());
         const auto rig_hole = [&](const RigDepthAdmissionCamera& camera) {
             const auto ft = face_times.find(camera.depth_view_index);
             return ft == face_times.end() ? std::numeric_limits<double>::infinity()
@@ -246,7 +330,10 @@ namespace lfs::slam {
                 }
                 continue;
             }
-            if (admitted.size() >= 2 && last_admitted_time >= 0 && camera.timestamp - last_admitted_time < gap)
+            const double mono_hole = mono_times.empty()
+                                         ? std::numeric_limits<double>::infinity()
+                                         : rigDepthAdmissionHole(mono_times, camera.timestamp);
+            if (admitted.size() >= 2 && mono_hole < gap)
                 continue;
             if (earlier(&camera, temporal[lens(camera)]))
                 temporal[lens(camera)] = &camera;

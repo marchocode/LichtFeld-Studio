@@ -35,6 +35,7 @@ def _install_lf_stub(monkeypatch):
     lf_stub.dataset_params = lambda: None
     lf_stub.get_scene = lambda: None
     lf_stub.start_training = lambda: None
+    lf_stub._can_open_capture_frame_as_dataset = lambda: False
     lf_stub.training_start_overwrite_conflict = lambda: None
     lf_stub.loss_buffer = lambda: []
     lf_stub.trainer_densification_vram = lambda: None
@@ -55,6 +56,9 @@ def test_bundled_locales_define_training_panel_strategy_and_color_keys():
     for locale_path in locale_dir.glob("*.json"):
         data = json.loads(locale_path.read_text(encoding="utf-8"))
         assert data["training"]["options.strategy.igs_plus"] == "IGS+"
+        assert data["training"]["options.training_profile.sfm"] == "SfM"
+        assert data["training"]["options.training_profile.lidar"] == "LiDAR"
+        assert data["training_params"]["training_profile"]
         assert "refinement.grow_until_iter" in data["training"]
         assert "tooltip.grow_until_iter" in data["training"]
         assert data["training"]["overwrite.btn_save_as_start"]
@@ -157,6 +161,9 @@ def _make_signal(value):
 
 
 class _ParamsStub:
+    temporal_training = False
+    temporal_auto_manual = False
+
     def __init__(self):
         self.iterations = 1234
         self.means_lr = 0.25
@@ -196,8 +203,10 @@ class _ParamsStub:
         self.stop_refine = int(self.stop_refine * scale)
         self.grow_until_iter = int(self.grow_until_iter * scale)
 
-    def auto_scale_steps(self, camera_count):
+    def auto_scale_steps(self, camera_count, resume_manual=False):
         self.auto_scaled_for = camera_count
+        if resume_manual:
+            self.temporal_auto_manual = False
 
     def set(self, prop, value):
         setattr(self, prop, value)
@@ -392,6 +401,154 @@ def test_auto_scale_marker_survives_reset_but_not_dataset_change(
     dataset.data_path = "/data/scene_b"
     assert panel._try_auto_scale_steps(params) is True
     assert params.auto_scaled_for == 600
+
+
+def test_temporal_manual_iteration_override_survives_panel_restore(training_panel_module, monkeypatch):
+    dataset = _DatasetStub()
+    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=1,
+                            camera_training_generation=1)
+    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: dataset)
+    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
+    params = _ParamsStub()
+    params.temporal_training = True
+    params.temporal_auto_manual = True
+    params.iterations = 8000
+    panel = training_panel_module.TrainingPanel()
+
+    assert panel._try_auto_scale_steps(params) is False
+    assert params.iterations == 8000
+
+    dataset.data_path = "/data/scene_b"
+    params.temporal_auto_manual = False
+    assert panel._try_auto_scale_steps(params) is True
+    assert params.auto_scaled_for == 144
+
+
+def test_temporal_auto_uses_training_camera_generation_not_viewport_render_generation(training_panel_module, monkeypatch):
+    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=10,
+                            camera_training_generation=2, render_generation=1)
+    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
+    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
+    params = _ParamsStub()
+    params.temporal_training = True
+    panel = training_panel_module.TrainingPanel()
+    assert panel._try_auto_scale_steps(params)
+    assert not panel._try_auto_scale_steps(params)
+
+    scene.render_generation += 1
+    assert not panel._try_auto_scale_steps(params)
+    scene.camera_training_generation += 1
+    assert panel._try_auto_scale_steps(params)
+    scene.camera_list_generation += 1
+    assert panel._try_auto_scale_steps(params)
+    scene.generation += 1
+    assert not panel._try_auto_scale_steps(params)
+
+
+def test_temporal_manual_override_is_per_strategy(training_panel_module, monkeypatch):
+    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=1,
+                            camera_training_generation=1)
+    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
+    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
+    params = _ParamsStub()
+    params.temporal_training = True
+    params.temporal_auto_manual = True
+    params.iterations = 8000
+    panel = training_panel_module.TrainingPanel()
+
+    assert not panel._try_auto_scale_steps(params)
+    assert params.iterations == 8000
+    params.strategy = "mcmc"
+    params.temporal_auto_manual = False
+    assert panel._try_auto_scale_steps(params)
+    params.strategy = "mrnf"
+    params.temporal_auto_manual = True
+    assert not panel._try_auto_scale_steps(params)
+    assert params.iterations == 8000
+
+
+def test_temporal_auto_rechecks_changed_observations_at_equal_camera_count(training_panel_module, monkeypatch):
+    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=2,
+                            camera_training_generation=3, render_generation=1)
+    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
+    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
+    params = _ParamsStub()
+    params.temporal_training = True
+    panel = training_panel_module.TrainingPanel()
+    assert panel._try_auto_scale_steps(params)
+    assert not panel._try_auto_scale_steps(params)
+    scene.render_generation += 1
+    assert not panel._try_auto_scale_steps(params)
+    scene.camera_training_generation += 1
+    assert panel._try_auto_scale_steps(params)
+
+
+def test_temporal_auto_does_not_rescan_camera_count_without_invalidation(
+    training_panel_module, monkeypatch
+):
+    reads = 0
+
+    class Scene:
+        generation = 1
+        camera_list_generation = 2
+        camera_training_generation = 3
+
+        @property
+        def active_camera_count(self):
+            nonlocal reads
+            reads += 1
+            return 144
+
+    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
+    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: Scene())
+    params = _ParamsStub()
+    params.temporal_training = True
+    panel = training_panel_module.TrainingPanel()
+
+    assert panel._try_auto_scale_steps(params)
+    assert reads == 1
+    assert not panel._try_auto_scale_steps(params)
+    assert reads == 1
+
+
+def test_temporal_relock_resumes_manual_schedule_atomically(training_panel_module, monkeypatch):
+    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=2,
+                            camera_training_generation=3)
+    params = _ParamsStub()
+    params.temporal_training = True
+    params.temporal_auto_manual = True
+    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
+    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
+    monkeypatch.setattr(training_panel_module.lf, "optimization_params", lambda: params)
+    panel = training_panel_module.TrainingPanel()
+
+    assert not panel._step_scaling_auto_effective()
+    panel._set_auto_scale_steps_locked(True)
+    assert params.auto_scaled_for == 144
+    assert not params.temporal_auto_manual
+    assert panel._step_scaling_auto_effective()
+    assert panel._auto_scale_steps_locked
+
+
+def test_failed_temporal_relock_keeps_manual_schedule(training_panel_module, monkeypatch):
+    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=2,
+                            camera_training_generation=3)
+    params = _ParamsStub()
+    params.temporal_training = True
+    params.temporal_auto_manual = True
+    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
+    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
+    monkeypatch.setattr(training_panel_module.lf, "optimization_params", lambda: params)
+    monkeypatch.setattr(training_panel_module.lf.ui, "message_dialog", lambda *args, **kwargs: None, raising=False)
+
+    def reject(_camera_count, resume_manual=False):
+        raise ValueError("bad schedule")
+
+    monkeypatch.setattr(params, "auto_scale_steps", reject)
+    panel = training_panel_module.TrainingPanel()
+    panel._set_auto_scale_steps_locked(True)
+    assert params.temporal_auto_manual
+    assert not panel._step_scaling_auto_effective()
 
 
 def test_failed_auto_scale_retries_same_camera_count(training_panel_module, monkeypatch):
@@ -1174,6 +1331,88 @@ def test_browse_background_image_uses_current_image_dialog(training_panel_module
     assert calls == [""]
     assert params.bg_image_path == selected_path
     assert panel._handle.dirty_all_count == 1
+
+
+# Catches the training panel keeping stale advanced-parameter text (e.g. Dataset/Max Width)
+# after the New Project action clears the scene.
+def test_new_project_refreshes_panel_text_buffers(training_panel_module, monkeypatch):
+    panel = training_panel_module.TrainingPanel()
+    panel._handle = _HandleStub()
+    panel._text_bufs["max_width_str"] = "9999"
+    params = _ParamsStub()
+    dataset = _DatasetStub()
+    calls = []
+
+    def new_project(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    monkeypatch.setattr(
+        training_panel_module,
+        "lf",
+        SimpleNamespace(
+            new_project=new_project,
+            optimization_params=lambda: params,
+            dataset_params=lambda: dataset,
+        ),
+    )
+
+    panel._on_action(None, None, ["clear"])
+
+    assert calls == [((), {})]
+    assert panel._text_bufs["max_width_str"] == "2,048"
+    assert panel._handle.dirty_all_count == 1
+
+
+# Catches File -> New Project, confirmation modals, deferred switches, and external
+# lf.new_project() calls leaving panel text buffers stale when trainer_state stays unchanged.
+def test_scene_generation_bump_refreshes_panel_text_buffers(
+    ready_panel_settings, training_panel_module
+):
+    panel, params, dataset, binding, _change, _ = ready_panel_settings
+    iter_key = binding.input_key("iterations")
+    panel._text_bufs["max_width_str"] = "9999"
+    panel._text_bufs["test_every_str"] = "16"
+    panel._text_bufs[iter_key] = "99,999"
+    dataset.max_width = 3840
+    dataset.test_every = 8
+    params.iterations = 30000
+
+    # Mark one unrelated input as actively edited to confirm background scene updates
+    # don't clobber in-progress user typing.
+    class _EditingElement:
+        def __init__(self):
+            self.listeners = {}
+
+        def add_event_listener(self, name, fn):
+            self.listeners[name] = fn
+
+    el = _EditingElement()
+    panel._escape_revert.bind(
+        el,
+        "test_every_str",
+        lambda: panel._canonical_text_buf_value("test_every_str"),
+        lambda snapshot: panel._restore_number_input_snapshot("test_every_str", snapshot),
+    )
+    el.listeners["focus"](None)
+
+    panel._handle.request_update_count = 0
+    panel._handle.dirty_all_count = 0
+    prev_gen = training_panel_module.RuntimeState.scene_generation.value
+    try:
+        training_panel_module.RuntimeState.scene_generation.value = prev_gen + 1
+        assert panel._handle.request_update_count == 1
+        assert panel.on_update(None)
+        assert panel._text_bufs["max_width_str"] == "3,840"
+        assert panel._text_bufs[iter_key] == "30,000"
+        assert panel._text_bufs["test_every_str"] == "16"
+        assert panel._handle.dirty_all_count == 1
+
+        el.listeners["blur"](None)
+        training_panel_module.RuntimeState.scene_generation.value = prev_gen + 2
+        assert panel.on_update(None)
+        assert panel._text_bufs["test_every_str"] == "8"
+    finally:
+        training_panel_module.RuntimeState.scene_generation.value = prev_gen
 
 
 # Catches the mesh resolution row showing for splat or point inits, or a file probe on every redraw.
@@ -2626,7 +2865,7 @@ def test_label_reset_uses_iterations_scaling_path(training_panel_module, monkeyp
     panel = module.TrainingPanel()
     panel._auto_scale_steps_locked = True
     calls = []
-    params = SimpleNamespace(has_params=lambda: True, strategy="mrnf", iterations=60000, steps_scaler=2.)
+    params = SimpleNamespace(temporal_training=False, has_params=lambda: True, strategy="mrnf", iterations=60000, steps_scaler=2.)
 
     def set_scaled_iterations(target):
         calls.append(target)
@@ -2919,3 +3158,119 @@ def test_auto_scale_uses_expanded_training_views_for_undistort(
     # Toggling undistort back on rescales back to the expanded pinhole view count.
     assert panel._set_bool_prop("undistort", True) is True
     assert params.auto_scaled_for == 2910
+
+
+def test_training_profile_selector_switches_sfm_and_lidar_and_refreshes_ui(
+    training_panel_module, monkeypatch
+):
+    module = training_panel_module
+    params = _ParamsStub()
+    params.training_profile = "sfm"
+    applied = []
+
+    def _apply(profile):
+        applied.append(profile)
+        params.training_profile = profile
+
+    params.apply_training_profile = _apply
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+    monkeypatch.setattr(module.RuntimeState.trainer_state, "value", "ready")
+    monkeypatch.setattr(module.RuntimeState.iteration, "value", 0)
+    refreshed = []
+    monkeypatch.setattr(panel, "_refresh_strategy_values", lambda: refreshed.append(True))
+
+    # Switching to LiDAR invokes apply_training_profile("lidar") and refreshes strategy values.
+    panel._set_training_profile("lidar")
+    assert applied == ["lidar"]
+    assert params.training_profile == "lidar"
+    assert len(refreshed) == 1
+
+    # Re-selecting the active profile is a no-op.
+    panel._set_training_profile("lidar")
+    assert applied == ["lidar"]
+    assert len(refreshed) == 1
+
+    # Legacy alias "default" normalizes to "sfm" and switches back cleanly.
+    panel._set_training_profile("default")
+    assert applied == ["lidar", "sfm"]
+    assert params.training_profile == "sfm"
+    assert len(refreshed) == 2
+
+    # Switching is blocked once configuration editing is locked (e.g., training active).
+    monkeypatch.setattr(panel, "_can_edit_configuration", lambda: False)
+    panel._set_training_profile("lidar")
+    assert applied == ["lidar", "sfm"]
+    assert params.training_profile == "sfm"
+    assert len(refreshed) == 2
+
+    # Training RML exposes Profile directly after Strategy with SfM and LiDAR options.
+    project_root = Path(__file__).parent.parent.parent
+    rml = (
+        project_root / "src" / "visualizer" / "gui" / "rmlui" / "resources" / "training.rml"
+    ).read_text(encoding="utf-8")
+    strategy_pos = rml.index('data-value="strategy"')
+    profile_pos = rml.index('data-value="training_profile"')
+    assert profile_pos > strategy_pos
+    assert '<option value="sfm"' in rml
+    assert '<option value="lidar"' in rml
+
+
+def test_dataloader_seed_panel_binding_stepping_and_locales(
+    training_panel_module, monkeypatch
+):
+    module = training_panel_module
+    dataset = _DatasetStub()
+    dataset.dataloader_seed = 42
+    monkeypatch.setattr(module.lf, "dataset_params", lambda: dataset)
+
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+
+    # Initial canonical text buffer reflects dataset.dataloader_seed.
+    assert panel._canonical_text_buf_value("dataloader_seed_str") == "42"
+
+    # Committing valid integer updates dataset and buffer; negative values revert.
+    panel._text_bufs["dataloader_seed_str"] = "1337"
+    panel._commit_number_input_key("dataloader_seed_str")
+    assert dataset.dataloader_seed == 1337
+    assert panel._text_bufs["dataloader_seed_str"] == "1337"
+
+    panel._text_bufs["dataloader_seed_str"] = "-7"
+    panel._commit_number_input_key("dataloader_seed_str")
+    assert dataset.dataloader_seed == 1337
+    assert panel._text_bufs["dataloader_seed_str"] == "1337"
+
+    # Zero is a valid seed and stepping down clamps at zero.
+    panel._text_bufs["dataloader_seed_str"] = "0"
+    panel._commit_number_input_key("dataloader_seed_str")
+    assert dataset.dataloader_seed == 0
+    panel._apply_num_step("dataloader_seed", -1)
+    assert dataset.dataloader_seed == 0
+    panel._apply_num_step("dataloader_seed", 1)
+    assert dataset.dataloader_seed == 1
+    assert panel._text_bufs["dataloader_seed_str"] == "1"
+
+    # External dataset.dataloader_seed change syncs text buffer.
+    dataset.dataloader_seed = 2026
+    panel._sync_text_bufs({"dataset.dataloader_seed"})
+    assert panel._text_bufs["dataloader_seed_str"] == "2026"
+
+    # Training RML and every bundled locale expose dataloader_seed label & tooltip.
+    project_root = Path(__file__).parent.parent.parent
+    rml = (
+        project_root / "src" / "visualizer" / "gui" / "rmlui" / "resources" / "training.rml"
+    ).read_text(encoding="utf-8")
+    assert 'data-value="dataloader_seed_str"' in rml
+    assert "num_step('dataloader_seed', -1)" in rml
+    assert "num_step('dataloader_seed', 1)" in rml
+
+    locales_dir = project_root / "src" / "visualizer" / "gui" / "resources" / "locales"
+    locale_files = sorted(locales_dir.glob("*.json"))
+    assert len(locale_files) >= 10
+    for locale_path in locale_files:
+        data = json.loads(locale_path.read_text(encoding="utf-8"))
+        assert data["training"]["dataset.dataloader_seed"]
+        assert data["training"]["tooltip.dataloader_seed"]

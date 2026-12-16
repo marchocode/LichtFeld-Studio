@@ -319,6 +319,8 @@ namespace lfs::python {
                 values.add(nb::cast(gui::PanelOption::DEFAULT_CLOSED));
             if ((options & static_cast<uint32_t>(gui::PanelOption::HIDE_HEADER)) != 0)
                 values.add(nb::cast(gui::PanelOption::HIDE_HEADER));
+            if ((options & static_cast<uint32_t>(gui::PanelOption::FILL_VIEWPORT)) != 0)
+                values.add(nb::cast(gui::PanelOption::FILL_VIEWPORT));
             return values;
         }
 
@@ -638,7 +640,8 @@ namespace lfs::python {
             .value("CONTENT", PanelHeightMode::Content);
         nb::enum_<gui::PanelOption>(m, "PanelOption")
             .value("DEFAULT_CLOSED", gui::PanelOption::DEFAULT_CLOSED)
-            .value("HIDE_HEADER", gui::PanelOption::HIDE_HEADER);
+            .value("HIDE_HEADER", gui::PanelOption::HIDE_HEADER)
+            .value("FILL_VIEWPORT", gui::PanelOption::FILL_VIEWPORT);
         nb::enum_<PollDependency>(m, "PollDependency")
             .value("NONE", PollDependency::NONE)
             .value("SELECTION", PollDependency::SELECTION)
@@ -853,6 +856,35 @@ namespace lfs::python {
                     false);
             },
             "Return whether the bottom dock is collapsed.");
+
+        m.def(
+            "set_bottom_dock_collapsed", [](const bool collapsed) {
+                invoke_on_viewer([collapsed] {
+                    if (auto* const gui_manager = get_gui_manager())
+                        gui_manager->setBottomDockCollapsed(collapsed);
+                });
+            },
+            nb::arg("collapsed"), "Collapse or expand the bottom dock.");
+
+        m.def(
+            "get_bottom_dock_height", [] {
+                return invoke_on_viewer(
+                    [] {
+                        const auto* gui_manager = get_gui_manager();
+                        return gui_manager ? gui_manager->panelLayout().getBottomDockHeight() : 0.0f;
+                    },
+                    0.0f);
+            },
+            "Get the bottom dock height in logical pixels.");
+
+        m.def(
+            "set_bottom_dock_height", [](const float height, const int animate_ms) {
+                invoke_on_viewer([height, animate_ms] {
+                    if (auto* const gui_manager = get_gui_manager())
+                        gui_manager->setBottomDockHeight(height, animate_ms);
+                });
+            },
+            nb::arg("height"), nb::arg("animate_ms") = 0, "Set the bottom dock height in logical pixels, optionally animating over animate_ms milliseconds.");
 
         m.def(
             "activate_bottom_dock_tab", [](const std::string& panel_id) {

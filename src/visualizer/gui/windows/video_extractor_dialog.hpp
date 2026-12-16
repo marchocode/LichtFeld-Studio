@@ -79,6 +79,7 @@ namespace lfs::gui {
 
         [[nodiscard]] bool isVideoPlaying() const override;
         [[nodiscard]] bool openVideoPath(const std::filesystem::path& path) override;
+        [[nodiscard]] bool openVideoPaths(const std::vector<std::filesystem::path>& paths) override;
         void shutdown() override;
         void suspendInput() override;
         [[nodiscard]] bool supportsDirectDraw() const override { return true; }
@@ -119,7 +120,8 @@ namespace lfs::gui {
 
         enum class TimelineDragTarget {
             None,
-            Playhead,
+            PlayheadPress,
+            PlayheadScrub,
             TrimStart,
             TrimEnd,
         };
@@ -192,7 +194,7 @@ namespace lfs::gui {
         void clearStatusMessage();
         void clearErrorMessage();
 
-        void updatePreviewTexture();
+        bool updatePreviewTexture();
         [[nodiscard]] bool openVideo(const std::filesystem::path& path);
         [[nodiscard]] int calculateEstimatedFrames() const;
 
@@ -213,7 +215,8 @@ namespace lfs::gui {
         void handleClick(const std::string& id);
         void handleChange(const std::string& id, bool explicit_edit = true);
         void handleTimelineEvent(Rml::Event& event);
-        void seekFromTimeline(float mouse_x);
+        void seekFromTimeline(double time, bool scrubbing);
+        [[nodiscard]] double playheadTime() const;
         [[nodiscard]] double timelineTime(float mouse_x) const;
         void setTrimFromTimeline(TimelineDragTarget target, float mouse_x);
         void moveSegmentEdge(TimelineDragTarget target, std::size_t segment, double time);
@@ -319,6 +322,7 @@ namespace lfs::gui {
         bool texture_needs_update_ = true;
 
         TimelineDragTarget timeline_drag_target_ = TimelineDragTarget::None;
+        std::optional<double> timeline_seek_time_;
         std::size_t timeline_drag_segment_ = 0;
 
         std::optional<std::jthread> extraction_thread_;

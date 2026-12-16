@@ -502,7 +502,7 @@ namespace lfs::vis::gui {
         }
 
         [[nodiscard]] std::vector<DialogFilter> pointCloudFilters() {
-            return {makeFilter("Point Cloud Files", {".ply", ".sog", ".ssog", ".spz", ".glb", ".rad", ".usd", ".usda", ".usdc", ".usdz"})};
+            return {makeFilter("Point Cloud Files", {".ply", ".sog", ".ssog", ".spz", ".glb", ".rad", ".usd", ".usda", ".usdc", ".usdz", ".trigsbin", ".asog"})};
         }
 
         [[nodiscard]] std::vector<DialogFilter> meshFilters() {
@@ -848,6 +848,12 @@ namespace lfs::vis::gui {
         return result;
     }
 
+    std::vector<std::filesystem::path> OpenSlamCaptureFilesDialog(const std::filesystem::path& defaultPath) {
+        std::vector<std::filesystem::path> result;
+        runMultiOpenDialog(makeOpenFileRequest(slamCaptureFilters(), defaultPath), result);
+        return result;
+    }
+
     std::filesystem::path OpenNewProjectFileDialog(const std::filesystem::path& defaultPath) {
         std::filesystem::path result;
         runDialog(makeOpenFileRequest(newProjectSourceFilters(), defaultPath), result);
@@ -955,6 +961,22 @@ namespace lfs::vis::gui {
                                       defaultPath,
                                       defaultName,
                                       ".spz"),
+                  result);
+        return result;
+    }
+
+    std::filesystem::path SaveAsogFileDialog(const std::string& defaultName) {
+        std::filesystem::path result;
+        runDialog(makeSaveFileRequest(singleExtensionFilter("ASOG", ".asog"),
+                                      {}, defaultName, ".asog"),
+                  result);
+        return result;
+    }
+
+    std::filesystem::path SaveTrigsbinFileDialog(const std::string& defaultName) {
+        std::filesystem::path result;
+        runDialog(makeSaveFileRequest(singleExtensionFilter("TRiGS", ".trigsbin"),
+                                      {}, defaultName, ".trigsbin"),
                   result);
         return result;
     }

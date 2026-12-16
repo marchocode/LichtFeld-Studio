@@ -117,7 +117,11 @@ namespace lfs::vis::gui {
             core::NodeId parent_id = core::NULL_NODE;
             std::vector<core::NodeId> children;
             core::NodeType type = core::NodeType::GROUP;
+            bool temporal_dataset = false;
+            bool temporal_splat = false;
             std::string name;
+            bool temporal_observation = false;
+            bool temporal_camera_group = false;
             bool visible = true;
             bool camera_frustum_container = false;
             bool has_children = false;
@@ -135,13 +139,24 @@ namespace lfs::vis::gui {
             bool can_rename = false;
             bool rename_enabled = false;
             int camera_uid = -1;
+            std::vector<std::string> camera_view_labels;
             std::optional<std::string> camera_loss_icon_color;
             bool roi_volume = false;
+        };
+
+        struct VirtualCameraView {
+            core::NodeId id = core::NULL_NODE;
+            core::NodeId parent_id = core::NULL_NODE;
+            int camera_uid = -1;
+            int view_index = -1;
+            std::string label;
         };
 
         struct FlatRow {
             core::NodeId id = core::NULL_NODE;
             core::NodeType type = core::NodeType::GROUP;
+            bool temporal_dataset = false;
+            bool temporal_splat = false;
             int depth = 0;
             bool visible = true;
             bool has_children = false;
@@ -164,6 +179,10 @@ namespace lfs::vis::gui {
             bool rename_enabled = false;
             std::optional<std::string> camera_loss_icon_color;
             bool roi_volume = false;
+            bool is_virtual_camera_view = false;
+            core::NodeId parent_camera_id = core::NULL_NODE;
+            int camera_uid = -1;
+            int camera_view_index = -1;
         };
 
         struct RowSlot {
@@ -171,6 +190,7 @@ namespace lfs::vis::gui {
             Rml::Element* content = nullptr;
             Rml::Element* selection_checkbox = nullptr;
             Rml::Element* vis_icon = nullptr;
+            Rml::Element* transport_icon = nullptr;
             Rml::Element* delete_icon = nullptr;
             Rml::Element* training_toggle_icon = nullptr;
             Rml::Element* training_mixed_mark = nullptr;
@@ -212,7 +232,9 @@ namespace lfs::vis::gui {
         bool syncCameraLossIconColors(const core::Scene& scene, bool update_cached_rows);
         bool syncCameraFrustumVisibility();
         void appendSnapshotRows(core::NodeId node_id, int depth, std::vector<FlatRow>& rows,
+                                std::unordered_map<core::NodeId, VirtualCameraView>& virtual_views,
                                 const std::string& filter_text_lower) const;
+        [[nodiscard]] const VirtualCameraView* findVirtualCameraView(core::NodeId id) const;
         void rebuildIndex();
         void syncVisibleRows(bool force);
         void bindRow(RowSlot& slot, const FlatRow& row, size_t absolute_index);
@@ -280,6 +302,7 @@ namespace lfs::vis::gui {
 
         std::vector<RowSlot> row_slots_;
         std::unordered_map<core::NodeId, NodeSnapshot> node_snapshots_;
+        std::unordered_map<core::NodeId, VirtualCameraView> virtual_camera_views_;
         std::vector<core::NodeId> root_ids_;
         std::vector<FlatRow> flat_rows_;
         std::unordered_map<core::NodeId, size_t> flat_index_by_id_;
@@ -329,6 +352,7 @@ namespace lfs::vis::gui {
         size_t root_count_ = 0;
         size_t model_count_ = 0;
         bool invert_masks_ = false;
+        bool last_undistort_active_ = false;
         bool dom_dirty_ = true;
         bool tree_rebuild_needed_ = true;
         bool rename_focus_pending_ = false;
@@ -336,6 +360,9 @@ namespace lfs::vis::gui {
         uint64_t last_scene_generation_ = 0;
         uint64_t state_revision_ = 1;
         uint64_t last_bound_revision_ = 0;
+        uint64_t transport_revision_ = 0;
+        bool sequence_playing_ = false;
+        bool transport_export_locked_ = false;
         uint32_t last_selection_generation_ = std::numeric_limits<uint32_t>::max();
         size_t last_training_model_gaussian_count_ = std::numeric_limits<size_t>::max();
         const void* last_loss_color_trainer_ = nullptr;

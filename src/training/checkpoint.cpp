@@ -8,6 +8,7 @@
 #include "components/popspa_controller.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
+#include "components/temporal_motion_state.hpp"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
@@ -191,6 +192,9 @@ namespace lfs::training {
         constexpr uint32_t SKYBOX_BACKGROUND_TAG = 0x4C465342; // "LFSB"
         // Strategy state newer than its section follows in the same framing (IStrategy::has_trailing_state).
         constexpr uint32_t STRATEGY_STATE_TAG = 0x4C465347; // "LFSG"
+        // Sparse per-frame PPISP Adam step counts follow in the same length-prefixed framing so
+        // older builds (PPISP checkpoint version 2..4) skip them cleanly.
+        constexpr uint32_t PPISP_SPARSE_STEPS_TAG = 0x4C465053; // "LFPS"
 
         // Writes tag, byte length and what `write` streams; readers skip blocks they do not know by the length.
         template <typename Write>
@@ -274,8 +278,22 @@ namespace lfs::training {
             strategy.deserialize_trailing_state(block);
         }
 
+        void read_ppisp_sparse_steps_block(std::istream& file, const uint64_t file_size, PPISP& ppisp) {
+            uint64_t bytes = 0;
+            lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "PPISP sparse steps length");
+            const auto start = file.tellg();
+            if (start == std::streampos(-1) || bytes > file_size - static_cast<uint64_t>(std::streamoff(start)))
+                throw std::runtime_error("block is cut short");
+            std::string payload(bytes, '\0');
+            lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, "PPISP sparse steps");
+            std::istringstream block(std::move(payload), std::ios::binary);
+            ppisp.deserialize_sparse_steps(block);
+        }
+
         BackgroundSH::DecodedRecord read_skybox_record_block(std::istream& file, const uint64_t file_size) {
-            constexpr uint64_t kMaxSkyboxBlockBytes = 4096;
+            // Version 1 SH3-only blocks are ~1 KiB; version 2/3 blocks with directional sky residual maps
+            // (up to 4096x2048 float32 Adam state + baked snapshot + parallax prior) can be up to ~400 MiB.
+            constexpr uint64_t kMaxSkyboxBlockBytes = 512ULL * 1024ULL * 1024ULL;
             uint64_t bytes = 0;
             lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "sky background length");
             const auto start = file.tellg();
@@ -304,6 +322,22 @@ namespace lfs::training {
             snapshot.revision = static_cast<std::uint64_t>(record.step) + 1;
             std::copy_n(src, 3 * k, snapshot.coeffs.begin());
             snapshot.up_axis = record.up_axis;
+            if (record.res_baked_cpu.is_valid() && record.res_width > 0 && record.res_height > 0 &&
+                record.res_baked_cpu.dtype() == lfs::core::DataType::Float32 &&
+                record.res_baked_cpu.device() == lfs::core::Device::CPU) {
+                const auto baked = record.res_baked_cpu.contiguous();
+                const size_t n = static_cast<size_t>(record.res_width) * static_cast<size_t>(record.res_height) * 3u;
+                if (baked.numel() == n) {
+                    snapshot.res_width = record.res_width;
+                    snapshot.res_height = record.res_height;
+                    snapshot.res_el_min = record.res_el_min;
+                    snapshot.res_e1 = record.res_e1;
+                    snapshot.res_e2 = record.res_e2;
+                    snapshot.res_u = record.res_u;
+                    const float* rp = baked.ptr<float>();
+                    snapshot.res_rgb.assign(rp, rp + n);
+                }
+            }
             return snapshot;
         }
     } // namespace
@@ -520,7 +554,8 @@ namespace lfs::training {
         const POPSpaController* popspa_controller,
         const AdamOptimizer* popspa_optimizer,
         const CalibrationCorrection* calibration_correction,
-        const BackgroundSH* skybox) {
+        const BackgroundSH* skybox,
+        std::optional<core::TemporalSplatTimeRange> capture_range) {
         try {
             if (iteration < 0) {
                 return checkpoint_stream_error(
@@ -584,6 +619,18 @@ namespace lfs::training {
             // calibration correction field adds no flag (it follows the JSON).
             header.version = save_popspa ? lfs::core::CHECKPOINT_VERSION_HAS_POPSPA
                                          : lfs::core::CHECKPOINT_VERSION_FIELDWISE_CONFIGS;
+            const auto* temporal = dynamic_cast<const ITemporalTrainingStrategy*>(&strategy);
+            const auto* motion = temporal ? temporal->temporal_motion() : nullptr;
+            if (motion) {
+                if (header.flags != CheckpointFlags::NONE || calibration_correction) {
+                    return checkpoint_stream_error(
+                        lfs::ErrorCode::InvalidArgument,
+                        "Temporal checkpoint has incompatible training state",
+                        LFS_SOURCE_SITE_CURRENT());
+                }
+                header.flags = CheckpointFlags::HAS_TEMPORAL_MOTION;
+                header.version = core::CHECKPOINT_VERSION_PORTABLE_TEMPORAL_ROWS;
+            }
             if (header_pos == std::streampos(-1)) {
                 return checkpoint_stream_error(
                     lfs::ErrorCode::FailedPrecondition,
@@ -614,6 +661,16 @@ namespace lfs::training {
 
             model.serialize(destination);
             strategy.serialize(destination);
+            std::optional<uint64_t> motion_offset;
+            if (motion) {
+                if (capture_range) {
+                    const auto pos = destination.tellp();
+                    if (pos < header_pos || !capture_range->valid())
+                        throw std::runtime_error("Invalid temporal checkpoint cursor or observation interval");
+                    motion_offset = static_cast<uint64_t>(pos - header_pos);
+                }
+                motion->serialize(destination);
+            }
 
             if (bilateral_grid) {
                 bilateral_grid->serialize(destination);
@@ -648,6 +705,8 @@ namespace lfs::training {
                     LFS_SOURCE_SITE_CURRENT());
             }
             nlohmann::json params_json;
+            if (motion_offset)
+                params_json["temporal_playback"] = {{"motion_offset", *motion_offset}, {"first_seconds", capture_range->first_seconds}, {"last_seconds", capture_range->last_seconds}};
             params_json["optimization"] =
                 params.optimization.to_json();
             params_json["dataset"] = params.dataset.to_json();
@@ -704,7 +763,7 @@ namespace lfs::training {
                 write_trailing_block(destination, CALIBRATION_CORRECTION_TAG,
                                      [&](std::ostream& os) { os << calibration_correction->field(); });
             }
-            if (skybox && (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox ||
+            if (skybox && (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere ||
                            skybox->step_count() > 0)) {
                 write_trailing_block(destination, SKYBOX_BACKGROUND_TAG,
                                      [&](std::ostream& os) { skybox->serialize(os); });
@@ -712,6 +771,10 @@ namespace lfs::training {
             if (strategy.has_trailing_state()) {
                 write_trailing_block(destination, STRATEGY_STATE_TAG,
                                      [&](std::ostream& os) { strategy.serialize_trailing_state(os); });
+            }
+            if (ppisp && ppisp->has_sparse_step_state()) {
+                write_trailing_block(destination, PPISP_SPARSE_STEPS_TAG,
+                                     [&](std::ostream& os) { ppisp->serialize_sparse_steps(os); });
             }
             const auto end_pos = destination.tellp();
             if (!destination ||
@@ -760,6 +823,15 @@ namespace lfs::training {
                     error.what(),
                 LFS_SOURCE_SITE_CURRENT());
         }
+    }
+
+    std::string validate_checkpoint_training_mode(
+        const core::CheckpointHeader& header, const IStrategy& strategy, const bool temporal_training) {
+        const auto* target = dynamic_cast<const ITemporalTrainingStrategy*>(&strategy);
+        if (!core::has_flag(header.flags, core::CheckpointFlags::HAS_TEMPORAL_MOTION) &&
+            (temporal_training || (target && target->temporal_motion())))
+            return "A static checkpoint cannot resume temporal training";
+        return {};
     }
 
     std::expected<int, std::string> load_checkpoint(
@@ -827,6 +899,9 @@ namespace lfs::training {
             if (auto validation = lfs::core::validate_checkpoint_header(header, file_size); !validation)
                 return std::unexpected(validation.error());
 
+            if (auto error = validate_checkpoint_training_mode(header, strategy, params.temporal_training); !error.empty())
+                return std::unexpected(std::move(error));
+
             // Verify strategy compatibility
             uint32_t type_len = 0;
             file.read(reinterpret_cast<char*>(&type_len), sizeof(type_len));
@@ -876,6 +951,7 @@ namespace lfs::training {
 
                 const auto cli_data_path =
                     loaded_params.dataset.data_path;
+                const bool colmap_from_scene = loaded_params.dataset.colmap_from_scene;
                 const auto cli_output_path =
                     loaded_params.dataset.output_path;
                 const auto cli_output_name =
@@ -904,8 +980,10 @@ namespace lfs::training {
                 loaded_params = lfs::core::parse_checkpoint_params_json(params_str, std::move(loaded_params));
                 saved_optimization = loaded_params.optimization;
 
-                if (!cli_data_path.empty())
+                if (!cli_data_path.empty()) {
                     loaded_params.dataset.data_path = cli_data_path;
+                    loaded_params.dataset.colmap_from_scene = colmap_from_scene;
+                }
                 if (!cli_output_path.empty())
                     loaded_params.dataset.output_path = cli_output_path;
                 if (!cli_output_name.empty())
@@ -1011,6 +1089,15 @@ namespace lfs::training {
                 loaded_strategy->set_optimization_params(strategy_params);
             const auto strategy_initialized_at = std::chrono::steady_clock::now();
             loaded_strategy->deserialize(file);
+            if (has_flag(header.flags, CheckpointFlags::HAS_TEMPORAL_MOTION)) {
+                loaded_params.temporal_training = true;
+                if (auto error = loaded_params.validate_temporal_options(); !error.empty())
+                    throw std::runtime_error(std::move(error));
+                auto* temporal = dynamic_cast<ITemporalTrainingStrategy*>(loaded_strategy.get());
+                if (!temporal)
+                    throw std::runtime_error("Temporal checkpoint has an incompatible strategy");
+                temporal->restore_temporal_motion(TemporalMotionState::deserialize(file, loaded_model.size(), header.version));
+            }
             const auto strategy_deserialized_at = std::chrono::steady_clock::now();
             if (!checkpoint_adopter || !checkpoint_adopter->can_adopt_checkpoint_state(*loaded_strategy)) {
                 throw std::runtime_error(
@@ -1171,6 +1258,16 @@ namespace lfs::training {
                     read_strategy_state_block(file, file_size, *loaded_strategy);
                 } catch (const std::exception& error) {
                     LOG_WARN("Strategy checkpoint block is damaged ({}); that state starts over", error.what());
+                }
+            }
+
+            // Optional sparse per-frame PPISP Adam step counts (stored out-of-band so older builds read PPISP v4).
+            if (loaded_ppisp && seek_trailing_block(file, header, file_size, PPISP_SPARSE_STEPS_TAG)) {
+                try {
+                    read_ppisp_sparse_steps_block(file, file_size, *loaded_ppisp);
+                } catch (const std::exception& error) {
+                    LOG_WARN("PPISP sparse steps checkpoint block is damaged ({}); using fallback step counts",
+                             error.what());
                 }
             }
 

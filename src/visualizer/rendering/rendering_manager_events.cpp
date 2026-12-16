@@ -13,6 +13,7 @@
 #include "viewport_request_builder.hpp"
 #include "visualizer/app_store.hpp"
 #include <algorithm>
+#include <utility>
 
 namespace lfs::vis {
 
@@ -324,9 +325,25 @@ namespace lfs::vis {
         }
     }
 
+    void RenderingManager::disableSelectionIsolation() {
+        {
+            std::lock_guard lock(settings_mutex_);
+            if (!std::exchange(settings_.isolate_selected_gaussians, false))
+                return;
+        }
+        clearSelectionIsolationView();
+        auto& generation = app_store().render_settings_generation;
+        generation.set(generation.get() + 1);
+    }
+
     void RenderingManager::handleSceneChanged(const uint32_t mutation_flags) {
         auto dirty = dirtyMaskForSceneMutations(mutation_flags);
         using Mutation = lfs::core::Scene::MutationType;
+        // Group clearing and selection resets both publish a scene mutation.
+        if (hasSceneMutation(mutation_flags, Mutation::SELECTION_CHANGED) && selectionIsolationEnabled()) {
+            if (const auto* manager = services().sceneOrNull(); manager && !manager->getScene().hasSelection())
+                disableSelectionIsolation();
+        }
         if (hasSceneMutation(mutation_flags, Mutation::VISIBILITY_CHANGED) ||
             hasSceneMutation(mutation_flags, Mutation::NODE_REPARENTED) ||
             hasSceneMutation(mutation_flags, Mutation::NODE_REMOVED)) {
@@ -344,6 +361,7 @@ namespace lfs::vis {
     }
 
     void RenderingManager::handleSceneCleared() {
+        disableSelectionIsolation();
         releaseSceneRenderResources();
         invalidateCameraMetricsRequests(true);
         SplitViewService::ModeChangeResult result;
@@ -351,11 +369,12 @@ namespace lfs::vis {
             std::lock_guard<std::mutex> lock(settings_mutex_);
             settings_.raster_backend_before_equirectangular.reset();
             learned_skybox_.reset();
+            learned_skybox_visible_ = true;
             learned_skybox_trainer_ = nullptr;
             auto_enabled_skybox_trainer_ = nullptr;
             skybox_auto_enabled_on_open_ = false;
             project_environment_mode_explicit_ = false;
-            if (settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+            if (settings_.environment_mode == EnvironmentBackgroundMode::Skysphere) {
                 settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
             }
             result = split_view_service_.handleSceneCleared(settings_);

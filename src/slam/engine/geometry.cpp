@@ -770,13 +770,97 @@ namespace lfs::slam::engine {
         double best_score = std::numeric_limits<double>::infinity();
         best.inliers.assign(n, 0);
 
+        // On wide-baseline rigs (>= 10 cm inter-sensor baseline), central P3P is only
+        // geometrically exact when all 3 sampled rays share the same sensor optical center;
+        // purely uniform triples across N sensors waste (1 - 1/N^2) of iterations (75% on
+        // 2-cam rigs, 96% on 5-cam rigs) on parallax-corrupted hypotheses. Sample mostly
+        // from same-sensor buckets while reserving a global mixed-sensor fallback fraction
+        // so thin frames where no single sensor holds >= 3 inliers can still recover a pose.
+        // Compact near-concentric rigs (< 10 cm baseline) keep pure global sampling so
+        // opposite-hemisphere correspondences continue to condition 360-degree poses well.
+        struct SensorBucket {
+            unsigned sensor = 0;
+            std::vector<size_t> indices;
+        };
+        std::vector<SensorBucket> valid_buckets;
+        std::vector<size_t> bucket_cum_weights;
+        std::vector<int> obs_to_bucket;
+        size_t total_bucket_obs = 0;
+        if (camera.isRig() && camera.maxPairwiseBaseline() >= 0.10) {
+            const unsigned n_sensors = camera.sensorCount();
+            std::vector<std::vector<size_t>> per_sensor(n_sensors);
+            for (size_t k = 0; k < n; ++k) {
+                const unsigned s = observations[k].sensor;
+                if (s < n_sensors && camera.usesSensor(s))
+                    per_sensor[s].push_back(k);
+            }
+            for (unsigned s = 0; s < n_sensors; ++s) {
+                if (per_sensor[s].size() >= 3) {
+                    total_bucket_obs += per_sensor[s].size();
+                    bucket_cum_weights.push_back(total_bucket_obs);
+                    valid_buckets.push_back({s, std::move(per_sensor[s])});
+                }
+            }
+            if (!valid_buckets.empty()) {
+                obs_to_bucket.assign(n, -1);
+                for (size_t bi = 0; bi < valid_buckets.size(); ++bi) {
+                    for (const size_t idx : valid_buckets[bi].indices)
+                        obs_to_bucket[idx] = static_cast<int>(bi);
+                }
+            }
+        }
+        const bool use_sensor_buckets = !valid_buckets.empty();
+        const double p_same_sensor =
+            use_sensor_buckets
+                ? ((total_bucket_obs == n)
+                       ? 0.90
+                       : std::clamp(double(total_bucket_obs) / double(n), 0.25, 0.85))
+                : 0.0;
+        const double p_global_mix = 1.0 - p_same_sensor;
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        std::vector<size_t> cur_bucket_inliers(valid_buckets.size(), 0);
+
+        auto draw_three_distinct = [&](size_t pool_size, size_t& a, size_t& b, size_t& c) {
+            a = std::uniform_int_distribution<size_t>(0, pool_size - 1)(rng);
+            b = std::uniform_int_distribution<size_t>(0, pool_size - 2)(rng);
+            if (b >= a)
+                ++b;
+            c = std::uniform_int_distribution<size_t>(0, pool_size - 3)(rng);
+            const size_t lo = std::min(a, b);
+            const size_t hi = std::max(a, b);
+            if (c >= lo)
+                ++c;
+            if (c >= hi)
+                ++c;
+        };
+
         int dynamic_limit = max_iterations;
         std::vector<uint8_t> cur_inliers(n, 0);
 
         for (int iter = 0; iter < dynamic_limit; ++iter) {
-            size_t i0 = dist(rng), i1 = dist(rng), i2 = dist(rng);
-            if (i0 == i1 || i0 == i2 || i1 == i2)
-                continue;
+            size_t i0 = 0, i1 = 0, i2 = 0;
+            if (use_sensor_buckets) {
+                if (u01(rng) < p_same_sensor) {
+                    const size_t pick = std::uniform_int_distribution<size_t>(0, total_bucket_obs - 1)(rng);
+                    const size_t bi = static_cast<size_t>(
+                        std::upper_bound(bucket_cum_weights.begin(), bucket_cum_weights.end(), pick) -
+                        bucket_cum_weights.begin());
+                    const auto& bucket = valid_buckets[std::min(bi, valid_buckets.size() - 1)].indices;
+                    size_t a = 0, b = 0, c = 0;
+                    draw_three_distinct(bucket.size(), a, b, c);
+                    i0 = bucket[a];
+                    i1 = bucket[b];
+                    i2 = bucket[c];
+                } else {
+                    draw_three_distinct(n, i0, i1, i2);
+                }
+            } else {
+                i0 = dist(rng);
+                i1 = dist(rng);
+                i2 = dist(rng);
+                if (i0 == i1 || i0 == i2 || i1 == i2)
+                    continue;
+            }
             const unsigned s0 = observations[i0].sensor;
             const bool same_rig_sensor =
                 camera.isRig() && s0 == observations[i1].sensor && s0 == observations[i2].sensor;
@@ -810,6 +894,8 @@ namespace lfs::slam::engine {
                 size_t count = 0;
                 double msac_score = 0.0;
                 std::fill(cur_inliers.begin(), cur_inliers.end(), uint8_t(0));
+                if (use_sensor_buckets)
+                    std::fill(cur_bucket_inliers.begin(), cur_bucket_inliers.end(), size_t(0));
                 for (size_t k = 0; k < n; ++k) {
                     const auto& obs = observations[k];
                     const Eigen::Vector3d p_rig = pose * obs.world;
@@ -819,6 +905,8 @@ namespace lfs::slam::engine {
                         if (err2 < thresh_sq) {
                             cur_inliers[k] = 1;
                             ++count;
+                            if (use_sensor_buckets && obs_to_bucket[k] >= 0)
+                                ++cur_bucket_inliers[size_t(obs_to_bucket[k])];
                             msac_score += err2;
                         } else {
                             msac_score += thresh_sq;
@@ -834,8 +922,34 @@ namespace lfs::slam::engine {
                     best.inliers = cur_inliers;
                     best_score = msac_score;
                     // Adaptive RANSAC stopping bound (99.5% confidence).
-                    const double ratio = double(count) / double(n);
-                    const double p_all_inliers = ratio * ratio * ratio;
+                    double p_all_inliers = 0.0;
+                    if (use_sensor_buckets) {
+                        double p_bucket = 0.0;
+                        for (size_t bi = 0; bi < valid_buckets.size(); ++bi) {
+                            const size_t nb = valid_buckets[bi].indices.size();
+                            const size_t kb = cur_bucket_inliers[bi];
+                            if (kb >= 3) {
+                                const double w_b = double(nb) / double(total_bucket_obs);
+                                const double p_b = (double(kb) / double(nb)) *
+                                                   (double(kb - 1) / double(nb - 1)) *
+                                                   (double(kb - 2) / double(nb - 2));
+                                p_bucket += w_b * p_b;
+                            }
+                        }
+                        if (p_bucket > 0.0) {
+                            // Conservative exact lower bound on drawing an exact central single-sensor inlier triple.
+                            p_all_inliers = p_same_sensor * p_bucket;
+                        } else if (count >= 3) {
+                            // No single sensor holds >= 3 inliers; rely on the mixed-sensor fallback rate.
+                            const double p_global = (double(count) / double(n)) *
+                                                    (double(count - 1) / double(n - 1)) *
+                                                    (double(count - 2) / double(n - 2));
+                            p_all_inliers = p_global_mix * p_global;
+                        }
+                    } else {
+                        const double ratio = double(count) / double(n);
+                        p_all_inliers = ratio * ratio * ratio;
+                    }
                     if (p_all_inliers > 1e-6 && p_all_inliers < 0.999999) {
                         const int needed = int(std::ceil(std::log(0.005) / std::log(1.0 - p_all_inliers)));
                         dynamic_limit = std::min(dynamic_limit, std::max(30, needed));
@@ -875,6 +989,35 @@ namespace lfs::slam::engine {
         double best_score = std::numeric_limits<double>::infinity();
         best.inliers.assign(n, 0);
         std::vector<uint8_t> cur_inliers(n, 0);
+        std::vector<uint8_t> refit_inliers(n, 0);
+        std::vector<Eigen::Vector3d> inl_src;
+        std::vector<Eigen::Vector3d> inl_dst;
+        inl_src.reserve(n);
+        inl_dst.reserve(n);
+
+        auto evaluate_cand = [&](const Sim3& cand, std::vector<uint8_t>& out_inliers,
+                                 size_t& out_count, double& out_score) {
+            const Sim3 inv = cand.inverse();
+            out_count = 0;
+            out_score = 0.0;
+            std::fill(out_inliers.begin(), out_inliers.end(), uint8_t(0));
+            for (size_t k = 0; k < n; ++k) {
+                Eigen::Vector2d uv_a, uv_b;
+                const bool ok_a = camera.projectRig(observations[k].sensor_a, cand * pb_cam[k], uv_a, true);
+                const bool ok_b = camera.projectRig(observations[k].sensor_b, inv * pa_cam[k], uv_b, true);
+                if (ok_a && ok_b) {
+                    const double err_a = (uv_a - observations[k].pixel_a).squaredNorm();
+                    const double err_b = (uv_b - observations[k].pixel_b).squaredNorm();
+                    if (err_a < thresh_sq && err_b < thresh_sq) {
+                        out_inliers[k] = 1;
+                        ++out_count;
+                        out_score += 0.5 * (err_a + err_b);
+                        continue;
+                    }
+                }
+                out_score += thresh_sq;
+            }
+        };
 
         int dynamic_limit = max_iterations;
         for (int iter = 0; iter < dynamic_limit; ++iter) {
@@ -888,34 +1031,49 @@ namespace lfs::slam::engine {
                 continue;
             if (!fix_scale && (cand->s < 0.125 || cand->s > 8.0))
                 continue;
-            const Sim3 inv = cand->inverse();
 
             size_t count = 0;
             double score = 0.0;
-            std::fill(cur_inliers.begin(), cur_inliers.end(), uint8_t(0));
-            for (size_t k = 0; k < n; ++k) {
-                Eigen::Vector2d uv_a, uv_b;
-                const bool ok_a = camera.projectRig(observations[k].sensor_a, (*cand) * pb_cam[k], uv_a, true);
-                const bool ok_b = camera.projectRig(observations[k].sensor_b, inv * pa_cam[k], uv_b, true);
-                if (ok_a && ok_b) {
-                    const double err_a = (uv_a - observations[k].pixel_a).squaredNorm();
-                    const double err_b = (uv_b - observations[k].pixel_b).squaredNorm();
-                    if (err_a < thresh_sq && err_b < thresh_sq) {
-                        cur_inliers[k] = 1;
-                        ++count;
-                        score += 0.5 * (err_a + err_b);
-                        continue;
-                    }
-                }
-                score += thresh_sq;
-            }
+            evaluate_cand(*cand, cur_inliers, count, score);
+
             if (count > best.inlier_count || (count == best.inlier_count && score < best_score)) {
                 best.success = count >= 12;
                 best.S_a_from_b = *cand;
                 best.inlier_count = count;
                 best.inliers = cur_inliers;
                 best_score = score;
-                const double ratio = double(count) / double(n);
+
+                // Local Optimization (LO-RANSAC): refit Umeyama on all inliers whenever a new best is found.
+                for (int lo = 0; lo < 2 && best.inlier_count >= 6; ++lo) {
+                    inl_src.clear();
+                    inl_dst.clear();
+                    for (size_t k = 0; k < n; ++k) {
+                        if (best.inliers[k]) {
+                            inl_src.push_back(pb_cam[k]);
+                            inl_dst.push_back(pa_cam[k]);
+                        }
+                    }
+                    const auto refit = solveUmeyamaSim3(inl_src, inl_dst, fix_scale);
+                    if (!refit || (!fix_scale && (refit->s < 0.125 || refit->s > 8.0)))
+                        break;
+                    size_t rcount = 0;
+                    double rscore = 0.0;
+                    evaluate_cand(*refit, refit_inliers, rcount, rscore);
+                    if (rcount > best.inlier_count || (rcount == best.inlier_count && rscore < best_score - 1e-9)) {
+                        const bool grew = rcount > best.inlier_count;
+                        best.success = rcount >= 12;
+                        best.S_a_from_b = *refit;
+                        best.inlier_count = rcount;
+                        best.inliers = refit_inliers;
+                        best_score = rscore;
+                        if (!grew)
+                            break;
+                    } else {
+                        break;
+                    }
+                }
+
+                const double ratio = double(best.inlier_count) / double(n);
                 const double p3 = ratio * ratio * ratio;
                 if (p3 > 1e-6 && p3 < 0.999999) {
                     const int needed = int(std::ceil(std::log(0.005) / std::log(1.0 - p3)));

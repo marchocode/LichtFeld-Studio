@@ -15,6 +15,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -60,6 +61,12 @@ namespace lfs::io {
         ByCameras
     };
 
+    struct ColmapTimedObservation {
+        std::string camera_name;
+        std::string relative_image;
+        double seconds;
+    };
+
     // Public types that clients need
     struct LoadOptions {
         int resize_factor = -1;
@@ -89,6 +96,11 @@ namespace lfs::io {
         // When true, and splat_tensor_allocator is set, PLY SH-rest is encoded to
         // q16 on the way in (no float32 SplatData.shN GPU workspace).
         bool shN_q16 = false;
+        // A temporal initializer needs observed seed points or an explicit
+        // external seed. Synthetic fallback points do not belong to a capture.
+        bool allow_random_seed = true;
+        bool load_seed_points = true;
+        std::vector<ColmapTimedObservation> colmap_timed_observations = {};
     };
 
     class LoadCancelledError : public std::runtime_error {

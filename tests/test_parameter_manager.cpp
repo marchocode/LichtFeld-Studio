@@ -48,6 +48,19 @@ namespace {
         EXPECT_EQ(config.resize_factor, 4);
     }
 
+    TEST(ParameterManagerTest, RejectedEditsRestoreAcceptedValuesAndPreserveNewerEdits) {
+        lfs::vis::ParameterManager manager;
+        ASSERT_TRUE(manager.ensureLoaded());
+        const auto accepted = manager.copyActiveParams();
+        manager.modifyActiveParams([&](auto& opt) { opt.enable_eval = !accepted.enable_eval; });
+        const auto rejected_serial = manager.dirtySerial();
+        manager.restoreActiveParamsIfUnchanged(rejected_serial, accepted);
+        EXPECT_EQ(manager.copyActiveParams().enable_eval, accepted.enable_eval);
+        manager.modifyActiveParams([](auto& opt) { opt.iterations = 321; });
+        manager.restoreActiveParamsIfUnchanged(rejected_serial, accepted);
+        EXPECT_EQ(manager.copyActiveParams().iterations, 321u);
+    }
+
     TEST(ParameterManagerTest, EditableDatasetUsesConfigurationAuthorityWithHeadlessFallback) {
         lfs::vis::ParameterManager manager;
         ASSERT_TRUE(manager.ensureLoaded());
@@ -1090,6 +1103,20 @@ namespace {
         manager.autoScaleSteps(600);
         EXPECT_EQ(manager.getActiveParams().iterations, 30000u);
         EXPECT_FLOAT_EQ(manager.getActiveParams().steps_scaler, 1.f);
+    }
+
+    TEST(ParameterManagerTest, CliDataloaderSeedPropagatesToDatasetConfig) {
+        for (const int seed : {0, 42, 2026}) {
+            const auto seed_str = std::to_string(seed);
+            const char* argv[]{"LichtFeld-Studio", "--seed", seed_str.c_str()};
+            const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+            ASSERT_TRUE(parsed) << parsed.error();
+
+            lfs::vis::ParameterManager manager;
+            manager.setSessionDefaults(**parsed);
+            EXPECT_EQ(manager.getDatasetConfig().dataloader_seed, seed);
+            EXPECT_EQ(manager.createForDataset("/tmp/scene", "/tmp/out").dataset.dataloader_seed, seed);
+        }
     }
 
 } // namespace

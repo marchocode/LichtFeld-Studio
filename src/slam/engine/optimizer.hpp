@@ -78,13 +78,20 @@ namespace lfs::slam::engine {
         Eigen::Vector2d pixel = Eigen::Vector2d::Zero();
         double inv_var = 1.0;
         bool outlier = false;
+        double depth_prior = 0.0;   // Optional metric depth prior in map units (<= 0 disables).
+        double depth_inv_var = 0.0; // 1 / sigma_log_z^2 for Huber log(z / depth_prior) residual.
     };
+
+    double frozenReprojectionCost(const CameraModel& camera, const std::vector<BaPose>& poses,
+                                  const std::vector<BaPoint>& points, const std::vector<BaEdge>& observations,
+                                  double cutoff_sq);
 
     struct BaRelRotPrior {
         int pose_i = 0;                                          // previous KF
         int pose_j = 0;                                          // next KF
         Eigen::Matrix3d R_ji_meas = Eigen::Matrix3d::Identity(); // R_j * R_i^T
         double inv_var = 0.0;
+        double huber_delta = 2.5; // Huber threshold in sigma units (<= 0 disables Huber)
     };
 
     struct BaPosPrior {
@@ -101,6 +108,35 @@ namespace lfs::slam::engine {
         double huber_delta = 2.5;                                 // Huber threshold in sigma units
     };
 
+    // 1-DOF scalar baseline distance prior between two camera centers ||c_b - c_a|| = target_distance.
+    // Locks monocular scale gauge cleanly without overconstraining relative rotation or direction.
+    struct BaDistPrior {
+        int pose_a = 0;
+        int pose_b = 0;
+        double target_distance = 0.0;
+        double inv_var = 0.0;
+    };
+
+    // Velocity-eliminated 3-pose IMU preintegration factor in metric Z-up world coordinates.
+    // Couples consecutive macro-intervals (a->b of dt_ab, b->c of dt_bc) without auxiliary velocity states:
+    //   r = alpha_a*c_a + alpha_b*c_b + alpha_c*c_c
+    //       + R_a^T*v_a + R_b^T*v_b + R_c^T*v_c - g_term   (m/s)
+    // Enforces metric local scale, trajectory smoothness, and 2-DOF gravity roll/pitch simultaneously.
+    struct BaImuTripletPrior {
+        int pose_a = 0;
+        int pose_b = 0;
+        int pose_c = 0;
+        double alpha_a = 0.0;                             //  1 / dt_ab
+        double alpha_b = 0.0;                             // -(1/dt_ab + 1/dt_bc)
+        double alpha_c = 0.0;                             //  1 / dt_bc
+        Eigen::Vector3d v_a = Eigen::Vector3d::Zero();    // alpha_a * lever_rig - R_ri * (dv_ab - dp_ab/dt_ab)
+        Eigen::Vector3d v_b = Eigen::Vector3d::Zero();    // alpha_b * lever_rig - R_ri * (dp_bc/dt_bc)
+        Eigen::Vector3d v_c = Eigen::Vector3d::Zero();    // alpha_c * lever_rig
+        Eigen::Vector3d g_term = Eigen::Vector3d::Zero(); // 0.5 * g_world * (dt_ab + dt_bc)
+        double inv_var = 0.0;                             // 1 / sigma_mps^2
+        double huber_delta = 2.5;                         // Huber threshold in sigma units
+    };
+
     struct BaOptions {
         int max_iterations = 12;
         int second_pass_iterations = 6;
@@ -109,7 +145,12 @@ namespace lfs::slam::engine {
         double budget_seconds = 0.0; // 0 = unbounded
         double initial_lambda = 1e-3;
         bool reject_outliers = true;
-        bool optimize_mono_intrinsics = false; // Jointly refine monocular (f, cx, cy, k1, k2) in Schur LM.
+        bool optimize_mono_intrinsics = false;              // Jointly refine monocular (f, k1, k2[, cx, cy]) in Schur LM.
+        unsigned optimize_mono_camera_index = 0;            // Single camera slot when optimize_mono_camera_indices is empty.
+        std::vector<unsigned> optimize_mono_camera_indices; // Optional camera slots refined jointly in one Schur block.
+        bool optimize_focal = true;                         // Refine focal length f when optimize_mono_intrinsics is enabled.
+        bool optimize_principal_point = true;               // Refine (cx, cy) when optimize_mono_intrinsics is enabled.
+        bool optimize_distortion = true;                    // Refine (k1, k2) when optimize_mono_intrinsics is enabled.
     };
 
     struct BaStats {
@@ -118,6 +159,10 @@ namespace lfs::slam::engine {
         double final_cost = 0.0;
         double final_lambda = 1e-3;
         size_t outlier_edges = 0;
+        size_t domain_guarded_steps = 0;
+        int pcg_solves = 0;
+        int ldlt_solves = 0;
+        bool used_blocked_dense_llt = false;
         bool applied = false;
         bool budget_exhausted = false;
     };
@@ -136,7 +181,9 @@ namespace lfs::slam::engine {
         std::stop_token stop = {},
         CameraModel* refined_camera = nullptr,
         const std::vector<BaPosPrior>& pos_priors = {},
-        const std::vector<BaAbsRotPrior>& abs_rot_priors = {});
+        const std::vector<BaAbsRotPrior>& abs_rot_priors = {},
+        const std::vector<BaDistPrior>& dist_priors = {},
+        const std::vector<BaImuTripletPrior>& imu_triplets = {});
 
     struct PoseGraphNode {
         uint32_t kf_id = 0;
@@ -151,6 +198,8 @@ namespace lfs::slam::engine {
         double weight = 1.0;
         double scale_weight = 1.0;
     };
+
+    double poseGraphTranslationScale(const std::vector<PoseGraphEdge>& edges);
 
     bool optimizePoseGraphSim3(
         std::vector<PoseGraphNode>& nodes,

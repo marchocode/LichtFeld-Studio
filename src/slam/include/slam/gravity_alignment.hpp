@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -8,6 +9,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <numbers>
+#include <slam/display_orientation.hpp>
 #include <string>
 #include <vector>
 
@@ -33,6 +35,7 @@ namespace lfs::slam {
         size_t samples = 0;
         double median_degrees = 0, p95_degrees = 0;
         bool available = false;
+        bool stabilized_imu = false;
         GravitySource source = GravitySource::None;
         std::string status = "No usable gravity samples";
     };
@@ -404,14 +407,15 @@ namespace lfs::slam {
     template <typename Poses>
     inline GravityAlignment estimateVisualGravityFromPoses(const Poses& poses,
                                                            const float* surface_normals = nullptr,
-                                                           size_t normal_count = 0) {
+                                                           size_t normal_count = 0, int display_rotation = 0) {
+        const auto camera_down = DisplayOrientation(display_rotation).displayDownInCamera();
         std::vector<glm::dvec3> centers;
         std::vector<glm::dvec3> downs;
         centers.reserve(poses.size());
         downs.reserve(poses.size());
         for (const auto& pose : poses) {
             centers.push_back(pose.center);
-            downs.push_back(pose.rotation * glm::dvec3(0.0, 1.0, 0.0));
+            downs.push_back(pose.rotation * camera_down);
         }
         return estimateVisualGravity(centers, downs, surface_normals, normal_count);
     }

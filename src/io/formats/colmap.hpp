@@ -51,6 +51,9 @@ namespace lfs::io {
         std::vector<float> qvec = {1.0f, 0.0f, 0.0f, 0.0f};
         std::vector<float> tvec = {0.0f, 0.0f, 0.0f};
         std::vector<ImagePoint2D> points2D;
+        std::optional<double> capture_seconds = {};
+        std::string capture_camera_name = {};
+        int capture_camera_id = 0;
     };
 
     struct Point3DTrackElement {
@@ -220,6 +223,8 @@ namespace lfs::io {
 
     struct ColmapWriteOptions {
         ColmapWriteFormat format = ColmapWriteFormat::Auto;
+        // An in-memory SLAM dataset has no source sparse records or observation tracks.
+        bool from_scene = false;
     };
 
     /**
@@ -230,7 +235,7 @@ namespace lfs::io {
      * Binary sparse metadata is preferred when both binary and text files exist.
      */
     Result<std::filesystem::path> find_colmap_sparse_model_path(
-        const std::filesystem::path& source_base);
+        const std::filesystem::path& source_base, bool* binary = nullptr);
 
     /**
      * @brief Write transformed cameras and point cloud back to COLMAP sparse files

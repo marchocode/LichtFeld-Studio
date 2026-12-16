@@ -5,9 +5,12 @@
 #include "core/image_io.hpp"
 #include "core/uuid.hpp"
 #include "gui/rmlui/rmlui_vk_backend.hpp"
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <gtest/gtest.h>
+#include <numbers>
 
 using lfs::vis::gui::PreviewTextureStatus;
 
@@ -28,6 +31,10 @@ class RenderInterfaceVKTestAccess {
 public:
     static auto decode(const std::filesystem::path& path, int max_size, bool overlay) {
         return RenderInterface_VK::DecodePreviewTexture(path, max_size, false, overlay);
+    }
+    static auto decodeUndistorted(const std::filesystem::path& path, int max_size,
+                                  const lfs::core::UndistortParams& params) {
+        return RenderInterface_VK::DecodePreviewTexture(path, max_size, false, false, {}, params);
     }
     static auto decodeMask(const std::shared_ptr<const std::vector<std::byte>>& encoded, int max_size) {
         return RenderInterface_VK::DecodePreviewTexture({}, max_size, false, true, encoded);
@@ -144,4 +151,87 @@ TEST_F(PreviewOverlayDecode, GrayAlphaRetainsItsAlphaInsteadOfUsingGrayAsCoverag
     ASSERT_TRUE(lfs::core::save_png(path, source.data(), 2, 1, 2, 8, 1));
     const auto decoded = RenderInterfaceVKTestAccess::decode(path, 64, true);
     EXPECT_EQ(decoded.pixels, (std::vector<Rml::byte>{0, 0, 0, 0, 50, 50, 50, 128}));
+}
+
+TEST_F(PreviewOverlayDecode, UndistortParamsRemapsFisheyePinholeFacesAndRespectsMaxSize) {
+    constexpr int kSize = 256;
+    std::vector<unsigned char> source(static_cast<size_t>(kSize) * kSize * 3, 0);
+    // Left half = red (240, 20, 20), right half = green (20, 240, 20).
+    for (int y = 0; y < kSize; ++y) {
+        for (int x = 0; x < kSize; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * kSize + static_cast<size_t>(x)) * 3;
+            if (x < kSize / 2) {
+                source[idx + 0] = 240;
+                source[idx + 1] = 20;
+                source[idx + 2] = 20;
+            } else {
+                source[idx + 0] = 20;
+                source[idx + 1] = 240;
+                source[idx + 2] = 20;
+            }
+        }
+    }
+    const auto path = directory / "fisheye_split.png";
+    ASSERT_TRUE(lfs::core::save_png(path, source.data(), kSize, kSize, 3, 8, 1));
+
+    // Build fisheye +/-X pinhole view parameters directly on CPU (avoiding CUDA allocations in Camera).
+    constexpr double kDeg = std::numbers::pi / 180.0;
+    constexpr float kFocal = 70.0f;
+    constexpr double kTilt = 60.0 * kDeg;
+    constexpr double kOuter = 0.5773502691896257; // tan(30 deg) for a 90 deg hemisphere reach
+    const int along_size = static_cast<int>(std::floor(kFocal * (std::tan(45.0 * kDeg) + kOuter)));
+    const int across_size = static_cast<int>(std::floor(2.0 * kFocal * std::tan(51.0 * kDeg)));
+    auto make_side_face = [&](const int sign) {
+        const float c = static_cast<float>(std::cos(kTilt));
+        const float t = static_cast<float>(sign * std::sin(kTilt));
+        const float centre = sign > 0 ? static_cast<float>(along_size - kFocal * kOuter)
+                                      : static_cast<float>(kFocal * kOuter);
+        return lfs::core::UndistortParams{
+            .src_fx = kFocal,
+            .src_fy = kFocal,
+            .src_cx = kSize * 0.5f,
+            .src_cy = kSize * 0.5f,
+            .dst_fx = kFocal,
+            .dst_fy = kFocal,
+            .dst_cx = centre,
+            .dst_cy = across_size * 0.5f,
+            .src_width = kSize,
+            .src_height = kSize,
+            .dst_width = along_size,
+            .dst_height = across_size,
+            .model_type = lfs::core::CameraModelType::FISHEYE,
+            .distortion = {},
+            .num_distortion = 0,
+            .view = true,
+            .view_rotation = {c, 0.0f, t, 0.0f, 1.0f, 0.0f, -t, 0.0f, c},
+        };
+    };
+    const auto plus_x_params = make_side_face(1);
+    const auto minus_x_params = make_side_face(-1);
+
+    const auto plus_x = RenderInterfaceVKTestAccess::decodeUndistorted(path, 128, plus_x_params);
+    const auto minus_x = RenderInterfaceVKTestAccess::decodeUndistorted(path, 128, minus_x_params);
+    ASSERT_GT(plus_x.width, 0);
+    ASSERT_GT(plus_x.height, 0);
+    EXPECT_LE(std::max(plus_x.width, plus_x.height), 128);
+    EXPECT_EQ(plus_x.pixels.size(), static_cast<size_t>(plus_x.width) * plus_x.height * 4u);
+    const double expected_aspect =
+        static_cast<double>(plus_x_params.dst_width) / static_cast<double>(plus_x_params.dst_height);
+    const double decoded_aspect =
+        static_cast<double>(plus_x.width) / static_cast<double>(plus_x.height);
+    EXPECT_NEAR(decoded_aspect, expected_aspect, 0.05);
+
+    auto mean_channel = [](const auto& decoded, const int channel) {
+        double sum = 0.0;
+        const size_t count = static_cast<size_t>(decoded.width) * decoded.height;
+        for (size_t i = 0; i < count; ++i) {
+            sum += static_cast<double>(decoded.pixels[i * 4 + static_cast<size_t>(channel)]);
+        }
+        return sum / static_cast<double>(count);
+    };
+    // +X face looks right -> green-dominant; -X face looks left -> red-dominant.
+    EXPECT_GT(mean_channel(plus_x, 1), mean_channel(plus_x, 0) + 100.0);
+    EXPECT_GT(mean_channel(minus_x, 0), mean_channel(minus_x, 1) + 100.0);
+    EXPECT_DOUBLE_EQ(mean_channel(plus_x, 3), 255.0);
+    EXPECT_DOUBLE_EQ(mean_channel(minus_x, 3), 255.0);
 }

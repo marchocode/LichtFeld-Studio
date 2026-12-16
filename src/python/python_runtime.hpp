@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "core/temporal_export_options.hpp"
 
 #include "core/error.hpp"
 #include "core/mesh2splat.hpp"
@@ -231,7 +232,7 @@ namespace lfs::python {
                                     bool rad_streamable,
                                     int spz_version,
                                     bool include_provenance,
-                                    int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations);
+                                    int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations, const lfs::core::TemporalExportOptions& temporal);
     LFS_PYTHON_RUNTIME_API void set_export_callback(ExportCallback cb);
     LFS_PYTHON_RUNTIME_API void invoke_export(int format, const std::string& path,
                                               const std::vector<std::string>& node_names, int sh_degree,
@@ -240,7 +241,7 @@ namespace lfs::python {
                                               int spz_version = 4,
                                               bool include_provenance = true,
                                               int lod_levels = 4, float lod_ratio = 0.5f, int chunk_count_k = 512,
-                                              float chunk_extent = 16.0f, int chunk_min_k = 8, int kmeans_iterations = 10);
+                                              float chunk_extent = 16.0f, int chunk_min_k = 8, int kmeans_iterations = 10, const lfs::core::TemporalExportOptions& temporal = {});
 
     using HasToolbarCallback = bool (*)();
 
@@ -332,6 +333,8 @@ namespace lfs::python {
         // Lifecycle
         void (*cleanup)() = nullptr;
         void (*begin_ui_frame)() = nullptr;
+        void (*tick_ui_callbacks)() = nullptr;
+        bool (*dispatch_key_event)(int logical_key, int physical_key, int mods, bool repeat) = nullptr;
         void (*prepare_ui)() = nullptr;
         void (*shutdown_ui_resources)() = nullptr;
     };
@@ -425,6 +428,11 @@ namespace lfs::python {
                                                         SetSequencerVisibleCallback set_cb);
     LFS_PYTHON_RUNTIME_API bool is_sequencer_visible();
     LFS_PYTHON_RUNTIME_API void set_sequencer_visible(bool visible);
+
+    // Opens the sequencer's video export dialog; false when export is unavailable.
+    using ShowSequencerExportCallback = bool (*)();
+    LFS_PYTHON_RUNTIME_API void set_show_sequencer_export_callback(ShowSequencerExportCallback cb);
+    LFS_PYTHON_RUNTIME_API bool show_sequencer_export();
 
     // Overlay state callbacks for Python overlay panels
     struct OverlayExportState {

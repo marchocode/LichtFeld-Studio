@@ -145,6 +145,7 @@ namespace lfs::vis {
     class VisualizerImplResetTest_RecoverLegacyScratchThenSaveAsRemovesLegacyFile_Test;
     class VisualizerImplResetTest_StartTrainingWaitsOutInFlightScratchAutosave_Test;
     class VisualizerImplResetTest_SaveAsAfterUntitledTrainingRoutesThroughFinishedTrainer_Test;
+    class VisualizerImplResetTest_StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure_Test;
     class VisualizerImplResetTest_ForceExitDiscardOnAutoCreatedProjectLeavesProjectAndNoAutosave_Test;
     class VisualizerImplResetTest_DatasetLoadIntoTitledProjectStartsUntitledSessionAndKeepsProjectFile_Test;
     class VisualizerImplResetTest_DatasetLoadIntoTrainedAutoCreatedProjectStartsUntitledSessionAndKeepsProjectFile_Test;
@@ -254,10 +255,14 @@ namespace lfs::vis::project {
         void cancelCleanup();
         [[nodiscard]] lfs::Result<void> clean(
             const std::filesystem::path& destination, const lfs::core::Uuid& expected_commit);
+        // An explicit New Project resets Camera Tracking. An import that replaces
+        // the scene preserves tracking and any export delivering its result.
+        enum class NewProjectPurpose { NewDocument,
+                                       ReplaceLoad };
         [[nodiscard]] lfs::Result<void>
         newProject(
-            ProjectSwitchDisposition disposition =
-                ProjectSwitchDisposition::RequireClean);
+            ProjectSwitchDisposition disposition = ProjectSwitchDisposition::RequireClean,
+            NewProjectPurpose purpose = NewProjectPurpose::NewDocument);
         [[nodiscard]] lfs::Result<void>
         createProjectAt(
             const std::filesystem::path& path,
@@ -505,6 +510,7 @@ namespace lfs::vis::project {
         friend class lfs::vis::VisualizerImplResetTest_RecoverLegacyScratchThenSaveAsRemovesLegacyFile_Test;
         friend class lfs::vis::VisualizerImplResetTest_StartTrainingWaitsOutInFlightScratchAutosave_Test;
         friend class lfs::vis::VisualizerImplResetTest_SaveAsAfterUntitledTrainingRoutesThroughFinishedTrainer_Test;
+        friend class lfs::vis::VisualizerImplResetTest_StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure_Test;
         friend class lfs::vis::VisualizerImplResetTest_ForceExitDiscardOnAutoCreatedProjectLeavesProjectAndNoAutosave_Test;
         friend class lfs::vis::VisualizerImplResetTest_DatasetLoadIntoTitledProjectStartsUntitledSessionAndKeepsProjectFile_Test;
         friend class lfs::vis::VisualizerImplResetTest_DatasetLoadIntoTrainedAutoCreatedProjectStartsUntitledSessionAndKeepsProjectFile_Test;
@@ -749,9 +755,13 @@ namespace lfs::vis::project {
         void cleanupRecoverySession();
         void removeDiscardedAutosaveArtifacts(
             const std::filesystem::path& master);
+        enum class TrainingSnapshotAdoption {
+            Automatic,
+            BeforeExplicitSave,
+            WriteSettlement
+        };
         [[nodiscard]] lfs::Result<void>
-        adoptCompletedTrainingSnapshot(
-            bool allow_during_application_close = false);
+        adoptCompletedTrainingSnapshot(TrainingSnapshotAdoption reason = TrainingSnapshotAdoption::Automatic);
         [[nodiscard]] lfs::Result<void>
         bindUntitledSessionToMaster(
             const std::filesystem::path& destination,
@@ -782,6 +792,7 @@ namespace lfs::vis::project {
 
         struct PendingDatasetRelocation {
             std::filesystem::path missing_path;
+            std::optional<std::filesystem::path> temporal_manifest;
             std::uint64_t open_epoch = 0;
             std::function<void(const std::filesystem::path&)>
                 retry;
@@ -804,6 +815,7 @@ namespace lfs::vis::project {
         [[nodiscard]] bool keepStoredCheckpointChapters() const;
         void beginPendingDatasetRelocation(
             std::filesystem::path missing_path,
+            std::optional<std::filesystem::path> temporal_manifest,
             std::function<void(const std::filesystem::path&)>
                 retry);
         void armMissingDatasetReload(

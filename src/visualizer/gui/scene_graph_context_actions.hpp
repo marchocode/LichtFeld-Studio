@@ -4,7 +4,7 @@
 #pragma once
 
 #include "core/point_cloud.hpp"
-#include "core/scene.hpp"
+#include "core/scene_merge.hpp"
 
 namespace lfs::vis::gui {
 
@@ -35,22 +35,7 @@ namespace lfs::vis::gui {
     }
 
     [[nodiscard]] inline bool showGroupMergeAction(const core::Scene& scene, const core::NodeId id) {
-        const auto* node = scene.getNodeById(id);
-        if (!node || node->type != core::NodeType::GROUP) {
-            return false;
-        }
-        const auto has_source = [&](const auto& self, const core::SceneNode& current) -> bool {
-            if (current.type == core::NodeType::SPLAT && current.model) {
-                return true;
-            }
-            for (const auto child_id : current.children) {
-                if (const auto* child = scene.getNodeById(child_id); child && self(self, *child)) {
-                    return true;
-                }
-            }
-            return false;
-        };
-        return has_source(has_source, *node);
+        return core::collectGroupMergeInputs(scene, id).has_value();
     }
 
 } // namespace lfs::vis::gui

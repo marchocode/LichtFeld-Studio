@@ -243,6 +243,7 @@ namespace lfs::vis::op {
                 // Click on existing marker: select only.
                 if (press_point_index_) {
                     selected_point_ = press_point_index_;
+                    pointSelected(static_cast<size_t>(*selected_point_));
                     state_.setSelectedPoint(selected_point_);
                     if (services().renderingOrNull()) {
                         services().renderingOrNull()->markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
@@ -254,6 +255,7 @@ namespace lfs::vis::op {
                 // Click near a marker (release may differ slightly): select.
                 if (const auto hit = hitTestPoint(press_pos_.x, press_pos_.y)) {
                     selected_point_ = hit;
+                    pointSelected(static_cast<size_t>(*selected_point_));
                     state_.setSelectedPoint(selected_point_);
                     if (services().renderingOrNull()) {
                         services().renderingOrNull()->markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
@@ -550,6 +552,16 @@ namespace lfs::vis::op {
             }
         }
         return best;
+    }
+
+    std::optional<glm::vec3> PointPickOperator::previewPoint(const glm::vec2 screen_position) const {
+        if (pointEditingBlocked() || press_active_ || pending_pick_ || picked_points_.size() >= max_points_ ||
+            hitTestPoint(screen_position.x, screen_position.y))
+            return std::nullopt;
+        const auto sample = sampleScreenPoint({glm::dvec2(screen_position), std::nullopt});
+        if (!Viewport::isValidWorldPosition(sample.world))
+            return std::nullopt;
+        return sample.world;
     }
 
     PointPickOperator::PointSample PointPickOperator::sampleScreenPoint(const PendingPick& pick) const {

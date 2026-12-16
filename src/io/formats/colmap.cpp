@@ -10,6 +10,7 @@
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "io/atomic_output.hpp"
+#include "io/colmap_writer.hpp"
 #include "io/filesystem_utils.hpp"
 #include "io/loaders/invalid_dataset_cameras.hpp"
 #include "io/loaders/loader_utils.hpp"
@@ -29,10 +30,12 @@
 #include <iomanip>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -40,6 +43,7 @@
 #include <system_error>
 #include <tbb/parallel_for.h>
 #include <tbb/task_group.h>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -2036,15 +2040,19 @@ namespace lfs::io {
     ColmapPointCloudLoadStats point3D_records_to_point_cloud_with_stats(
         std::vector<Point3DData> points,
         const LoadOptions& options) {
+        const int min_track_length = options.min_track_length;
+        const bool has_track_data = std::any_of(points.begin(), points.end(), [](const Point3DData& point) {
+            return point.track_count > 0;
+        });
+        const bool apply_track_filter = min_track_length > 0 && has_track_data;
         ColmapPointCloudLoadStats result{
             .point_cloud = {},
             .total_points = points.size(),
             .points_after_filtering = points.size(),
-            .track_filter_applied = options.min_track_length > 0,
+            .track_filter_applied = apply_track_filter,
         };
 
-        const int min_track_length = options.min_track_length;
-        if (min_track_length > 0) {
+        if (apply_track_filter) {
             const auto min_track = static_cast<size_t>(min_track_length);
             std::erase_if(points, [min_track](const Point3DData& point) {
                 return point.track_count < min_track;
@@ -3450,15 +3458,17 @@ namespace lfs::io {
                     calibration.radial_distortion,
                     calibration.tangential_distortion,
                     calibration.camera_model_type,
-                    img.name,
+                    img.capture_seconds ? img.capture_camera_name : img.name,
                     image_path,
                     mask_path,
                     cam_data.width,
                     cam_data.height,
                     camera_indices[i],
-                    static_cast<int>(img.camera_id),
+                    img.capture_seconds ? img.capture_camera_id : static_cast<int>(img.camera_id),
                     depth_path,
                     normal_path);
+                if (img.capture_seconds)
+                    camera->set_capture_seconds(*img.capture_seconds);
                 // The probed prior sizes decide whether the priors travel at their own size, and size the loader's slots.
                 camera->set_prior_sizes({output.depth_sizes[0], output.depth_sizes[1]},
                                         {output.normal_sizes[0], output.normal_sizes[1]});
@@ -3847,6 +3857,97 @@ namespace lfs::io {
         };
     }
 
+    CameraDataIntermediate make_colmap_camera_for_scene(const Camera& camera) {
+        const auto read_distortion = [&](const Tensor& tensor, const size_t max_count) {
+            if (!tensor.is_valid() || tensor.numel() == 0)
+                return std::vector<float>{};
+            if (tensor.numel() > max_count)
+                throw std::runtime_error(std::format("Unsupported COLMAP distortion for '{}'", camera.image_name()));
+            return tensor.to(DataType::Float32).to_vector();
+        };
+        CameraDataIntermediate record;
+        record.width = record.original_width = camera.camera_width();
+        record.height = record.original_height = camera.camera_height();
+        record.params = {camera.focal_x(), camera.focal_y(), camera.center_x(), camera.center_y()};
+        if (camera.is_undistort_prepared() && !lfs::core::is_view(camera.undistort_params())) {
+            // The sparse model describes the original files, including their distortion.
+            const auto& source = camera.undistort_params();
+            record.width = record.original_width = source.src_width;
+            record.height = record.original_height = source.src_height;
+            record.params = {source.src_fx, source.src_fy, source.src_cx, source.src_cy};
+        }
+        CAMERA_MODEL model;
+        switch (camera.camera_model_type()) {
+        case lfs::core::CameraModelType::PINHOLE: {
+            auto radial = read_distortion(camera.radial_distortion(), 6);
+            auto tangential = read_distortion(camera.tangential_distortion(), 2);
+            if (radial.empty() && tangential.empty()) {
+                model = CAMERA_MODEL::PINHOLE;
+                break;
+            }
+            const bool full = radial.size() > 2;
+            radial.resize(full ? 6 : 2);
+            tangential.resize(2);
+            record.params.insert(record.params.end(), {radial[0], radial[1], tangential[0], tangential[1]});
+            if (full)
+                record.params.insert(record.params.end(), radial.begin() + 2, radial.end());
+            model = full ? CAMERA_MODEL::FULL_OPENCV : CAMERA_MODEL::OPENCV;
+            break;
+        }
+        case lfs::core::CameraModelType::FISHEYE: {
+            auto radial = read_distortion(camera.radial_distortion(), 4);
+            (void)read_distortion(camera.tangential_distortion(), 0);
+            radial.resize(4);
+            record.params.insert(record.params.end(), radial.begin(), radial.end());
+            model = CAMERA_MODEL::OPENCV_FISHEYE;
+            break;
+        }
+        case lfs::core::CameraModelType::THIN_PRISM_FISHEYE: {
+            auto radial = read_distortion(camera.radial_distortion(), 4);
+            auto tangential = read_distortion(camera.tangential_distortion(), 4);
+            radial.resize(4);
+            tangential.resize(4);
+            record.params.insert(record.params.end(), {radial[0], radial[1], tangential[0], tangential[1],
+                                                       radial[2], radial[3], tangential[2], tangential[3]});
+            model = CAMERA_MODEL::THIN_PRISM_FISHEYE;
+            break;
+        }
+        case lfs::core::CameraModelType::EQUIRECTANGULAR:
+            model = CAMERA_MODEL::EQUIRECTANGULAR;
+            record.params = {static_cast<float>(record.width), static_cast<float>(record.height)};
+            break;
+        default:
+            throw std::runtime_error(std::format("Unsupported COLMAP camera model for '{}'", camera.image_name()));
+        }
+        if (!std::ranges::all_of(record.params, [](float value) { return std::isfinite(value); }))
+            throw std::runtime_error(std::format("Non-finite COLMAP camera parameters for '{}'", camera.image_name()));
+        record.model_id = static_cast<int>(model);
+        return record;
+    }
+
+    ColmapSparseModelData colmap_model_from_scene(const std::vector<ColmapCameraWriteData>& cameras) {
+        ColmapSparseModelData model;
+        model.source_binary = true;
+        model.images.reserve(cameras.size());
+        std::map<std::tuple<int, int, int, int, std::vector<float>>, uint32_t> intrinsics;
+        for (const auto& entry : cameras) {
+            if (!entry.camera || !entry.camera->has_image())
+                throw std::runtime_error("COLMAP export requires a live image camera for every scene entry");
+            const auto& camera = *entry.camera;
+            auto record = make_colmap_camera_for_scene(camera);
+            auto key = std::make_tuple(camera.camera_id(), record.model_id, record.width, record.height, record.params);
+            const auto [it, inserted] = intrinsics.try_emplace(std::move(key), static_cast<uint32_t>(intrinsics.size() + 1));
+            if (inserted) {
+                record.camera_id = it->second;
+                model.cameras.emplace(record.camera_id, std::move(record));
+            }
+            model.images.push_back(ImageData{.image_id = static_cast<uint32_t>(model.images.size() + 1),
+                                             .camera_id = it->second,
+                                             .name = camera.image_name()});
+        }
+        return model;
+    }
+
     size_t update_image_poses_from_cameras(
         std::vector<ImageData>& images,
         const std::vector<ColmapCameraWriteData>& cameras) {
@@ -4078,7 +4179,7 @@ namespace lfs::io {
         }
     }
 
-    double mean_observations_per_image(const std::vector<ImageData>& images) {
+    double mean_observations_per_image(const auto& images) {
         if (images.empty()) {
             return 0.0;
         }
@@ -4089,7 +4190,7 @@ namespace lfs::io {
         return static_cast<double>(observations) / static_cast<double>(images.size());
     }
 
-    double mean_track_length(const std::vector<Point3DData>& points) {
+    double mean_track_length(const auto& points) {
         if (points.empty()) {
             return 0.0;
         }
@@ -4384,41 +4485,59 @@ namespace lfs::io {
                        std::format("Failed to close COLMAP output '{}'", lfs::core::path_to_utf8(path)));
     }
 
-    void write_cameras_binary_file(const fs::path& path,
-                                   const std::unordered_map<uint32_t, CameraDataIntermediate>& cameras) {
+    Result<void> write_colmap_cameras_binary(
+        const std::filesystem::path& path,
+        const std::span<const ColmapBinaryCameraRecord> cameras) {
         std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc | std::ios::binary);
         if (!stream.is_open()) {
-            throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to open " + lfs::core::path_to_utf8(path),
+                              path);
         }
 
         write_pod<uint64_t>(stream, static_cast<uint64_t>(cameras.size()));
-        for (const uint32_t camera_id : sorted_camera_ids(cameras)) {
-            const auto& camera = cameras.at(camera_id);
-            write_pod<uint32_t>(stream, camera_id);
+        for (const auto& camera : cameras) {
+            write_pod<uint32_t>(stream, camera.camera_id);
             write_pod<int32_t>(stream, camera.model_id);
-            write_pod<uint64_t>(stream, static_cast<uint64_t>(camera.width));
-            write_pod<uint64_t>(stream, static_cast<uint64_t>(camera.height));
-            for (const float param : camera.params) {
-                write_pod<double>(stream, static_cast<double>(param));
+            write_pod<uint64_t>(stream, camera.width);
+            write_pod<uint64_t>(stream, camera.height);
+            for (const double param : camera.params) {
+                write_pod<double>(stream, param);
             }
         }
-        finalize_colmap_output(stream, path);
+        stream.flush();
+        if (!stream.good()) {
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to flush " + lfs::core::path_to_utf8(path),
+                              path);
+        }
+        stream.close();
+        if (stream.fail()) {
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to close " + lfs::core::path_to_utf8(path),
+                              path);
+        }
+        return {};
     }
 
-    void write_images_binary_file(const fs::path& path, const std::vector<ImageData>& images) {
+    Result<void> write_colmap_images_binary(
+        const std::filesystem::path& path,
+        const std::span<const ColmapBinaryImageRecord> images) {
         std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc | std::ios::binary);
         if (!stream.is_open()) {
-            throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to open " + lfs::core::path_to_utf8(path),
+                              path);
         }
 
         write_pod<uint64_t>(stream, static_cast<uint64_t>(images.size()));
         for (const auto& image : images) {
             write_pod<uint32_t>(stream, image.image_id);
-            for (const float value : image.qvec) {
-                write_pod<double>(stream, static_cast<double>(value));
+            for (const double value : image.qvec) {
+                write_pod<double>(stream, value);
             }
-            for (const float value : image.tvec) {
-                write_pod<double>(stream, static_cast<double>(value));
+            for (const double value : image.tvec) {
+                write_pod<double>(stream, value);
             }
             write_pod<uint32_t>(stream, image.camera_id);
             stream.write(image.name.c_str(), static_cast<std::streamsize>(image.name.size() + 1));
@@ -4429,13 +4548,29 @@ namespace lfs::io {
                 write_pod<uint64_t>(stream, point.point3D_id);
             }
         }
-        finalize_colmap_output(stream, path);
+        stream.flush();
+        if (!stream.good()) {
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to flush " + lfs::core::path_to_utf8(path),
+                              path);
+        }
+        stream.close();
+        if (stream.fail()) {
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to close " + lfs::core::path_to_utf8(path),
+                              path);
+        }
+        return {};
     }
 
-    void write_points3D_binary_file(const fs::path& path, const std::vector<Point3DData>& points) {
+    Result<void> write_colmap_points3D_binary(
+        const std::filesystem::path& path,
+        const std::span<const ColmapBinaryPoint3DRecord> points) {
         std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc | std::ios::binary);
         if (!stream.is_open()) {
-            throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to open " + lfs::core::path_to_utf8(path),
+                              path);
         }
 
         write_pod<uint64_t>(stream, static_cast<uint64_t>(points.size()));
@@ -4444,9 +4579,9 @@ namespace lfs::io {
             write_pod<double>(stream, point.xyz[0]);
             write_pod<double>(stream, point.xyz[1]);
             write_pod<double>(stream, point.xyz[2]);
-            write_pod<uint8_t>(stream, point.color[0]);
-            write_pod<uint8_t>(stream, point.color[1]);
-            write_pod<uint8_t>(stream, point.color[2]);
+            write_pod<uint8_t>(stream, point.rgb[0]);
+            write_pod<uint8_t>(stream, point.rgb[1]);
+            write_pod<uint8_t>(stream, point.rgb[2]);
             write_pod<double>(stream, point.error);
             write_pod<uint64_t>(stream, static_cast<uint64_t>(point.track.size()));
             for (const auto& track : point.track) {
@@ -4454,11 +4589,88 @@ namespace lfs::io {
                 write_pod<uint32_t>(stream, track.point2D_idx);
             }
         }
-        finalize_colmap_output(stream, path);
+        stream.flush();
+        if (!stream.good()) {
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to flush " + lfs::core::path_to_utf8(path),
+                              path);
+        }
+        stream.close();
+        if (stream.fail()) {
+            return make_error(ErrorCode::WRITE_FAILURE,
+                              "Failed to close " + lfs::core::path_to_utf8(path),
+                              path);
+        }
+        return {};
+    }
+
+    void write_cameras_binary_file(const fs::path& path,
+                                   const std::unordered_map<uint32_t, CameraDataIntermediate>& cameras) {
+        std::vector<ColmapBinaryCameraRecord> records;
+        records.reserve(cameras.size());
+        for (const uint32_t camera_id : sorted_camera_ids(cameras)) {
+            const auto& camera = cameras.at(camera_id);
+            ColmapBinaryCameraRecord rec;
+            rec.camera_id = camera_id;
+            rec.model_id = camera.model_id;
+            rec.width = static_cast<uint64_t>(camera.width);
+            rec.height = static_cast<uint64_t>(camera.height);
+            rec.params.reserve(camera.params.size());
+            for (const float param : camera.params) {
+                rec.params.push_back(static_cast<double>(param));
+            }
+            records.push_back(std::move(rec));
+        }
+        if (const auto res = write_colmap_cameras_binary(path, records); !res) {
+            throw std::runtime_error(res.error().format());
+        }
+    }
+
+    void write_images_binary_file(const fs::path& path, const std::vector<ImageData>& images) {
+        std::vector<ColmapBinaryImageRecord> records;
+        records.reserve(images.size());
+        for (const auto& image : images) {
+            ColmapBinaryImageRecord rec;
+            rec.image_id = image.image_id;
+            rec.camera_id = image.camera_id;
+            for (size_t i = 0; i < 4 && i < image.qvec.size(); ++i)
+                rec.qvec[i] = static_cast<double>(image.qvec[i]);
+            for (size_t i = 0; i < 3 && i < image.tvec.size(); ++i)
+                rec.tvec[i] = static_cast<double>(image.tvec[i]);
+            rec.name = image.name;
+            rec.points2D.reserve(image.points2D.size());
+            for (const auto& pt : image.points2D) {
+                rec.points2D.push_back({pt.x, pt.y, pt.point3D_id});
+            }
+            records.push_back(std::move(rec));
+        }
+        if (const auto res = write_colmap_images_binary(path, records); !res) {
+            throw std::runtime_error(res.error().format());
+        }
+    }
+
+    void write_points3D_binary_file(const fs::path& path, const std::vector<Point3DData>& points) {
+        std::vector<ColmapBinaryPoint3DRecord> records;
+        records.reserve(points.size());
+        for (const auto& point : points) {
+            ColmapBinaryPoint3DRecord rec;
+            rec.point3D_id = point.point3D_id;
+            rec.xyz = {point.xyz[0], point.xyz[1], point.xyz[2]};
+            rec.rgb = {point.color[0], point.color[1], point.color[2]};
+            rec.error = point.error;
+            rec.track.reserve(point.track.size());
+            for (const auto& t : point.track) {
+                rec.track.push_back({t.image_id, t.point2D_idx});
+            }
+            records.push_back(std::move(rec));
+        }
+        if (const auto res = write_colmap_points3D_binary(path, records); !res) {
+            throw std::runtime_error(res.error().format());
+        }
     }
 
     void write_cameras_text_file(const fs::path& path,
-                                 const std::unordered_map<uint32_t, CameraDataIntermediate>& cameras) {
+                                 const auto& cameras) {
         std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc);
         if (!stream.is_open()) {
             throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
@@ -4468,21 +4680,20 @@ namespace lfs::io {
         stream << "# Camera list with one line of data per camera:\n";
         stream << "#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]\n";
         stream << "# Number of cameras: " << cameras.size() << '\n';
-        for (const uint32_t camera_id : sorted_camera_ids(cameras)) {
-            const auto& camera = cameras.at(camera_id);
+        for (const auto& [camera_id, camera] : cameras) {
             stream << camera_id << ' '
                    << camera_model_name(camera.model_id) << ' '
                    << camera.width << ' '
                    << camera.height;
-            for (const float param : camera.params) {
-                stream << ' ' << static_cast<double>(param);
+            for (const auto param : camera.params) {
+                stream << ' ' << param;
             }
             stream << '\n';
         }
         finalize_colmap_output(stream, path);
     }
 
-    void write_images_text_file(const fs::path& path, const std::vector<ImageData>& images) {
+    void write_images_text_file(const fs::path& path, const auto& images) {
         std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc);
         if (!stream.is_open()) {
             throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
@@ -4497,11 +4708,11 @@ namespace lfs::io {
 
         for (const auto& image : images) {
             stream << image.image_id;
-            for (const float value : image.qvec) {
-                stream << ' ' << static_cast<double>(value);
+            for (const auto value : image.qvec) {
+                stream << ' ' << value;
             }
-            for (const float value : image.tvec) {
-                stream << ' ' << static_cast<double>(value);
+            for (const auto value : image.tvec) {
+                stream << ' ' << value;
             }
             stream << ' ' << image.camera_id << ' ' << image.name << '\n';
 
@@ -4517,7 +4728,7 @@ namespace lfs::io {
         finalize_colmap_output(stream, path);
     }
 
-    void write_points3D_text_file(const fs::path& path, const std::vector<Point3DData>& points) {
+    void write_points3D_text_file(const fs::path& path, const auto& points) {
         std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc);
         if (!stream.is_open()) {
             throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
@@ -4530,13 +4741,19 @@ namespace lfs::io {
                << ", mean track length: " << mean_track_length(points) << '\n';
 
         for (const auto& point : points) {
+            const auto& color = [&]() -> const auto& {
+                if constexpr (requires { point.rgb; })
+                    return point.rgb;
+                else
+                    return point.color;
+            }();
             stream << point.point3D_id << ' '
                    << point.xyz[0] << ' '
                    << point.xyz[1] << ' '
                    << point.xyz[2] << ' '
-                   << static_cast<int>(point.color[0]) << ' '
-                   << static_cast<int>(point.color[1]) << ' '
-                   << static_cast<int>(point.color[2]) << ' '
+                   << static_cast<int>(color[0]) << ' '
+                   << static_cast<int>(color[1]) << ' '
+                   << static_cast<int>(color[2]) << ' '
                    << point.error;
             for (const auto& track : point.track) {
                 stream << ' ' << track.image_id << ' ' << track.point2D_idx;
@@ -4544,6 +4761,24 @@ namespace lfs::io {
             stream << '\n';
         }
         finalize_colmap_output(stream, path);
+    }
+
+    void write_colmap_sparse_text(
+        const std::filesystem::path& directory,
+        const std::span<const ColmapBinaryCameraRecord> cameras,
+        const std::span<const ColmapBinaryImageRecord> images,
+        const std::span<const ColmapBinaryPoint3DRecord> points) {
+        std::vector<const ColmapBinaryCameraRecord*> ordered_cameras;
+        ordered_cameras.reserve(cameras.size());
+        for (const auto& camera : cameras)
+            ordered_cameras.push_back(&camera);
+        std::ranges::sort(ordered_cameras, {}, [](const auto* camera) { return camera->camera_id; });
+        const auto entries = ordered_cameras | std::views::transform([](const auto* camera) {
+                                 return std::pair<uint32_t, const ColmapBinaryCameraRecord&>{camera->camera_id, *camera};
+                             });
+        write_cameras_text_file(directory / "cameras.txt", entries);
+        write_images_text_file(directory / "images.txt", images);
+        write_points3D_text_file(directory / "points3D.txt", points);
     }
 
     void remove_obsolete_sparse_files(const fs::path& output_sparse_path, const bool wrote_binary) {
@@ -4590,7 +4825,7 @@ namespace lfs::io {
     }
 
     Result<std::filesystem::path> find_colmap_sparse_model_path(
-        const std::filesystem::path& source_base) {
+        const std::filesystem::path& source_base, bool* const binary) {
         if (source_base.empty()) {
             return make_error(ErrorCode::PATH_NOT_FOUND,
                               "COLMAP source path is empty",
@@ -4602,12 +4837,16 @@ namespace lfs::io {
             const fs::path cameras_bin = find_file_in_paths(search_paths, "cameras.bin");
             const fs::path images_bin = find_file_in_paths(search_paths, "images.bin");
             if (!cameras_bin.empty() && !images_bin.empty()) {
+                if (binary)
+                    *binary = true;
                 return absolute_sparse_directory(cameras_bin.parent_path());
             }
 
             const fs::path cameras_txt = find_file_in_paths(search_paths, "cameras.txt");
             const fs::path images_txt = find_file_in_paths(search_paths, "images.txt");
             if (!cameras_txt.empty() && !images_txt.empty()) {
+                if (binary)
+                    *binary = false;
                 return absolute_sparse_directory(cameras_txt.parent_path());
             }
 
@@ -4767,6 +5006,54 @@ namespace lfs::io {
         }
     }
 
+    static Result<void> expand_colmap_timed_observations(
+        std::vector<ImageData>& images, const LoadOptions& options, const fs::path& base) {
+        if (options.colmap_timed_observations.empty())
+            return {};
+        std::unordered_map<std::string, const ImageData*> poses;
+        std::unordered_set<std::string> requested;
+        for (const auto& observation : options.colmap_timed_observations)
+            requested.insert(observation.camera_name);
+        for (const auto& image : images) {
+            const auto path = lfs::core::utf8_to_path(image.name);
+            const auto stem = lfs::core::path_to_utf8(path.stem());
+            const auto parent = lfs::core::path_to_utf8(path.parent_path().filename());
+            if (stem != parent && requested.contains(stem) && requested.contains(parent))
+                return make_error(ErrorCode::INVALID_DATASET,
+                                  std::format("COLMAP calibration image '{}' matches two timed cameras", image.name), base);
+            const auto& key = requested.contains(stem) ? stem : parent;
+            if (requested.contains(key) && !poses.emplace(key, &image).second)
+                return make_error(ErrorCode::INVALID_DATASET,
+                                  std::format("Multiple COLMAP calibration images for camera '{}'", key), base);
+        }
+        if (poses.size() != requested.size() || images.size() != poses.size())
+            return make_error(ErrorCode::INVALID_DATASET,
+                              std::format("Expected one COLMAP pose per timed camera ({} cameras, {} poses, {} matched)",
+                                          requested.size(), images.size(), poses.size()),
+                              base);
+
+        std::vector<ImageData> expanded;
+        expanded.reserve(options.colmap_timed_observations.size());
+        for (const auto& observation : options.colmap_timed_observations) {
+            throw_if_load_cancel_requested(options);
+            const auto& pose = *poses.at(observation.camera_name);
+            if (pose.image_id > static_cast<std::uint32_t>(std::numeric_limits<int>::max()))
+                return make_error(ErrorCode::INVALID_DATASET,
+                                  std::format("COLMAP calibration image ID exceeds the camera range for '{}'", observation.camera_name),
+                                  base);
+            expanded.push_back({.image_id = static_cast<std::uint32_t>(expanded.size() + 1),
+                                .camera_id = pose.camera_id,
+                                .name = observation.relative_image,
+                                .qvec = pose.qvec,
+                                .tvec = pose.tvec,
+                                .capture_seconds = observation.seconds,
+                                .capture_camera_name = observation.camera_name,
+                                .capture_camera_id = static_cast<int>(pose.image_id)});
+        }
+        images = std::move(expanded);
+        return {};
+    }
+
     Result<LoadOutcome<std::tuple<std::vector<std::shared_ptr<Camera>>, Tensor>>>
     read_colmap_cameras_and_images(const std::filesystem::path& base,
                                    const std::string& images_folder,
@@ -4788,6 +5075,8 @@ namespace lfs::io {
             auto images = read_images_binary(images_file, options, &pose_tally, &point2d_tally);
             if (point_records)
                 record_views(images, cam_map, *point_records);
+            if (auto expanded = expand_colmap_timed_observations(images, options, base); !expanded)
+                return std::unexpected(expanded.error());
 
             auto validation = validate_colmap_dataset_layout_impl(base, images_folder, images, cam_map, options);
             if (!validation) {
@@ -4914,6 +5203,8 @@ namespace lfs::io {
             auto images = read_images_text_camera_metadata_only(images_file, options, &pose_tally);
             if (point_records)
                 record_views(images, cam_map, *point_records);
+            if (auto expanded = expand_colmap_timed_observations(images, options, base); !expanded)
+                return std::unexpected(expanded.error());
 
             auto validation = validate_colmap_dataset_layout_impl(base, images_folder, images, cam_map, options);
             if (!validation) {
@@ -5245,7 +5536,28 @@ namespace lfs::io {
         }
 
         try {
-            ColmapSparseModelData model = read_colmap_sparse_model_for_write(source_base);
+            if (options.from_scene) {
+                const auto source = core::native_fs::weakly_canonical(source_base);
+                const auto destination = core::native_fs::weakly_canonical(output_sparse_path);
+                const auto contains = [](const fs::path& root, fs::path path) {
+                    while (!path.empty()) {
+                        if (paths_equivalent_or_lexically_equal(root, path))
+                            return true;
+                        auto parent = path.parent_path();
+                        if (parent == path)
+                            break;
+                        path = std::move(parent);
+                    }
+                    return false;
+                };
+                if (contains(source, destination) || contains(destination, source)) {
+                    return make_error(ErrorCode::PATH_NOT_WRITABLE,
+                                      "Choose a COLMAP export folder separate from the SLAM source",
+                                      output_sparse_path);
+                }
+            }
+            ColmapSparseModelData model = options.from_scene ? colmap_model_from_scene(cameras)
+                                                             : read_colmap_sparse_model_for_write(source_base);
             const size_t dropped_images = update_image_poses_from_cameras(model.images, cameras);
             const bool clear_observation_links = point_cloud_requires_untracked_export(model.points3D, point_cloud);
             model.points3D = build_points3D_for_write(model.points3D, point_cloud, point_cloud_transform);
@@ -5254,6 +5566,10 @@ namespace lfs::io {
                 clear_image_point3D_references(model.images);
                 clear_point3D_tracks(model.points3D);
             }
+
+            const bool write_binary = options.format == ColmapWriteFormat::Binary ||
+                                      (options.format == ColmapWriteFormat::Auto && model.source_binary);
+            validate_colmap_model_for_write(model, write_binary);
 
             std::error_code ec;
             const auto output_parent = output_sparse_path.parent_path().empty()
@@ -5266,10 +5582,6 @@ namespace lfs::io {
                                   output_sparse_path);
             }
 
-            const bool write_binary = options.format == ColmapWriteFormat::Binary ||
-                                      (options.format == ColmapWriteFormat::Auto && model.source_binary);
-            validate_colmap_model_for_write(model, write_binary);
-
             const auto staging_path = make_atomic_temp_output_path(output_sparse_path);
             ScopedStagingDirectory staging_cleanup(staging_path);
             clone_sparse_directory_for_staging(output_sparse_path, staging_path);
@@ -5279,7 +5591,11 @@ namespace lfs::io {
                 write_images_binary_file(staging_path / "images.bin", model.images);
                 write_points3D_binary_file(staging_path / "points3D.bin", model.points3D);
             } else {
-                write_cameras_text_file(staging_path / "cameras.txt", model.cameras);
+                const auto ids = sorted_camera_ids(model.cameras);
+                const auto entries = ids | std::views::transform([&](const uint32_t id) {
+                                         return std::pair<uint32_t, const CameraDataIntermediate&>{id, model.cameras.at(id)};
+                                     });
+                write_cameras_text_file(staging_path / "cameras.txt", entries);
                 write_images_text_file(staging_path / "images.txt", model.images);
                 write_points3D_text_file(staging_path / "points3D.txt", model.points3D);
             }

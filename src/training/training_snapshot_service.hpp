@@ -7,6 +7,7 @@
 
 #include "core/error.hpp"
 #include "core/parameters.hpp"
+#include "core/temporal_splat_row.hpp"
 #include "core/uuid.hpp"
 
 #include <cuda_runtime_api.h>
@@ -38,8 +39,8 @@ namespace lfs::training {
     class BackgroundSH;
 
     struct TrainingSnapshotServiceConfig {
-        std::size_t ring_slots = 3;
-        std::size_t band_bytes = 16ull * 1024 * 1024;
+        std::size_t ring_slots = 4;
+        std::size_t band_bytes = 32ull * 1024 * 1024;
         std::size_t calibration_bytes = 8ull * 1024 * 1024;
         int calibration_iterations = 4;
         // Stream snapshots directly through the pinned host ring by default so
@@ -182,6 +183,7 @@ namespace lfs::training {
         const AdamOptimizer* popspa_optimizer = nullptr;
         const CalibrationCorrection* calibration_correction = nullptr;
         const BackgroundSH* skybox = nullptr;
+        std::optional<core::TemporalSplatTimeRange> capture_range;
         std::span<const cudaStream_t> mutating_streams;
         // Runs inside the measured safe-point clock after all mutation streams
         // are quiescent. The callback may only copy detached value state and

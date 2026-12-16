@@ -6,6 +6,7 @@
 #include "io/project_chapters.hpp"
 #include "core/crop_polygon.hpp"
 #include "core/native_fs.hpp"
+#include "core/optimization_step_schedule.hpp"
 
 #include "core/path_utils.hpp"
 #include "core/utc_time.hpp"
@@ -2611,6 +2612,7 @@ namespace lfs::io::project {
             auto has_image =
                 optional<bool>(value, "has_image", "SCNG", field);
             auto split = required<std::string>(value, "split", "SCNG", field);
+            auto capture_seconds = optional<double>(value, "capture_seconds", "SCNG", field);
             std::uint64_t sfm_observation_count = 0;
             if (const auto found = value.find("sfm_observations"); found != value.end()) {
                 if (!found->is_number_unsigned()) {
@@ -2638,13 +2640,14 @@ namespace lfs::io::project {
                                 model, camera_width, camera_height, image_width,
                                 image_height, image_name, image_path, mask_path, mask_asset_uuid,
                                 depth_path, normal_path, has_alpha, has_image,
-                                split)) {
+                                split, capture_seconds)) {
                 return std::move(*error);
             }
             if (*camera_width < 0 || *camera_height < 0 || *image_width < 0 ||
                 *image_height < 0 || (*split != "train" && *split != "eval") ||
                 !std::isfinite(*focal_x) || !std::isfinite(*focal_y) ||
-                !std::isfinite(*center_x) || !std::isfinite(*center_y)) {
+                !std::isfinite(*center_x) || !std::isfinite(*center_y) ||
+                (*capture_seconds && (!std::isfinite(**capture_seconds) || **capture_seconds < 0.0))) {
                 return fail<CameraRecord>(
                     lfs::ErrorCode::DataLoss, "A scene camera record is invalid.",
                     std::format("SCNG.{} contains invalid dimensions, split, or intrinsics",
@@ -2677,6 +2680,7 @@ namespace lfs::io::project {
                 .has_image = has_image->value_or(true),
                 .split = std::move(*split),
                 .sfm_observation_count = sfm_observation_count,
+                .capture_seconds = *capture_seconds,
             };
         }
 
@@ -2706,6 +2710,8 @@ namespace lfs::io::project {
             fields.emplace_back("has_alpha", value.has_alpha);
             fields.emplace_back("has_image", value.has_image);
             fields.emplace_back("split", value.split);
+            if (value.capture_seconds)
+                fields.emplace_back("capture_seconds", *value.capture_seconds);
             if (value.sfm_observation_count > 0)
                 fields.emplace_back("sfm_observations", value.sfm_observation_count);
             if (value.mask_asset_uuid)
@@ -3415,7 +3421,7 @@ namespace lfs::io::project {
         }
 
         Json dataset_json(const lfs::core::param::DatasetConfig& value) {
-            return Json{
+            Json result{
                 {"images", value.images},
                 {"resize_factor", value.resize_factor},
                 {"test_every", value.test_every},
@@ -3423,11 +3429,15 @@ namespace lfs::io::project {
                 {"timelapse_every", value.timelapse_every},
                 {"max_width", value.max_width},
                 {"min_track_length", value.min_track_length},
+                {"dataloader_seed", value.dataloader_seed},
                 {"invert_masks", value.invert_masks},
                 {"mask_threshold", value.mask_threshold},
                 {"centralize_dataset", value.centralize_dataset},
                 {"loading_params", ordered_json_from(value.loading_params.to_json())},
             };
+            if (value.colmap_from_scene)
+                result["colmap_from_scene"] = true;
+            return result;
         }
 
         lfs::Result<lfs::core::param::DatasetConfig> parse_dataset_json(
@@ -3452,17 +3462,20 @@ namespace lfs::io::project {
                 required<int>(value, "max_width", "PRMS", "dataset");
             auto min_track =
                 required<int>(value, "min_track_length", "PRMS", "dataset");
+            auto dataloader_seed =
+                optional<int>(value, "dataloader_seed", "PRMS", "dataset");
             auto invert =
                 required<bool>(value, "invert_masks", "PRMS", "dataset");
             auto threshold =
                 required<float>(value, "mask_threshold", "PRMS", "dataset");
             auto centralize = required<std::string>(
                 value, "centralize_dataset", "PRMS", "dataset");
+            auto colmap_from_scene = optional<bool>(value, "colmap_from_scene", "PRMS", "dataset");
             const auto loading = value.find("loading_params");
             if (auto error =
                     first_error(images, resize, test_every, timelapse_images,
-                                timelapse_every, max_width, min_track, invert,
-                                threshold, centralize)) {
+                                timelapse_every, max_width, min_track, dataloader_seed,
+                                invert, threshold, centralize, colmap_from_scene)) {
                 return std::move(*error);
             }
             if (loading == value.end() || !loading->is_object()) {
@@ -3492,6 +3505,8 @@ namespace lfs::io::project {
             result.timelapse_every = *timelapse_every;
             result.max_width = *max_width;
             result.min_track_length = *min_track;
+            result.dataloader_seed = dataloader_seed->value_or(result.dataloader_seed);
+            result.colmap_from_scene = colmap_from_scene->value_or(false);
             result.invert_masks = *invert;
             result.mask_threshold = *threshold;
             result.centralize_dataset = std::move(*centralize);
@@ -3578,6 +3593,7 @@ namespace lfs::io::project {
         const auto active = dom_.get<std::string>("active_strategy");
         const JsonChapterDom::Json* presets = dom_.get_json_ref("presets");
         const JsonChapterDom::Json* dataset = dom_.get_json_ref("dataset");
+        const JsonChapterDom::Json* temporal_auto = dom_.get_json_ref("temporal_auto");
         if (!active || !valid_pending_strategy(*active) || !presets ||
             !presets->is_object() || !dataset) {
             return fail<ParameterManagerSnapshot>(
@@ -3608,6 +3624,48 @@ namespace lfs::io::project {
             return parse_parameter_json(
                 *role_object, std::format("presets.{}.{}", strategy, role));
         };
+        TemporalAutoStates parsed_temporal_auto{};
+        if (temporal_auto) {
+            if (!temporal_auto->is_object()) {
+                return fail<ParameterManagerSnapshot>(
+                    lfs::ErrorCode::DataLoss,
+                    "Temporal Auto settings are invalid.",
+                    "PRMS.temporal_auto must be an object", "PRMS", "temporal_auto");
+            }
+            for (size_t i = 0; i < temporal_auto_roles.size(); ++i) {
+                const auto strategy = temporal_auto_roles[i];
+                const auto it = temporal_auto->find(strategy);
+                if (it == temporal_auto->end())
+                    continue;
+                if (!it->is_object()) {
+                    return fail<ParameterManagerSnapshot>(
+                        lfs::ErrorCode::DataLoss,
+                        "Temporal Auto strategy settings are invalid.",
+                        std::format("PRMS.temporal_auto.{} must be an object", strategy),
+                        "PRMS", std::format("temporal_auto.{}", strategy));
+                }
+                if (const auto manual = it->find("manual"); manual != it->end()) {
+                    if (!manual->is_boolean()) {
+                        return fail<ParameterManagerSnapshot>(
+                            lfs::ErrorCode::DataLoss,
+                            "Temporal Auto override state is invalid.",
+                            std::format("PRMS.temporal_auto.{}.manual must be boolean", strategy),
+                            "PRMS", std::format("temporal_auto.{}.manual", strategy));
+                    }
+                    parsed_temporal_auto[i].manual = manual->get<bool>();
+                }
+                if (const auto sources = it->find("sources"); sources != it->end()) {
+                    if (!sources->is_object() || !core::param::valid_temporal_step_source(strategy, *sources)) {
+                        return fail<ParameterManagerSnapshot>(
+                            lfs::ErrorCode::DataLoss,
+                            "Temporal Auto scaling sources are invalid.",
+                            std::format("PRMS.temporal_auto.{}.sources is missing fields or has invalid values", strategy),
+                            "PRMS", std::format("temporal_auto.{}.sources", strategy));
+                    }
+                    parsed_temporal_auto[i].source = *sources;
+                }
+            }
+        }
         auto mcmc_session = parse_preset("mcmc", "session");
         auto mrnf_session = parse_preset("mrnf", "session");
         auto igs_session = parse_preset("igs+", "session");
@@ -3675,6 +3733,7 @@ namespace lfs::io::project {
                 std::move(mrnf_current->references),
             .igs_current_references =
                 std::move(igs_current->references),
+            .temporal_auto = std::move(parsed_temporal_auto),
             .dataset = std::move(*parsed_dataset),
         };
         return *cached_snapshot_;
@@ -3741,6 +3800,17 @@ namespace lfs::io::project {
                     "PRMS", std::format("presets.{}", field));
             }
         }
+        for (size_t i = 0; i < value.temporal_auto.size(); ++i) {
+            const auto& state = value.temporal_auto[i];
+            const auto strategy = temporal_auto_roles[i];
+            if (state.source && !core::param::valid_temporal_step_source(strategy, *state.source)) {
+                return fail<void>(
+                    lfs::ErrorCode::InvalidArgument,
+                    "Temporal Auto scaling sources are invalid.",
+                    std::format("PRMS.temporal_auto.{}.sources is missing fields or has invalid values", strategy),
+                    "PRMS", std::format("temporal_auto.{}.sources", strategy));
+            }
+        }
         if (const std::string invalid = value.dataset.validate(); !invalid.empty()) {
             return fail<void>(
                 lfs::ErrorCode::InvalidArgument,
@@ -3766,6 +3836,8 @@ namespace lfs::io::project {
             merged.erase("ppisp_sidecar_path");
             merged.erase("config_file");
             merged.erase("headless");
+            if (path == "dataset" && !known.contains("colmap_from_scene"))
+                merged.erase("colmap_from_scene");
             return dom_.set_json(path, std::move(merged));
         };
         if (auto result =
@@ -3808,6 +3880,36 @@ namespace lfs::io::project {
                          parameter_json(value.igs_current,
                                         value.igs_current_references));
             !result) {
+            return result;
+        }
+        JsonChapterDom::Json temporal_auto =
+            dom_.get_json("temporal_auto").value_or(JsonChapterDom::Json::object());
+        if (!temporal_auto.is_object())
+            temporal_auto = JsonChapterDom::Json::object();
+        for (size_t i = 0; i < value.temporal_auto.size(); ++i) {
+            const auto strategy = temporal_auto_roles[i];
+            const auto& state_value = value.temporal_auto[i];
+            auto state = temporal_auto.value(strategy, JsonChapterDom::Json::object());
+            if (!state.is_object())
+                state = JsonChapterDom::Json::object();
+            if (state_value.manual)
+                state["manual"] = true;
+            else
+                state.erase("manual");
+            if (state_value.source)
+                state["sources"] = *state_value.source;
+            else
+                state.erase("sources");
+            if (state.empty())
+                temporal_auto.erase(strategy);
+            else
+                temporal_auto[strategy] = std::move(state);
+        }
+        if (temporal_auto.empty()) {
+            if (auto result = dom_.remove("temporal_auto"); !result) {
+                return lfs::Result<void>::failure(std::move(result).error());
+            }
+        } else if (auto result = dom_.set_json("temporal_auto", std::move(temporal_auto)); !result) {
             return result;
         }
         return merge_at("dataset", dataset_json(value.dataset));

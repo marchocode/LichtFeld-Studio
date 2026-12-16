@@ -41,6 +41,13 @@ namespace lfs::rendering::exportpp {
         float rotation[9];             // camera rotation, glm::mat3 memory order (column-major)
         float skybox_world_to_data[9]; // visualizer -> data world basis, column-major
         float coeffs[48];              // [K, 3] row-major SH coefficients
+        const float* res_rgb = nullptr;
+        int res_width = 0;
+        int res_height = 0;
+        float res_el_min = -0.04f;
+        float res_e1[3] = {1.0f, 0.0f, 0.0f};
+        float res_e2[3] = {0.0f, 0.0f, 1.0f};
+        float res_u[3] = {0.0f, -1.0f, 0.0f};
         int degree = 3;
         int full_width = 0;
         int full_height = 0;
@@ -67,5 +74,10 @@ namespace lfs::rendering::exportpp {
     // out u8 HWC RGB = mix(max(sh_skybox * exposure_factor, 0), rgb, alpha) with straight alpha.
     cudaError_t launchCompositeSkyboxBand(const SkyboxCompositeParams& params, const float* rgb_chw,
                                           const float* alpha, unsigned char* dst, cudaStream_t stream);
+
+    // out float RGB = mix(max(sh_skybox * exposure_factor, 0), rgb, alpha) with straight alpha.
+    // Supports HWC ([H,W,4] -> [H,W,3]) when is_hwc is true and CHW ([4,H,W] -> [3,H,W]) otherwise.
+    cudaError_t launchCompositeSkyboxRgbaFloat(const SkyboxCompositeParams& params, const float* rgba_src,
+                                               float* rgb_dst, bool is_hwc, bool flip_y, cudaStream_t stream);
 
 } // namespace lfs::rendering::exportpp

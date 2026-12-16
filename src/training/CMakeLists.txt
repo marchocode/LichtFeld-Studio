@@ -10,6 +10,7 @@ add_subdirectory(rasterization/gsplat)
 
 # LibTorch-free CUDA kernels
 set(LFS_TRAINING_KERNEL_SOURCES
+    components/temporal_motion_cuda.cu
     kernels/loss_tensor_contract.cpp
     kernels/camera_loss_heatmap.cu
     kernels/thin_structure.cu
@@ -139,6 +140,11 @@ set(TRAINING_NEW_SOURCES
         training_cropbox_mask.cpp
         trainer.cpp
         trainer_popspa.cpp
+        lidar/lidar_prior_projection.cu
+        lidar/lidar_solid_field.cu
+        lidar/lidar_support_shell.cu
+        lidar/lidar_freespace_carving.cu
+        lidar/lidar_mono_fusion.cu
         noise_infill.cpp
         normal_auto_generate.cpp
         vram_ledger.cpp
@@ -181,7 +187,7 @@ target_link_libraries(lfs_training
         gsplat_backend_lfs      # LibTorch-free gsplat rasterization backend
     PRIVATE
         lfs_depth_anchor        # Shared depth-anchor fit + sidecar cache
-        lfs_preprocessing       # MoGe-3 depth and normal auto-generate
+        lfs_preprocessing       # DA3 depth and normal auto-generate
         lfs_python_utils
         lfs_rendering           # Mesh2Splat for mesh initialization
 )

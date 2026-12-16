@@ -242,9 +242,12 @@ namespace lfs::vis {
         VkDescriptorSetLayout scene_descriptor_layout = VK_NULL_HANDLE;
         VkDescriptorPool scene_descriptor_pool = VK_NULL_HANDLE;
         VulkanSceneImageUploader scene_image_uploader;
+        VulkanSceneImageUploader offscreen_scene_image_uploader;
+        VkDescriptorSet offscreen_scene_descriptor_set = VK_NULL_HANDLE;
         VulkanMeshPass mesh_pass;
         VulkanEnvironmentPass environment_pass;
         VulkanDepthBlitPass depth_blit_pass;
+        VulkanCameraEffectsPass camera_effects_pass;
         VulkanDepthBlitPass split_depth_blit_pass;
         VulkanSplitViewPass split_view_pass;
 
@@ -390,12 +393,21 @@ namespace lfs::vis {
                     if (sceneSplitActive(p)) {
                         return true;
                     }
-                    const auto& frame = resourcesForFrame(p.frame_slot);
-                    return scene_image_uploader.hasImage() && scene_pipeline != VK_NULL_HANDLE &&
-                           frame.scene_descriptor_set != VK_NULL_HANDLE;
+                    const auto [uploader, descriptor_set] = sceneBinding(p.frame_slot);
+                    return uploader.hasImage() && scene_pipeline != VK_NULL_HANDLE &&
+                           descriptor_set != VK_NULL_HANDLE;
                 },
                 [this, rect_of](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
                     recordScenePass(c.cmd, rect_of(c), p);
+                });
+            addGraphPass(
+                "point_pick_surface_hover", P::WorldOverlay,
+                [this](const VulkanViewportPassParams& p) {
+                    return surfaceHoverDepth(p) != nullptr &&
+                           surfaceHoverPass(p).hasDepth(p.frame_slot);
+                },
+                [this](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
+                    recordSurfaceHover(c, p);
                 });
             addGraphPass(
                 "depth_blit", P::DepthBlit,
@@ -418,10 +430,48 @@ namespace lfs::vis {
                 [this, rect_of](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
                     recordMeshPass(c.cmd, rect_of(c), p);
                 });
+            const auto matched_camera_depth = [this](const VulkanViewportPassParams& p, const std::size_t frame_slot) {
+                if (!p.camera_dof_depth_ready)
+                    return false;
+                const auto depth_view = p.depth_blit.external_image_view;
+                return depth_view != VK_NULL_HANDLE ? depth_blit_pass.depthView(frame_slot) == depth_view
+                                                    : !p.mesh_items.empty();
+            };
+            addGraphPass(
+                "camera_effects", P::Geometry,
+                [matched_camera_depth](const VulkanViewportPassParams& p) {
+                    if (!p.camera_effects_frame)
+                        return false;
+                    const bool has_color = p.external_scene_image_view != VK_NULL_HANDLE ||
+                                           p.scene_image || !p.mesh_items.empty();
+                    return (p.camera_dof.chromatic.x != 0.0f && has_color) ||
+                           (p.camera_dof.needsDepth() && matched_camera_depth(p, p.frame_slot));
+                },
+                [this, matched_camera_depth](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
+                    auto optics = p.camera_dof;
+                    if (optics.needsDepth() && !matched_camera_depth(p, c.frame_slot)) {
+                        // Live aberration can continue while depth catches up. A
+                        // still export must include every requested camera effect.
+                        if (p.camera_effects_recorded)
+                            return;
+                        optics.pupil_radius = 0.0f;
+                        optics.air.w = 0.0f;
+                    }
+                    const bool recorded = camera_effects_pass.record(
+                        *context, *p.camera_effects_frame, {{c.rect_x, c.rect_y}, {c.rect_w, c.rect_h}},
+                        optics, p.depth_blit, depth_blit_pass.depthView(c.frame_slot),
+                        [this](auto shader, auto descriptors, const auto& push, auto& layout, auto& pipeline) {
+                            return createPipeline(viewport_shaders::kScreenQuadVertSpv, shader, "camera_effects", descriptors, &push,
+                                                  false, PipelineVertexLayout::ScreenQuad, layout, pipeline,
+                                                  VK_NULL_HANDLE, false, false);
+                        });
+                    if (p.camera_effects_recorded)
+                        *p.camera_effects_recorded = recorded;
+                });
             addGraphPass(
                 "scene_capture", P::Geometry,
                 [](const VulkanViewportPassParams& p) {
-                    return !p.mesh_items.empty() && p.record_scene_capture != nullptr;
+                    return p.needsComposedSceneCapture() && p.record_scene_capture != nullptr;
                 },
                 [](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
                     (void)p.record_scene_capture(p.scene_capture_context, c.cmd);
@@ -753,7 +803,9 @@ namespace lfs::vis {
                                         scene_descriptor_layout,
                                         "viewport.scene.descriptor.layout");
 
-            const auto descriptor_count = static_cast<std::uint32_t>(frame_resources.size());
+            // The offscreen image expires after readback. The live descriptor
+            // must keep its own binding when resize defers new interop uploads.
+            const auto descriptor_count = static_cast<std::uint32_t>(frame_resources.size() + 1);
             VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count};
             VkDescriptorPoolCreateInfo pool_info{};
             pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -776,8 +828,8 @@ namespace lfs::vis {
                                         scene_descriptor_pool,
                                         "viewport.scene.descriptor.pool");
 
-            std::vector<VkDescriptorSetLayout> layouts(frame_resources.size(), scene_descriptor_layout);
-            std::vector<VkDescriptorSet> sets(frame_resources.size(), VK_NULL_HANDLE);
+            std::vector<VkDescriptorSetLayout> layouts(descriptor_count, scene_descriptor_layout);
+            std::vector<VkDescriptorSet> sets(descriptor_count, VK_NULL_HANDLE);
             VkDescriptorSetAllocateInfo alloc_info{};
             alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
             alloc_info.descriptorPool = scene_descriptor_pool;
@@ -802,6 +854,9 @@ namespace lfs::vis {
                                              "viewport.scene.descriptor[{}]",
                                              i);
             }
+            offscreen_scene_descriptor_set = sets.back();
+            context->setDebugObjectName(VK_OBJECT_TYPE_DESCRIPTOR_SET, offscreen_scene_descriptor_set,
+                                        "viewport.scene.descriptor.offscreen");
             return true;
         }
 
@@ -1381,7 +1436,8 @@ namespace lfs::vis {
                                           VkPipelineLayout& pipeline_layout,
                                           VkPipeline& pipeline,
                                           VkDescriptorSetLayout extra_descriptor_layout = VK_NULL_HANDLE,
-                                          bool depth_test = false) {
+                                          bool depth_test = false,
+                                          bool has_depth_attachment = true) {
             if (push_constant) {
                 VkPhysicalDeviceProperties properties{};
                 vkGetPhysicalDeviceProperties(context->physicalDevice(), &properties);
@@ -1584,8 +1640,8 @@ namespace lfs::vis {
             rendering_info.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
             rendering_info.colorAttachmentCount = 1;
             rendering_info.pColorAttachmentFormats = &color_format;
-            rendering_info.depthAttachmentFormat = depth_stencil_format;
-            rendering_info.stencilAttachmentFormat = depth_stencil_format;
+            rendering_info.depthAttachmentFormat = has_depth_attachment ? depth_stencil_format : VK_FORMAT_UNDEFINED;
+            rendering_info.stencilAttachmentFormat = rendering_info.depthAttachmentFormat;
 
             VkGraphicsPipelineCreateInfo pipeline_info{};
             pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -2103,9 +2159,21 @@ namespace lfs::vis {
             }
         }
 
+        struct SceneBinding {
+            VulkanSceneImageUploader& uploader;
+            VkDescriptorSet descriptor_set;
+        };
+
+        [[nodiscard]] SceneBinding sceneBinding(const std::size_t frame_slot) {
+            if (context->recordingOffscreenFrame())
+                return {offscreen_scene_image_uploader, offscreen_scene_descriptor_set};
+            return {scene_image_uploader, resourcesForFrame(frame_slot).scene_descriptor_set};
+        }
+
         void uploadSceneImage(const VulkanViewportPassParams& params) {
-            auto& frame = resourcesForFrame(params.frame_slot);
-            scene_image_uploader.upload(params, frame.scene_descriptor_set);
+            auto [uploader, descriptor_set] = sceneBinding(params.frame_slot);
+            if (uploader.init(*context, scene_sampler))
+                uploader.upload(params, descriptor_set);
         }
 
         void prepare(const VulkanViewportPassParams& params) {
@@ -2315,6 +2383,47 @@ namespace lfs::vis {
             return resourcesForFrame(params.frame_slot).scene_split_active;
         }
 
+        [[nodiscard]] VulkanDepthBlitPass& surfaceHoverPass(const VulkanViewportPassParams& params) {
+            return sceneSplitActive(params) ? split_depth_blit_pass : depth_blit_pass;
+        }
+
+        [[nodiscard]] const VulkanDepthBlitParams* surfaceHoverDepth(const VulkanViewportPassParams& params) const {
+            // Meshes can occlude the Gaussian depth used for picking.
+            if (!params.surface_hover || !params.mesh_items.empty() || !std::isfinite(params.surface_hover->view_depth) ||
+                params.surface_hover->view_depth <= 0.0f)
+                return nullptr;
+            if (params.split_view.enabled && !sceneSplitActive(params))
+                return nullptr;
+            const auto& panel = params.surface_hover->right_panel ? params.split_view.right : params.split_view.left;
+            // Only reuse a split depth image when its UVs cover this panel directly.
+            if (sceneSplitActive(params) &&
+                (!panel.normalize_x_to_panel || panel.texcoord_scale != glm::vec2(1.0f) ||
+                 panel.texcoord_offset != glm::vec2(0.0f)))
+                return nullptr;
+            const auto& depth = sceneSplitActive(params) ? panel.depth_blit : params.depth_blit;
+            // The halo compares linear depths. Point Cloud mode only provides NDC depth.
+            return !depth.depth_is_ndc && depth.external_image_view != VK_NULL_HANDLE ? &depth : nullptr;
+        }
+
+        void recordSurfaceHover(const ViewportRecordContext& record, const VulkanViewportPassParams& params) {
+            const auto* depth = surfaceHoverDepth(params);
+            if (!depth)
+                return;
+
+            const auto& hover = *params.surface_hover;
+            const auto min = glm::ivec2(glm::round(hover.panel.min * params.framebuffer_scale));
+            const auto max = glm::ivec2(glm::round(hover.panel.max * params.framebuffer_scale));
+            if (min.x < 0 || min.y < 0 || max.x <= min.x || max.y <= min.y ||
+                max.x > static_cast<int>(record.extent.width) || max.y > static_cast<int>(record.extent.height))
+                return;
+            const VkRect2D rect{{min.x, min.y}, {static_cast<uint32_t>(max.x - min.x), static_cast<uint32_t>(max.y - min.y)}};
+            surfaceHoverPass(params).recordSurfaceHover(record.cmd, rect, *depth, params.frame_slot,
+                                                        {.center = hover.center * params.framebuffer_scale,
+                                                         .radius = hover.radius * params.framebuffer_scale,
+                                                         .view_depth = hover.view_depth,
+                                                         .color = hover.color});
+        }
+
         void prepareSplitDepth(const VulkanViewportPassParams& params) {
             auto& frame = resourcesForFrame(params.frame_slot);
             split_view_pass.prepare(params.split_view, params.frame_slot);
@@ -2327,6 +2436,10 @@ namespace lfs::vis {
             if (!params.mesh_items.empty() && frame.scene_split_active &&
                 params.mesh_panels.size() > 1) {
                 split_depth_blit_pass.prepare(params.split_view.right.depth_blit, params.frame_slot);
+            } else if (frame.scene_split_active) {
+                if (const auto* hover_depth = surfaceHoverDepth(params)) {
+                    split_depth_blit_pass.prepare(*hover_depth, params.frame_slot);
+                }
             }
         }
 
@@ -2376,10 +2489,10 @@ namespace lfs::vis {
 
         void recordScenePass(VkCommandBuffer command_buffer, const FramebufferRect& rect,
                              const VulkanViewportPassParams& params) {
-            auto& frame = resourcesForFrame(params.frame_slot);
+            const auto [uploader, descriptor_set] = sceneBinding(params.frame_slot);
             const bool has_scene =
-                scene_image_uploader.hasImage() &&
-                frame.scene_descriptor_set != VK_NULL_HANDLE && scene_pipeline != VK_NULL_HANDLE;
+                uploader.hasImage() &&
+                descriptor_set != VK_NULL_HANDLE && scene_pipeline != VK_NULL_HANDLE;
             const bool split_active = sceneSplitActive(params);
             LFS_VK_DEBUG_ASSERT(
                 split_active || has_scene,
@@ -2387,8 +2500,8 @@ namespace lfs::vis {
                 params.frame_slot,
                 params.split_view.enabled,
                 split_active,
-                scene_image_uploader.hasImage(),
-                vkHandleValue(frame.scene_descriptor_set),
+                uploader.hasImage(),
+                vkHandleValue(descriptor_set),
                 vkHandleValue(scene_pipeline));
             if (split_active) {
                 // content_rect arrives panel-local; lift it into framebuffer
@@ -2416,7 +2529,7 @@ namespace lfs::vis {
                                         selected_layout,
                                         0,
                                         1,
-                                        &frame.scene_descriptor_set,
+                                        &descriptor_set,
                                         0,
                                         nullptr);
                 const glm::ivec2 valid = params.scene_image_size;
@@ -2879,6 +2992,8 @@ namespace lfs::vis {
         void record(VkCommandBuffer command_buffer,
                     const VkExtent2D extent,
                     const VulkanViewportPassParams& params) {
+            if (params.camera_effects_frame && !params.camera_effects_enabled)
+                camera_effects_pass.releaseFrameColor(params.frame_slot);
             auto& frame = resourcesForFrame(params.frame_slot);
             const FramebufferRect rect = toFramebufferRect(params, extent);
             if (rect.width == 0 || rect.height == 0 || quad_buffer == VK_NULL_HANDLE) {
@@ -2937,7 +3052,9 @@ namespace lfs::vis {
                                  context->lastError());
                     }
                 }
+                camera_effects_pass.shutdown();
                 scene_image_uploader.shutdown();
+                offscreen_scene_image_uploader.shutdown();
                 mesh_pass.shutdown();
                 environment_pass.shutdown();
                 depth_blit_pass.shutdown();
@@ -3037,6 +3154,19 @@ namespace lfs::vis {
             impl_ = std::make_unique<Impl>();
         }
         return impl_->init(context);
+    }
+
+    void VulkanViewportPass::releaseOffscreenResources(const std::size_t frame_slot) {
+        if (impl_) {
+            if (frame_slot < impl_->frame_resources.size()) {
+                auto& frame = impl_->frame_resources[frame_slot];
+                if (frame.shape_overlay_descriptor_set != VK_NULL_HANDLE)
+                    impl_->bindShapeOverlayDepth(frame, VK_NULL_HANDLE);
+            }
+            impl_->depth_blit_pass.clearFrameBinding(frame_slot);
+            impl_->offscreen_scene_image_uploader.shutdown();
+            impl_->camera_effects_pass.releaseFrameColor(frame_slot);
+        }
     }
 
     void VulkanViewportPass::discardImportMesh(uint64_t mesh_id) {
